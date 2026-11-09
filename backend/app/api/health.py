@@ -27,4 +27,3 @@ async def health_check() -> HealthResponse:
         service=settings.SERVICE_NAME,
         version=settings.VERSION,
     )
-

@@ -67,4 +67,3 @@ def test_consistent_error_handling():
     assert "error" in payload
     assert payload["error"]["code"] == 404
     assert "message" in payload["error"]
-
