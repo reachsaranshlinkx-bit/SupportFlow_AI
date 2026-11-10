@@ -103,4 +103,3 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
 
     def __repr__(self) -> str:
         return f"<Workspace id={self.id} slug={self.slug!r} name={self.name!r}>"
-
