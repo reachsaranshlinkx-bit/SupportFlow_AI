@@ -142,4 +142,3 @@ async def test_user_empty_fields_rejected_by_check_constraints(db_session: Async
     # Session is healthy after rollbacks
     res = await db_session.execute(select(text("1")))
     assert res.scalar() == 1
-

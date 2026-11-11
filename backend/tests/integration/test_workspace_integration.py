@@ -169,4 +169,3 @@ async def test_workspace_case_variant_slug_rejection(db_session: AsyncSession):
     # Verify session remains operational
     res = await db_session.execute(select(Workspace).where(Workspace.slug == "alpha-corp"))
     assert res.scalar_one().name == "Case Alpha"
-

@@ -158,4 +158,3 @@ async def test_scoped_session_generator_lifecycle_and_rollback(test_engine: Asyn
                 {"id": tracked_id},
             )
             assert check.scalar_one() == 0
-
