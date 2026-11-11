@@ -7,7 +7,7 @@ import pytest_asyncio
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 
 from tests.db_utils import get_validated_test_database_url
 
@@ -71,3 +71,31 @@ async def test_engine(test_database_url) -> AsyncGenerator[AsyncEngine, None]:
     yield engine
 
     await engine.dispose()
+
+
+@pytest_asyncio.fixture(scope="function")
+async def db_session(test_engine: AsyncEngine) -> AsyncGenerator[AsyncSession, None]:
+    """Provide a transactional AsyncSession bound to supportflow_test.
+
+    Runs each test inside an outer transaction that is rolled back on teardown.
+    Configured with join_transaction_mode='create_savepoint', so calls to
+    session.commit() release inner savepoints without persisting to PostgreSQL.
+    Guarantees isolation and leaves zero persistent records in supportflow_test.
+    """
+    connection = await test_engine.connect()
+    trans = await connection.begin()
+
+    session = AsyncSession(
+        bind=connection,
+        join_transaction_mode="create_savepoint",
+        expire_on_commit=False,
+        autoflush=False,
+    )
+
+    try:
+        yield session
+    finally:
+        await session.close()
+        if trans.is_active:
+            await trans.rollback()
+        await connection.close()
