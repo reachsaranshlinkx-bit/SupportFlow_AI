@@ -77,8 +77,17 @@ async def run_async_migrations() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode."""
-    asyncio.run(run_async_migrations())
+    """Run migrations in 'online' mode.
+
+    If an explicit synchronous connection is provided in config.attributes['connection']
+    (e.g., during programmatic test execution), run migrations directly within that
+    connection context. Otherwise, create an AsyncEngine using application settings.
+    """
+    provided_connection = config.attributes.get("connection", None)
+    if provided_connection is not None:
+        do_run_migrations(provided_connection)
+    else:
+        asyncio.run(run_async_migrations())
 
 
 if context.is_offline_mode():

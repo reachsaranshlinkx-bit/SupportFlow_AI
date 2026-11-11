@@ -13,6 +13,9 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex
 
 from app.db.base import Base
+
+pytestmark = pytest.mark.unit
+
 from app.models import (
     MembershipStatus,
     User,

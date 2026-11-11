@@ -12,6 +12,8 @@ from app.core.config import settings
 from app.db.session import engine
 from app.main import app, lifespan
 
+pytestmark = pytest.mark.unit
+
 client = TestClient(app)
 
 

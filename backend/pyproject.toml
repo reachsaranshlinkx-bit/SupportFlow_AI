@@ -28,3 +28,8 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: Fast, deterministic unit tests (zero network calls, no database connection).",
+    "integration: PostgreSQL integration tests (requires supportflow_test on 127.0.0.1:5433).",
+    "migration: Destructive Alembic migration lifecycle tests (requires supportflow_migration_test).",
+]
