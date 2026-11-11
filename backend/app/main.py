@@ -22,9 +22,15 @@ logger = logging.getLogger("supportflow.api")
 async def lifespan(app: FastAPI):
     """FastAPI application lifespan managing resource cleanup."""
     # Startup: zero database queries or connections forced on import
-    yield
-    # Shutdown: gracefully dispose database engine and pool
-    await engine.dispose()
+    try:
+        yield
+    finally:
+        # Shutdown: gracefully dispose database engine and pool even on exceptions
+        try:
+            await engine.dispose()
+            logger.info("Database engine disposed successfully.")
+        except Exception as exc:
+            logger.warning("Error during database engine disposal: %s", type(exc).__name__)
 
 
 def create_application() -> FastAPI:
