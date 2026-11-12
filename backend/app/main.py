@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -7,6 +8,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import api_router
 from app.core.config import settings
+from app.db.session import engine
 
 # Configure logging
 logging.basicConfig(
@@ -14,6 +16,21 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("supportflow.api")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """FastAPI application lifespan managing resource cleanup."""
+    # Startup: zero database queries or connections forced on import
+    try:
+        yield
+    finally:
+        # Shutdown: gracefully dispose database engine and pool even on exceptions
+        try:
+            await engine.dispose()
+            logger.info("Database engine disposed successfully.")
+        except Exception as exc:
+            logger.warning("Error during database engine disposal: %s", type(exc).__name__)
 
 
 def create_application() -> FastAPI:
@@ -25,6 +42,7 @@ def create_application() -> FastAPI:
         openapi_url=f"{settings.API_V1_STR}/openapi.json",
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=lifespan,
     )
 
     # CORS configuration

@@ -1,8 +1,11 @@
+import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.main import app
+
+pytestmark = pytest.mark.unit
 
 client = TestClient(app)
 

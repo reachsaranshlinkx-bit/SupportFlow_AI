@@ -1,7 +1,30 @@
 from functools import lru_cache
-from typing import Any
-from pydantic import field_validator
+from typing import Any, Final
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL, make_url
+
+DISALLOWED_PRODUCTION_DATABASES: Final[frozenset[str]] = frozenset({
+    "supportflow_dev",
+    "supportflow_test",
+    "supportflow_migration_test",
+    "postgres",
+    "template0",
+    "template1",
+})
+
+INSECURE_OR_PLACEHOLDER_PASSWORDS: Final[frozenset[str]] = frozenset({
+    "postgres",
+    "local-development-only-change-this",
+    "change-this",
+    "password",
+    "admin",
+    "root",
+    "your-password-here",
+    "placeholder",
+    "123456",
+    "secret",
+})
 
 
 class Settings(BaseSettings):
@@ -15,12 +38,221 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     BACKEND_CORS_ORIGINS: list[str] = ["http://localhost:3000"]
 
+    # Database Settings
+    POSTGRES_SERVER: str = "localhost"
+    POSTGRES_PORT: int = 5433
+    POSTGRES_USER: str = "postgres"
+    POSTGRES_PASSWORD: str = "postgres"
+    POSTGRES_DB: str = "supportflow_dev"
+    POSTGRES_SSL_MODE: str = "disable"
+    DATABASE_URL: str | None = None
+
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 5
+    DB_POOL_RECYCLE: int = 1800
+    DB_ECHO: bool = False
+
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
     def assemble_cors_origins(cls, v: Any) -> Any:
         if isinstance(v, str) and not v.startswith("["):
             return [i.strip() for i in v.split(",") if i.strip()]
         return v
+
+    @staticmethod
+    def _normalize_database_url(raw_url: str) -> URL:
+        """Parse and normalize direct database URL for asyncpg compatibility.
+
+        - Normalizes postgresql:// and postgres:// to postgresql+asyncpg://
+        - Translates query parameter 'sslmode' to asyncpg's 'ssl'
+        - Preserves other valid query parameters
+        - Detects conflicting SSL parameters and raises ValueError
+        """
+        url = make_url(raw_url)
+
+        # Normalize driver scheme
+        if url.drivername in ("postgresql", "postgres"):
+            url = url.set(drivername="postgresql+asyncpg")
+
+        query = dict(url.query)
+        sslmode_val = query.get("sslmode")
+        ssl_val = query.get("ssl")
+
+        if sslmode_val is not None and ssl_val is not None:
+            norm_sslmode = sslmode_val.lower().strip()
+            norm_ssl = ssl_val.lower().strip()
+            if norm_sslmode != norm_ssl:
+                raise ValueError(
+                    "Conflicting SSL parameters in database URL: "
+                    f"both 'sslmode={sslmode_val}' and 'ssl={ssl_val}' were provided."
+                )
+            query.pop("sslmode")
+            query["ssl"] = ssl_val
+        elif sslmode_val is not None:
+            query.pop("sslmode")
+            query["ssl"] = sslmode_val
+
+        return url.set(query=query)
+
+    @property
+    def is_production(self) -> bool:
+        """Return True if the current environment is production or staging."""
+        return self.ENVIRONMENT.lower().strip() in ("production", "prod", "staging")
+
+    @model_validator(mode="after")
+    def validate_production_database_security(self) -> "Settings":
+        """Enforce strict database security rules when deployed to production or staging.
+
+        Prevents silent fallbacks to development defaults, insecure default passwords,
+        placeholder credentials from .env.example, or development database names.
+        """
+        if not self.is_production:
+            return self
+
+        # Case 1: DATABASE_URL is provided
+        if self.DATABASE_URL and self.DATABASE_URL.strip():
+            try:
+                url = make_url(self.DATABASE_URL.strip())
+            except Exception:
+                raise ValueError(
+                    "Production configuration error: Failed to parse DATABASE_URL as a valid SQLAlchemy database URL."
+                ) from None
+
+            if url.drivername not in ("postgresql", "postgres", "postgresql+asyncpg"):
+                raise ValueError(
+                    f"Production configuration error: DATABASE_URL must use a PostgreSQL driver, "
+                    f"got '{url.drivername}'."
+                )
+
+            # Database host validation
+            if not url.host or not url.host.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must include a non-empty database host."
+                )
+
+            if not url.database or not url.database.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must specify a target database."
+                )
+            clean_db = url.database.strip().lower()
+            if clean_db in DISALLOWED_PRODUCTION_DATABASES:
+                raise ValueError(
+                    f"Production configuration error: Development/system database '{url.database}' "
+                    "cannot be targeted in production. Explicitly configure a production database."
+                )
+
+            if not url.password or not url.password.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must include a non-empty password."
+                )
+            clean_pass = url.password.strip().lower()
+            if clean_pass in INSECURE_OR_PLACEHOLDER_PASSWORDS:
+                raise ValueError(
+                    "Production configuration error: Insecure or placeholder password detected in "
+                    "DATABASE_URL. A secure production credential is required."
+                )
+
+            if not url.username or not url.username.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must include a username."
+                )
+
+            return self
+
+        # Case 2: Discrete environment variables (no DATABASE_URL)
+        # 1. Host validation: require POSTGRES_SERVER to be explicitly configured and non-empty
+        if "POSTGRES_SERVER" not in self.model_fields_set:
+            raise ValueError(
+                "Production configuration error: POSTGRES_SERVER must be explicitly configured "
+                "in production when DATABASE_URL is not set."
+            )
+        if not self.POSTGRES_SERVER or not self.POSTGRES_SERVER.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_SERVER must be a non-empty host in production."
+            )
+
+        # 2. Port validation: require POSTGRES_PORT to be explicitly configured and valid TCP port (1-65535)
+        if "POSTGRES_PORT" not in self.model_fields_set:
+            raise ValueError(
+                "Production configuration error: POSTGRES_PORT must be explicitly configured "
+                "in production when DATABASE_URL is not set."
+            )
+        if not isinstance(self.POSTGRES_PORT, int) or not (1 <= self.POSTGRES_PORT <= 65535):
+            raise ValueError(
+                f"Production configuration error: POSTGRES_PORT must be a valid TCP port between 1 and 65535, "
+                f"got {self.POSTGRES_PORT}."
+            )
+
+        # 3. User validation: require POSTGRES_USER to be explicitly configured and non-empty
+        if "POSTGRES_USER" not in self.model_fields_set:
+            raise ValueError(
+                "Production configuration error: POSTGRES_USER must be explicitly configured "
+                "in production when DATABASE_URL is not set."
+            )
+        if not self.POSTGRES_USER or not self.POSTGRES_USER.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_USER must be a non-empty user in production."
+            )
+
+        # 4. Password validation
+        if not self.POSTGRES_PASSWORD or not self.POSTGRES_PASSWORD.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_PASSWORD must be explicitly provided "
+                "in production when DATABASE_URL is not set."
+            )
+        clean_pass = self.POSTGRES_PASSWORD.strip().lower()
+        if clean_pass in INSECURE_OR_PLACEHOLDER_PASSWORDS:
+            raise ValueError(
+                "Production configuration error: Insecure or default database password cannot be "
+                "used in production. Explicitly configure a secure POSTGRES_PASSWORD or DATABASE_URL."
+            )
+
+        # 5. Database name validation
+        if not self.POSTGRES_DB or not self.POSTGRES_DB.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_DB must be explicitly provided "
+                "in production when DATABASE_URL is not set."
+            )
+        clean_db = self.POSTGRES_DB.strip().lower()
+        if clean_db in DISALLOWED_PRODUCTION_DATABASES:
+            raise ValueError(
+                f"Production configuration error: Development/system database '{self.POSTGRES_DB}' "
+                "cannot be used in production. Explicitly configure POSTGRES_DB or DATABASE_URL."
+            )
+
+        return self
+
+    def get_database_url(self) -> URL:
+        """Construct safe SQLAlchemy URL object for postgresql+asyncpg."""
+        if self.is_production:
+            self.validate_production_database_security()
+
+        if self.DATABASE_URL:
+            return self._normalize_database_url(self.DATABASE_URL)
+
+        query_params: dict[str, str] = {}
+        if self.POSTGRES_SSL_MODE and self.POSTGRES_SSL_MODE != "disable":
+            query_params["ssl"] = self.POSTGRES_SSL_MODE
+
+        return URL.create(
+            drivername="postgresql+asyncpg",
+            username=self.POSTGRES_USER,
+            password=self.POSTGRES_PASSWORD,
+            host=self.POSTGRES_SERVER,
+            port=self.POSTGRES_PORT,
+            database=self.POSTGRES_DB,
+            query=query_params if query_params else None,
+        )
+
+    @property
+    def async_database_url(self) -> str:
+        """Return full async database URL string."""
+        return self.get_database_url().render_as_string(hide_password=False)
+
+    @property
+    def safe_database_url(self) -> str:
+        """Return masked async database URL safe for logging."""
+        return self.get_database_url().render_as_string(hide_password=True)
 
     model_config = SettingsConfigDict(
         env_file=".env",
