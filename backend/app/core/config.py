@@ -26,6 +26,28 @@ INSECURE_OR_PLACEHOLDER_PASSWORDS: Final[frozenset[str]] = frozenset({
     "secret",
 })
 
+INSECURE_OR_PLACEHOLDER_SECRETS: Final[frozenset[str]] = frozenset({
+    "local-development-jwt-secret-key-change-this-in-production-min32chars",
+    "secret",
+    "changeme",
+    "change-this",
+    "jwt-secret",
+    "password",
+    "admin",
+    "placeholder",
+    "your-jwt-secret-here",
+    "12345678901234567890123456789012",
+    "test-secret-key-change-in-production",
+    "your-secret-key",
+    "default-secret-key",
+})
+
+ALLOWED_JWT_ALGORITHMS: Final[frozenset[str]] = frozenset({
+    "HS256",
+    "HS384",
+    "HS512",
+})
+
 
 class Settings(BaseSettings):
     """Application settings using Pydantic Settings (Pydantic v2)."""
@@ -51,6 +73,14 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 5
     DB_POOL_RECYCLE: int = 1800
     DB_ECHO: bool = False
+
+    # JWT & Session Authentication Settings
+    JWT_SECRET_KEY: str = "local-development-jwt-secret-key-change-this-in-production-min32chars"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    JWT_ISSUER: str = "supportflow"
+    JWT_AUDIENCE: str = "supportflow:api"
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
@@ -221,6 +251,61 @@ class Settings(BaseSettings):
             )
 
         return self
+
+    def validate_jwt_security(self) -> None:
+        """Validate JWT and session authentication configuration.
+
+        Ensures secure algorithms, positive expiry durations, non-empty issuer/audience,
+        and strictly enforces explicit, non-placeholder secrets of >=32 characters in production.
+        """
+        # Universal validations (all environments)
+        if self.JWT_ALGORITHM not in ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"Invalid JWT_ALGORITHM '{self.JWT_ALGORITHM}'. "
+                f"Supported algorithms are: {', '.join(sorted(ALLOWED_JWT_ALGORITHMS))}."
+            )
+
+        if not isinstance(self.ACCESS_TOKEN_EXPIRE_MINUTES, int) or self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+            raise ValueError(
+                f"ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer, got {self.ACCESS_TOKEN_EXPIRE_MINUTES}."
+            )
+
+        if not isinstance(self.REFRESH_TOKEN_EXPIRE_DAYS, int) or self.REFRESH_TOKEN_EXPIRE_DAYS <= 0:
+            raise ValueError(
+                f"REFRESH_TOKEN_EXPIRE_DAYS must be a positive integer, got {self.REFRESH_TOKEN_EXPIRE_DAYS}."
+            )
+
+        if not self.JWT_ISSUER or not self.JWT_ISSUER.strip():
+            raise ValueError("JWT_ISSUER must be a non-empty string.")
+
+        if not self.JWT_AUDIENCE or not self.JWT_AUDIENCE.strip():
+            raise ValueError("JWT_AUDIENCE must be a non-empty string.")
+
+        # Production & Staging strict security checks
+        if self.is_production:
+            if "JWT_SECRET_KEY" not in self.model_fields_set:
+                raise ValueError(
+                    "Production configuration error: JWT_SECRET_KEY must be explicitly configured "
+                    "in production when deployed."
+                )
+
+            if not self.JWT_SECRET_KEY or not self.JWT_SECRET_KEY.strip():
+                raise ValueError(
+                    "Production configuration error: JWT_SECRET_KEY cannot be empty in production."
+                )
+
+            clean_secret = self.JWT_SECRET_KEY.strip()
+            if clean_secret.lower() in INSECURE_OR_PLACEHOLDER_SECRETS:
+                raise ValueError(
+                    "Production configuration error: Insecure, default, or placeholder JWT_SECRET_KEY "
+                    "cannot be used in production. Configure a cryptographically secure random secret."
+                )
+
+            if len(clean_secret) < 32:
+                raise ValueError(
+                    f"Production configuration error: JWT_SECRET_KEY must be at least 32 characters long, "
+                    f"got {len(clean_secret)} characters."
+                )
 
     def get_database_url(self) -> URL:
         """Construct safe SQLAlchemy URL object for postgresql+asyncpg."""
