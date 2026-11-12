@@ -18,6 +18,12 @@ FastAPI backend for SupportFlow AI.
 
 2. Customize any local settings in `backend/.env` as needed. Note that `backend/.env` is ignored by Git and should never contain production secrets.
 
+### Production Configuration Security
+When running in production (`ENVIRONMENT=production` or `ENVIRONMENT=staging`), the backend strictly enforces database security:
+- **No Insecure Defaults:** Default passwords (`postgres`, `local-development-only-change-this`, `change-this`, etc.) are rejected on startup.
+- **No Development Databases:** Development/test databases (`supportflow_dev`, `supportflow_test`, `supportflow_migration_test`) are rejected.
+- **Explicit Configuration:** Provide explicit production credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_SERVER`, `POSTGRES_PORT`) or a normalized `DATABASE_URL`.
+
 ## Database Setup (Docker Compose)
 
 SupportFlow uses PostgreSQL 16. Development and testing use separate databases:

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import String
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 from sqlalchemy.orm import Mapped, mapped_column
@@ -281,3 +282,300 @@ def test_no_database_connection_at_module_import():
     """Verify that importing session does not open active database connections."""
     # Checked out connections in the pool should be zero
     assert engine.pool.checkedout() == 0
+
+
+@pytest.mark.parametrize(
+    "placeholder_password",
+    [
+        "postgres",
+        "local-development-only-change-this",
+        "change-this",
+        "password",
+        "admin",
+        "root",
+        "your-password-here",
+        "placeholder",
+    ],
+)
+def test_production_rejects_insecure_or_placeholder_passwords(placeholder_password: str):
+    """Verify production environment strictly rejects default and placeholder passwords."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            POSTGRES_SERVER="db.prod.internal",
+            POSTGRES_PORT=5432,
+            POSTGRES_USER="sf_prod_user",
+            POSTGRES_PASSWORD=placeholder_password,
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "Insecure or default database password cannot be used in production" in err
+
+
+@pytest.mark.parametrize(
+    "disallowed_db",
+    [
+        "supportflow_dev",
+        "supportflow_test",
+        "supportflow_migration_test",
+        "postgres",
+        "template1",
+    ],
+)
+def test_production_rejects_development_and_system_databases(disallowed_db: str):
+    """Verify production environment strictly rejects development and system databases."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            POSTGRES_SERVER="db.prod.internal",
+            POSTGRES_PORT=5432,
+            POSTGRES_USER="sf_prod_user",
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB=disallowed_db,
+        )
+    err = str(exc_info.value)
+    assert "cannot be used in production" in err
+
+
+def test_production_rejects_default_credentials_when_discrete_vars_missing():
+    """Verify production fails immediately when deployed without configuring database variables."""
+    # Test with pure class defaults (isolated from any local .env)
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None, ENVIRONMENT="production")
+    err = str(exc_info.value)
+    assert "POSTGRES_SERVER must be explicitly configured in production" in err
+
+
+def test_production_rejects_missing_postgres_server():
+    """Verify production rejects discrete configuration when POSTGRES_SERVER is not explicitly configured."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            POSTGRES_PORT=5432,
+            POSTGRES_USER="sf_prod_user",
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "POSTGRES_SERVER must be explicitly configured in production" in err
+
+
+@pytest.mark.parametrize("empty_server", ["", "   "])
+def test_production_rejects_empty_postgres_server(empty_server: str):
+    """Verify production rejects discrete configuration when POSTGRES_SERVER is empty or whitespace."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            POSTGRES_SERVER=empty_server,
+            POSTGRES_PORT=5432,
+            POSTGRES_USER="sf_prod_user",
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "POSTGRES_SERVER must be a non-empty host in production" in err
+
+
+def test_production_rejects_missing_postgres_port():
+    """Verify production rejects discrete configuration when POSTGRES_PORT is not explicitly configured."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            POSTGRES_SERVER="db.prod.internal",
+            POSTGRES_USER="sf_prod_user",
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "POSTGRES_PORT must be explicitly configured in production" in err
+
+
+@pytest.mark.parametrize("invalid_port", [0, 65536, -1, 70000])
+def test_production_rejects_invalid_postgres_port(invalid_port: int):
+    """Verify production rejects ports outside the valid TCP port range (1-65535)."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            POSTGRES_SERVER="db.prod.internal",
+            POSTGRES_PORT=invalid_port,
+            POSTGRES_USER="sf_prod_user",
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "POSTGRES_PORT must be a valid TCP port between 1 and 65535" in err
+
+
+def test_production_accepts_explicitly_configured_port():
+    """Verify production accepts valid explicitly configured port."""
+    prod_settings = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        POSTGRES_SERVER="db.prod.internal",
+        POSTGRES_PORT=5432,
+        POSTGRES_USER="sf_prod_user",
+        POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+        POSTGRES_DB="supportflow_prod",
+    )
+    assert prod_settings.get_database_url().port == 5432
+
+
+def test_production_rejects_missing_postgres_user():
+    """Verify production rejects discrete configuration when POSTGRES_USER is not explicitly configured."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            POSTGRES_SERVER="db.prod.internal",
+            POSTGRES_PORT=5432,
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "POSTGRES_USER must be explicitly configured in production" in err
+
+
+@pytest.mark.parametrize("empty_user", ["", "   "])
+def test_production_rejects_empty_postgres_user(empty_user: str):
+    """Verify production rejects discrete configuration when POSTGRES_USER is empty or whitespace."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            POSTGRES_SERVER="db.prod.internal",
+            POSTGRES_PORT=5432,
+            POSTGRES_USER=empty_user,
+            POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+            POSTGRES_DB="supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "POSTGRES_USER must be a non-empty user in production" in err
+
+
+def test_production_accepts_explicitly_configured_username():
+    """Verify production accepts an explicitly configured username (including 'postgres' if explicitly set)."""
+    # Custom username
+    prod_custom = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        POSTGRES_SERVER="db.prod.internal",
+        POSTGRES_PORT=5432,
+        POSTGRES_USER="my_custom_user",
+        POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+        POSTGRES_DB="supportflow_prod",
+    )
+    assert prod_custom.get_database_url().username == "my_custom_user"
+
+    # Explicitly supplied 'postgres' user
+    prod_postgres = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        POSTGRES_SERVER="db.prod.internal",
+        POSTGRES_PORT=5432,
+        POSTGRES_USER="postgres",
+        POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+        POSTGRES_DB="supportflow_prod",
+    )
+    assert prod_postgres.get_database_url().username == "postgres"
+
+
+def test_production_accepts_valid_discrete_credentials():
+    """Verify production successfully constructs database URL when given valid credentials and host."""
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        POSTGRES_SERVER="db.prod.internal",
+        POSTGRES_PORT=5432,
+        POSTGRES_USER="sf_prod_user",
+        POSTGRES_PASSWORD="secure_prod_password_xyz987!",
+        POSTGRES_DB="supportflow_prod",
+        POSTGRES_SSL_MODE="require",
+    )
+    url = prod_settings.get_database_url()
+
+    assert url.drivername == "postgresql+asyncpg"
+    assert url.host == "db.prod.internal"
+    assert url.port == 5432
+    assert url.database == "supportflow_prod"
+    assert url.username == "sf_prod_user"
+    assert url.password == "secure_prod_password_xyz987!"
+    assert url.query.get("ssl") == "require"
+
+
+@pytest.mark.parametrize(
+    "no_host_url",
+    [
+        "postgresql+asyncpg://app_user:secure_prod_password_xyz987!@/supportflow_prod",
+        "postgresql+asyncpg:///supportflow_prod",
+    ],
+)
+def test_production_database_url_rejects_missing_host(no_host_url: str):
+    """Verify production rejects DATABASE_URL without a host."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            DATABASE_URL=no_host_url,
+        )
+    err = str(exc_info.value)
+    assert "DATABASE_URL must include a non-empty database host" in err
+
+
+def test_production_database_url_rejects_insecure_password():
+    """Verify production rejects DATABASE_URL containing default or placeholder passwords."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            DATABASE_URL="postgresql+asyncpg://app_user:local-development-only-change-this@db.prod.internal:5432/supportflow_prod",
+        )
+    err = str(exc_info.value)
+    assert "Insecure or placeholder password detected in DATABASE_URL" in err
+
+
+def test_production_database_url_rejects_development_database():
+    """Verify production rejects DATABASE_URL targeting development or test databases."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            DATABASE_URL="postgresql+asyncpg://app_user:secure_prod_password_xyz987!@db.prod.internal:5432/supportflow_dev",
+        )
+    err = str(exc_info.value)
+    assert "cannot be targeted in production" in err
+
+
+def test_production_database_url_accepts_valid_production_url():
+    """Verify production accepts valid DATABASE_URL with non-default credentials and database."""
+    valid_url = "postgresql://sf_user:secure_prod_password_xyz987!@db.prod.internal:5432/supportflow_prod?sslmode=require"
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        DATABASE_URL=valid_url,
+    )
+    url = prod_settings.get_database_url()
+
+    assert url.drivername == "postgresql+asyncpg"
+    assert url.host == "db.prod.internal"
+    assert url.database == "supportflow_prod"
+    assert url.username == "sf_user"
+    assert url.password == "secure_prod_password_xyz987!"
+    assert url.query.get("ssl") == "require"
+
+
+def test_development_environment_preserves_local_defaults():
+    """Verify development environment cleanly allows default password and database without error."""
+    # When instantiated with class field defaults (isolated from .env file)
+    dev_settings_isolated = Settings(_env_file=None, ENVIRONMENT="development")
+    url_isolated = dev_settings_isolated.get_database_url()
+
+    assert url_isolated.drivername == "postgresql+asyncpg"
+    assert url_isolated.host == "localhost"
+    assert url_isolated.database == "supportflow_dev"
+    assert url_isolated.username == "postgres"
+    assert url_isolated.password == "postgres"
+
+    # When instantiated with local environment (e.g. .env with development placeholder)
+    dev_settings_local = Settings(ENVIRONMENT="development")
+    url_local = dev_settings_local.get_database_url()
+    assert url_local.drivername == "postgresql+asyncpg"
+    assert url_local.database == "supportflow_dev"

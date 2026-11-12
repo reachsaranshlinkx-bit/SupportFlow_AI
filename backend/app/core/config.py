@@ -1,8 +1,30 @@
 from functools import lru_cache
-from typing import Any
-from pydantic import field_validator
+from typing import Any, Final
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
+
+DISALLOWED_PRODUCTION_DATABASES: Final[frozenset[str]] = frozenset({
+    "supportflow_dev",
+    "supportflow_test",
+    "supportflow_migration_test",
+    "postgres",
+    "template0",
+    "template1",
+})
+
+INSECURE_OR_PLACEHOLDER_PASSWORDS: Final[frozenset[str]] = frozenset({
+    "postgres",
+    "local-development-only-change-this",
+    "change-this",
+    "password",
+    "admin",
+    "root",
+    "your-password-here",
+    "placeholder",
+    "123456",
+    "secret",
+})
 
 
 class Settings(BaseSettings):
@@ -72,8 +94,139 @@ class Settings(BaseSettings):
 
         return url.set(query=query)
 
+    @property
+    def is_production(self) -> bool:
+        """Return True if the current environment is production or staging."""
+        return self.ENVIRONMENT.lower().strip() in ("production", "prod", "staging")
+
+    @model_validator(mode="after")
+    def validate_production_database_security(self) -> "Settings":
+        """Enforce strict database security rules when deployed to production or staging.
+
+        Prevents silent fallbacks to development defaults, insecure default passwords,
+        placeholder credentials from .env.example, or development database names.
+        """
+        if not self.is_production:
+            return self
+
+        # Case 1: DATABASE_URL is provided
+        if self.DATABASE_URL and self.DATABASE_URL.strip():
+            try:
+                url = make_url(self.DATABASE_URL.strip())
+            except Exception:
+                raise ValueError(
+                    "Production configuration error: Failed to parse DATABASE_URL as a valid SQLAlchemy database URL."
+                ) from None
+
+            if url.drivername not in ("postgresql", "postgres", "postgresql+asyncpg"):
+                raise ValueError(
+                    f"Production configuration error: DATABASE_URL must use a PostgreSQL driver, "
+                    f"got '{url.drivername}'."
+                )
+
+            # Database host validation
+            if not url.host or not url.host.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must include a non-empty database host."
+                )
+
+            if not url.database or not url.database.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must specify a target database."
+                )
+            clean_db = url.database.strip().lower()
+            if clean_db in DISALLOWED_PRODUCTION_DATABASES:
+                raise ValueError(
+                    f"Production configuration error: Development/system database '{url.database}' "
+                    "cannot be targeted in production. Explicitly configure a production database."
+                )
+
+            if not url.password or not url.password.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must include a non-empty password."
+                )
+            clean_pass = url.password.strip().lower()
+            if clean_pass in INSECURE_OR_PLACEHOLDER_PASSWORDS:
+                raise ValueError(
+                    "Production configuration error: Insecure or placeholder password detected in "
+                    "DATABASE_URL. A secure production credential is required."
+                )
+
+            if not url.username or not url.username.strip():
+                raise ValueError(
+                    "Production configuration error: DATABASE_URL must include a username."
+                )
+
+            return self
+
+        # Case 2: Discrete environment variables (no DATABASE_URL)
+        # 1. Host validation: require POSTGRES_SERVER to be explicitly configured and non-empty
+        if "POSTGRES_SERVER" not in self.model_fields_set:
+            raise ValueError(
+                "Production configuration error: POSTGRES_SERVER must be explicitly configured "
+                "in production when DATABASE_URL is not set."
+            )
+        if not self.POSTGRES_SERVER or not self.POSTGRES_SERVER.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_SERVER must be a non-empty host in production."
+            )
+
+        # 2. Port validation: require POSTGRES_PORT to be explicitly configured and valid TCP port (1-65535)
+        if "POSTGRES_PORT" not in self.model_fields_set:
+            raise ValueError(
+                "Production configuration error: POSTGRES_PORT must be explicitly configured "
+                "in production when DATABASE_URL is not set."
+            )
+        if not isinstance(self.POSTGRES_PORT, int) or not (1 <= self.POSTGRES_PORT <= 65535):
+            raise ValueError(
+                f"Production configuration error: POSTGRES_PORT must be a valid TCP port between 1 and 65535, "
+                f"got {self.POSTGRES_PORT}."
+            )
+
+        # 3. User validation: require POSTGRES_USER to be explicitly configured and non-empty
+        if "POSTGRES_USER" not in self.model_fields_set:
+            raise ValueError(
+                "Production configuration error: POSTGRES_USER must be explicitly configured "
+                "in production when DATABASE_URL is not set."
+            )
+        if not self.POSTGRES_USER or not self.POSTGRES_USER.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_USER must be a non-empty user in production."
+            )
+
+        # 4. Password validation
+        if not self.POSTGRES_PASSWORD or not self.POSTGRES_PASSWORD.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_PASSWORD must be explicitly provided "
+                "in production when DATABASE_URL is not set."
+            )
+        clean_pass = self.POSTGRES_PASSWORD.strip().lower()
+        if clean_pass in INSECURE_OR_PLACEHOLDER_PASSWORDS:
+            raise ValueError(
+                "Production configuration error: Insecure or default database password cannot be "
+                "used in production. Explicitly configure a secure POSTGRES_PASSWORD or DATABASE_URL."
+            )
+
+        # 5. Database name validation
+        if not self.POSTGRES_DB or not self.POSTGRES_DB.strip():
+            raise ValueError(
+                "Production configuration error: POSTGRES_DB must be explicitly provided "
+                "in production when DATABASE_URL is not set."
+            )
+        clean_db = self.POSTGRES_DB.strip().lower()
+        if clean_db in DISALLOWED_PRODUCTION_DATABASES:
+            raise ValueError(
+                f"Production configuration error: Development/system database '{self.POSTGRES_DB}' "
+                "cannot be used in production. Explicitly configure POSTGRES_DB or DATABASE_URL."
+            )
+
+        return self
+
     def get_database_url(self) -> URL:
         """Construct safe SQLAlchemy URL object for postgresql+asyncpg."""
+        if self.is_production:
+            self.validate_production_database_security()
+
         if self.DATABASE_URL:
             return self._normalize_database_url(self.DATABASE_URL)
 
