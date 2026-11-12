@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import re
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, CheckConstraint, Index, String, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from sqlalchemy.sql import expression
 
+from app.core.security import UNUSABLE_PASSWORD_HASH
 from app.db.base import Base
 from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.membership import WorkspaceMembership
+    from app.models.token import RefreshToken
 
 MAX_EMAIL_LENGTH = 255
 MAX_NAME_LENGTH = 255
+MAX_PASSWORD_HASH_LENGTH = 255
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -24,7 +28,7 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     """User identity model representing agents, admins, and platform users.
 
     Emails are normalized by trimming whitespace and converting to lowercase.
-    Does NOT store passwords or auth secrets (handled via external auth).
+    Authenticates via Argon2id password hashes.
     Soft-deletable via SoftDeleteMixin.
     """
 
@@ -38,11 +42,27 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         String(MAX_NAME_LENGTH),
         nullable=False,
     )
+    hashed_password: Mapped[str] = mapped_column(
+        String(MAX_PASSWORD_HASH_LENGTH),
+        nullable=False,
+        default=UNUSABLE_PASSWORD_HASH,
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
         default=True,
         server_default=expression.true(),
+    )
+    is_verified: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=expression.false(),
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        default=None,
     )
 
     __table_args__ = (
@@ -55,12 +75,25 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
             "length(trim(full_name)) > 0",
             name="full_name_not_empty",
         ),
+        CheckConstraint(
+            "length(trim(hashed_password)) > 0",
+            name="hashed_password_not_empty",
+        ),
     )
 
     # Relationships
     memberships: Mapped[list[WorkspaceMembership]] = relationship(
         "WorkspaceMembership",
+        foreign_keys="[WorkspaceMembership.user_id]",
         back_populates="user",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    refresh_tokens: Mapped[list[RefreshToken]] = relationship(
+        "RefreshToken",
+        foreign_keys="[RefreshToken.user_id]",
+        back_populates="user",
+        cascade="all, delete-orphan",
         passive_deletes=True,
         lazy="raise",
     )
@@ -92,6 +125,20 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         if len(normalized) > MAX_NAME_LENGTH:
             raise ValueError(
                 f"Full name exceeds {MAX_NAME_LENGTH} characters: {len(normalized)}"
+            )
+        return normalized
+
+    @validates("hashed_password")
+    def validate_hashed_password(self, key: str, value: str) -> str:
+        """Normalize and validate user hashed password."""
+        if not isinstance(value, str):
+            raise TypeError("Hashed password must be a string")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Hashed password cannot be empty or whitespace-only")
+        if len(normalized) > MAX_PASSWORD_HASH_LENGTH:
+            raise ValueError(
+                f"Hashed password exceeds {MAX_PASSWORD_HASH_LENGTH} characters: {len(normalized)}"
             )
         return normalized
 

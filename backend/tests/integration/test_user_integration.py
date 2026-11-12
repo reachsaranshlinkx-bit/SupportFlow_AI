@@ -53,7 +53,7 @@ async def test_user_case_insensitive_email_uniqueness_in_database(db_session: As
     async with db_session.begin_nested() as savepoint:
         with pytest.raises(IntegrityError) as exc_info:
             await db_session.execute(
-                text("INSERT INTO users (email, full_name) VALUES ('UNIQUE.USER@EXAMPLE.COM', 'Duplicate User');")
+                text("INSERT INTO users (email, full_name, hashed_password) VALUES ('UNIQUE.USER@EXAMPLE.COM', 'Duplicate User', 'hash123');")
             )
             await db_session.flush()
 
@@ -71,7 +71,7 @@ async def test_user_case_insensitive_email_uniqueness_in_database(db_session: As
 async def test_user_is_active_server_default(db_session: AsyncSession):
     """Verify is_active defaults to True via PostgreSQL server_default."""
     res = await db_session.execute(
-        text("INSERT INTO users (email, full_name) VALUES ('server-def@example.com', 'Default Active') RETURNING is_active;")
+        text("INSERT INTO users (email, full_name, hashed_password) VALUES ('server-def@example.com', 'Default Active', 'hash123') RETURNING is_active;")
     )
     is_active = res.scalar_one()
     assert is_active is True
@@ -123,7 +123,7 @@ async def test_user_empty_fields_rejected_by_check_constraints(db_session: Async
     async with db_session.begin_nested() as sp1:
         with pytest.raises(IntegrityError) as exc1:
             await db_session.execute(
-                text("INSERT INTO users (email, full_name) VALUES ('   ', 'Valid Name');")
+                text("INSERT INTO users (email, full_name, hashed_password) VALUES ('   ', 'Valid Name', 'hash123');")
             )
             await db_session.flush()
         assert "ck_users_email_not_empty" in str(exc1.value)
@@ -133,11 +133,21 @@ async def test_user_empty_fields_rejected_by_check_constraints(db_session: Async
     async with db_session.begin_nested() as sp2:
         with pytest.raises(IntegrityError) as exc2:
             await db_session.execute(
-                text("INSERT INTO users (email, full_name) VALUES ('valid.email@example.com', '   ');")
+                text("INSERT INTO users (email, full_name, hashed_password) VALUES ('valid.email@example.com', '   ', 'hash123');")
             )
             await db_session.flush()
         assert "ck_users_full_name_not_empty" in str(exc2.value)
         await sp2.rollback()
+
+    # 3. Empty hashed_password rejected by ck_users_hashed_password_not_empty
+    async with db_session.begin_nested() as sp3:
+        with pytest.raises(IntegrityError) as exc3:
+            await db_session.execute(
+                text("INSERT INTO users (email, full_name, hashed_password) VALUES ('valid.pass@example.com', 'Valid Name', '   ');")
+            )
+            await db_session.flush()
+        assert "ck_users_hashed_password_not_empty" in str(exc3.value)
+        await sp3.rollback()
 
     # Session is healthy after rollbacks
     res = await db_session.execute(select(text("1")))

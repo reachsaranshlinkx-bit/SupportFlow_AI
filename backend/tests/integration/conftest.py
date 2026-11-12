@@ -49,18 +49,14 @@ async def test_engine(test_database_url) -> AsyncGenerator[AsyncEngine, None]:
                     "instead of 'supportflow_test'!"
                 )
 
-            # Check if alembic_version exists; if not, apply initial migration
-            table_check = await conn.execute(
-                text("SELECT to_regclass('public.alembic_version');")
-            )
-            if table_check.scalar() is None:
-                def _apply_initial_migration(sync_conn):
-                    cfg = Config(str(ALEMBIC_INI_PATH))
-                    cfg.attributes["connection"] = sync_conn
-                    command.upgrade(cfg, "head")
+            # Ensure schema is up-to-date with head revision
+            def _ensure_head_migration(sync_conn):
+                cfg = Config(str(ALEMBIC_INI_PATH))
+                cfg.attributes["connection"] = sync_conn
+                command.upgrade(cfg, "head")
 
-                await conn.run_sync(_apply_initial_migration)
-                await conn.commit()
+            await conn.run_sync(_ensure_head_migration)
+            await conn.commit()
     except (ConnectionRefusedError, OSError) as exc:
         await engine.dispose()
         raise RuntimeError(

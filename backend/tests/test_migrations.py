@@ -33,25 +33,31 @@ def test_alembic_configuration_discoverable():
 
 
 def test_migration_revision_metadata_is_valid():
-    """Verify that migration revisions are well-formed and have a single head."""
+    """Verify that migration revisions form a valid chain with a single head."""
     cfg = Config(str(ALEMBIC_INI_PATH))
     script_dir = ScriptDirectory.from_config(cfg)
 
     heads = script_dir.get_heads()
     assert len(heads) == 1, f"Expected 1 head revision, got {heads}"
+    assert heads[0] == "b4f81c9d23e5"
 
     head_rev = script_dir.get_revision(heads[0])
     assert head_rev is not None
-    assert head_rev.down_revision is None  # Initial migration has no down_revision
-    assert "create_initial_core_models" in head_rev.doc
+    assert head_rev.down_revision == "a6a859a6737c"
+    assert "add_auth_and_refresh_tokens" in head_rev.doc
+
+    base_rev = script_dir.get_revision(head_rev.down_revision)
+    assert base_rev is not None
+    assert base_rev.down_revision is None
+    assert "create_initial_core_models" in base_rev.doc
 
 
-def test_model_metadata_registers_all_three_tables():
-    """Verify Base.metadata has registered workspaces, users, and workspace_memberships."""
+def test_model_metadata_registers_all_tables():
+    """Verify Base.metadata has registered workspaces, users, workspace_memberships, and refresh_tokens."""
     import app.models  # noqa: F401 Ensure models are loaded
 
     table_names = set(Base.metadata.tables.keys())
-    assert {"workspaces", "users", "workspace_memberships"}.issubset(table_names)
+    assert {"workspaces", "users", "workspace_memberships", "refresh_tokens"}.issubset(table_names)
 
 
 def test_alembic_ini_does_not_expose_credentials():
@@ -68,9 +74,10 @@ def test_migration_script_contains_expected_indexes_and_constraints():
     """Verify the initial migration script contains required indexes and constraints."""
     versions_dir = ALEMBIC_DIR / "versions"
     migration_files = list(versions_dir.glob("*.py"))
-    assert len(migration_files) >= 1
+    assert len(migration_files) >= 2
 
-    content = migration_files[0].read_text(encoding="utf-8")
+    initial_file = next(f for f in migration_files if "a6a859a6737c" in f.name)
+    content = initial_file.read_text(encoding="utf-8")
 
     # Tables
     assert "op.create_table('users'" in content
@@ -105,3 +112,39 @@ def test_migration_script_contains_expected_indexes_and_constraints():
     assert "op.drop_table('workspace_memberships')" in content
     assert "op.drop_table('workspaces')" in content
     assert "op.drop_table('users')" in content
+
+
+def test_auth_migration_script_contains_expected_operations():
+    """Verify the auth migration script adds required columns, constraints, and refresh_tokens table."""
+    versions_dir = ALEMBIC_DIR / "versions"
+    migration_files = list(versions_dir.glob("*.py"))
+    auth_file = next(f for f in migration_files if "b4f81c9d23e5" in f.name)
+    content = auth_file.read_text(encoding="utf-8")
+
+    # Column additions to users (three-step backward-compatible migration)
+    assert "op.add_column('users', sa.Column('hashed_password', sa.String(length=255), nullable=True))" in content
+    assert "UNUSABLE_PASSWORD_HASH" in content
+    assert "op.alter_column('users', 'hashed_password', nullable=False)" in content
+    assert "op.add_column('users', sa.Column('is_verified'" in content
+    assert "op.add_column('users', sa.Column('last_login_at'" in content
+    assert "ck_users_hashed_password_not_empty" in content
+
+    # Column addition to workspace_memberships
+    assert "op.add_column('workspace_memberships', sa.Column('invited_by_id'" in content
+    assert "fk_workspace_memberships_invited_by_id_users" in content
+    assert "ix_workspace_memberships_invited_by_id" in content
+
+    # Refresh tokens table and indexes (no redundant token_hash index)
+    assert "op.create_table(\n        'refresh_tokens'" in content or "op.create_table('refresh_tokens'" in content or "'refresh_tokens'" in content
+    assert "uq_refresh_tokens_token_hash" in content
+    assert "ix_refresh_tokens_token_hash" not in content
+    assert "ix_refresh_tokens_family_id" in content
+    assert "ix_refresh_tokens_user_id_active" in content
+    assert "ck_refresh_tokens_token_hash_length" in content
+    assert "fk_refresh_tokens_user_id_users" in content
+
+    # Downgrade operations
+    assert "def downgrade()" in content
+    assert "op.drop_table('refresh_tokens')" in content
+    assert "op.drop_column('users', 'hashed_password')" in content
+    assert "op.drop_column('workspace_memberships', 'invited_by_id')" in content
