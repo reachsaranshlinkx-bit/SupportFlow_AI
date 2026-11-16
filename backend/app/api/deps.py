@@ -7,6 +7,8 @@ and email verification enforcement.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import logging
 from typing import Annotated
 import uuid
@@ -16,13 +18,16 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import WorkspacePermission, has_workspace_permission
 from app.core.token import (
     TokenExpiredError,
     TokenInvalidError,
     verify_access_token,
 )
 from app.db.session import get_db_session
+from app.models.membership import MembershipStatus, WorkspaceMembership
 from app.models.user import User
+from app.models.workspace import Workspace
 
 logger = logging.getLogger("supportflow.deps")
 
@@ -158,10 +163,131 @@ async def get_current_verified_user(
     return current_user
 
 
+@dataclass(frozen=True)
+class WorkspaceContext:
+    """Immutable context encapsulating an authenticated user's active workspace tenant."""
+
+    workspace: Workspace
+    membership: WorkspaceMembership
+    user: User
+
+
+async def get_current_workspace_context(
+    workspace_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_verified_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> WorkspaceContext:
+    """Resolve and validate the workspace tenant context for the verified caller.
+
+    Requirements:
+    1. Extracts workspace_id as UUID from the path.
+    2. Depends on get_current_verified_user (email verification mandatory).
+    3. Scopes lookup to workspace_id and current_user.id.
+    4. Excludes soft-deleted workspaces.
+    5. Returns 404 for nonexistent, soft-deleted, or non-member requests without
+       disclosing tenant existence.
+    6. Returns 403 for invited or suspended memberships.
+    7. Returns WorkspaceContext only for active memberships.
+
+    Args:
+        workspace_id: UUID of the target workspace from path parameter.
+        current_user: Authenticated, active, and verified user.
+        db: Scoped database session.
+
+    Returns:
+        WorkspaceContext with verified user, workspace, and active membership.
+
+    Raises:
+        HTTPException: 404 Not Found if workspace does not exist, is soft-deleted,
+                       or if the user has no membership record.
+        HTTPException: 403 Forbidden if membership is invited or suspended.
+    """
+    stmt = (
+        select(WorkspaceMembership, Workspace)
+        .join(Workspace, Workspace.id == WorkspaceMembership.workspace_id)
+        .where(
+            WorkspaceMembership.workspace_id == workspace_id,
+            WorkspaceMembership.user_id == current_user.id,
+            Workspace.deleted_at.is_(None),
+        )
+    )
+    result = await db.execute(stmt)
+    row = result.first()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Workspace not found",
+        )
+
+    membership, workspace = row[0], row[1]
+
+    if workspace.deleted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Workspace not found",
+        )
+
+    if membership.status == MembershipStatus.INVITED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invitation must be accepted before accessing workspace",
+        )
+
+    if membership.status == MembershipStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Workspace membership is suspended",
+        )
+
+    if membership.status != MembershipStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Workspace membership is not active",
+        )
+
+    return WorkspaceContext(
+        workspace=workspace,
+        membership=membership,
+        user=current_user,
+    )
+
+
+def require_workspace_permission(
+    permission: WorkspacePermission,
+) -> Callable[..., WorkspaceContext]:
+    """Dependency factory requiring a specific WorkspacePermission for endpoint access.
+
+    Args:
+        permission: The required WorkspacePermission.
+
+    Returns:
+        A FastAPI dependency function that validates the caller's active role possesses
+        the required permission and returns the WorkspaceContext.
+
+    Raises:
+        HTTPException: 403 Forbidden if the caller lacks the required permission.
+    """
+
+    def permission_checker(
+        context: Annotated[WorkspaceContext, Depends(get_current_workspace_context)],
+    ) -> WorkspaceContext:
+        if not has_workspace_permission(context.membership.role, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient workspace permissions",
+            )
+        return context
+
+    return permission_checker
+
+
 __all__ = [
     "http_bearer",
     "get_current_user",
     "get_current_active_user",
     "get_current_verified_user",
+    "WorkspaceContext",
+    "get_current_workspace_context",
+    "require_workspace_permission",
 ]
-
