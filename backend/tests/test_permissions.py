@@ -286,4 +286,3 @@ def test_role_permissions_is_immutable_mapping() -> None:
     # Attempting item deletion must raise TypeError
     with pytest.raises(TypeError):
         del ROLE_PERMISSIONS[WorkspaceRole.VIEWER]  # type: ignore[attr-defined]
-

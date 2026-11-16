@@ -1028,4 +1028,3 @@ class TestMemberRoleUpdatePolicy:
         assert successor_mem.role == WorkspaceRole.OWNER
         mock_db.flush.assert_awaited_once()
         mock_db.commit.assert_awaited_once()
-
