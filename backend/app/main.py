@@ -9,6 +9,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import api_router
 from app.core.config import settings
+from app.core.redis import redis_manager
 from app.db.session import engine
 
 # Configure logging
@@ -22,10 +23,41 @@ logger = logging.getLogger("supportflow.api")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """FastAPI application lifespan managing resource cleanup."""
-    # Startup: zero database queries or connections forced on import
+    # Startup:
+    try:
+        # Initialize shared Redis connection manager and bind client to application state
+        client = redis_manager.init_client()
+        app.state.redis = client
+
+        # Optional non-blocking healthcheck probe
+        if settings.RATE_LIMIT_ENABLED:
+            is_alive = await redis_manager.ping()
+            if is_alive:
+                logger.info("Redis connection established and verified via ping.")
+            else:
+                if settings.RATE_LIMIT_FAIL_OPEN:
+                    logger.warning(
+                        "Redis ping failed at startup; proceeding with fail-open rate limiting policy."
+                    )
+                else:
+                    logger.error(
+                        "Redis ping failed at startup and RATE_LIMIT_FAIL_OPEN is False."
+                    )
+                    raise RuntimeError("Redis connection failed with fail-closed policy.")
+    except Exception as exc:
+        if not settings.RATE_LIMIT_FAIL_OPEN and settings.RATE_LIMIT_ENABLED:
+            raise
+        logger.warning("Error during Redis startup initialization: %s", exc)
+
     try:
         yield
     finally:
+        # Shutdown: gracefully dispose Redis client and connection pool
+        try:
+            await redis_manager.close()
+        except Exception as exc:
+            logger.warning("Error during Redis disposal: %s", type(exc).__name__)
+
         # Shutdown: gracefully dispose database engine and pool even on exceptions
         try:
             await engine.dispose()

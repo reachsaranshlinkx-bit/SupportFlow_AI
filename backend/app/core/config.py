@@ -1,6 +1,7 @@
 from functools import lru_cache
+import ipaddress
 from typing import Any, Final
-from pydantic import field_validator, model_validator
+from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 
@@ -81,6 +82,116 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     JWT_ISSUER: str = "supportflow"
     JWT_AUDIENCE: str = "supportflow:api"
+
+    # Redis & Rate Limiting Settings
+    REDIS_URL: str = "redis://127.0.0.1:6379/0"
+    REDIS_SOCKET_TIMEOUT: float = 1.0
+    REDIS_CONNECT_TIMEOUT: float = 1.0
+
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_FAIL_OPEN: bool = True
+
+    # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
+    # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
+    # of trusted ingress/reverse proxies; broad private networks must not be trusted blindly.
+    RATE_LIMIT_TRUSTED_PROXIES: list[str] = [
+        "127.0.0.1",
+        "::1",
+    ]
+
+    # Route Rate Limit Defaults: tuple[int, int] as (max_requests, window_seconds)
+    RATE_LIMIT_LOGIN_IP: tuple[int, int] = (10, 60)
+    RATE_LIMIT_LOGIN_ACCOUNT: tuple[int, int] = (5, 900)
+    RATE_LIMIT_REGISTER_IP: tuple[int, int] = (5, 60)
+    RATE_LIMIT_REFRESH_IP: tuple[int, int] = (30, 60)
+    RATE_LIMIT_DEFAULT_IP: tuple[int, int] = (100, 60)
+
+    @field_validator("REDIS_URL")
+    @classmethod
+    def validate_redis_url(cls, v: str) -> str:
+        if not v or not isinstance(v, str) or not v.strip():
+            raise ValueError("REDIS_URL must be a non-empty string.")
+        clean_url = v.strip()
+        allowed_schemes = ("redis://", "rediss://", "unix://")
+        if not any(clean_url.startswith(scheme) for scheme in allowed_schemes):
+            raise ValueError(
+                f"Invalid REDIS_URL scheme: expected redis://, rediss://, or unix://, got '{clean_url}'."
+            )
+        return clean_url
+
+    @field_validator("REDIS_SOCKET_TIMEOUT", "REDIS_CONNECT_TIMEOUT")
+    @classmethod
+    def validate_positive_timeout(cls, v: float, info: ValidationInfo) -> float:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be a positive float, got {v}.")
+        return v
+
+    @field_validator("RATE_LIMIT_TRUSTED_PROXIES", mode="before")
+    @classmethod
+    def assemble_trusted_proxies(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.startswith("["):
+            return [i.strip() for i in v.split(",") if i.strip()]
+        return v
+
+    @field_validator("RATE_LIMIT_TRUSTED_PROXIES")
+    @classmethod
+    def validate_trusted_proxies(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("RATE_LIMIT_TRUSTED_PROXIES must not be empty.")
+        validated: list[str] = []
+        for entry in v:
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError("RATE_LIMIT_TRUSTED_PROXIES contains invalid or empty entry.")
+            clean_entry = entry.strip()
+            try:
+                net = ipaddress.ip_network(clean_entry, strict=False)
+                if net.prefixlen == 0:
+                    raise ValueError(
+                        f"RATE_LIMIT_TRUSTED_PROXIES cannot include wildcard 0.0.0.0/0 or ::/0: '{clean_entry}'"
+                    )
+            except ValueError as exc:
+                if "wildcard" in str(exc):
+                    raise
+                raise ValueError(
+                    f"Invalid IP address or CIDR network in RATE_LIMIT_TRUSTED_PROXIES: '{clean_entry}'"
+                ) from exc
+            validated.append(clean_entry)
+        return validated
+
+    @field_validator(
+        "RATE_LIMIT_LOGIN_IP",
+        "RATE_LIMIT_LOGIN_ACCOUNT",
+        "RATE_LIMIT_REGISTER_IP",
+        "RATE_LIMIT_REFRESH_IP",
+        "RATE_LIMIT_DEFAULT_IP",
+        mode="before",
+    )
+    @classmethod
+    def assemble_rate_limit_tuple(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            parts = [int(p.strip()) for p in v.split(",") if p.strip()]
+            return tuple(parts)
+        if isinstance(v, (list, tuple)):
+            return tuple(v)
+        return v
+
+    @field_validator(
+        "RATE_LIMIT_LOGIN_IP",
+        "RATE_LIMIT_LOGIN_ACCOUNT",
+        "RATE_LIMIT_REGISTER_IP",
+        "RATE_LIMIT_REFRESH_IP",
+        "RATE_LIMIT_DEFAULT_IP",
+    )
+    @classmethod
+    def validate_rate_limit_values(cls, v: tuple[int, int], info: ValidationInfo) -> tuple[int, int]:
+        if not isinstance(v, tuple) or len(v) != 2:
+            raise ValueError(f"{info.field_name} must be a pair of (max_requests, window_seconds).")
+        limit, window = v
+        if not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"{info.field_name} max_requests must be a positive integer, got {limit}.")
+        if not isinstance(window, int) or window <= 0:
+            raise ValueError(f"{info.field_name} window_seconds must be a positive integer, got {window}.")
+        return (limit, window)
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
