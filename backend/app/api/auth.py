@@ -21,13 +21,28 @@ from urllib.parse import urlparse
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+import redis.asyncio as aioredis
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, get_redis
+from app.core.audit import (
+    AuditEventType,
+    AuditOutcome,
+    log_audit_event,
+    mask_ip_address,
+)
 from app.core.config import Settings, settings as default_settings
+from app.core.rate_limit import (
+    RateLimitExceededException,
+    RateLimitPolicy,
+    RateLimiter,
+    TrustedProxyResolver,
+    hash_account_identifier,
+)
+from app.core.redis import get_redis_client
 from app.core.security import get_password_hash, verify_password_timing_safe
 from app.core.token import (
     TokenExpiredError,
@@ -70,6 +85,33 @@ CSRF_HEADER_NAME: Final[str] = "X-CSRF-Token"
 # Approved CSRF token lifetime: 7 days (604,800 seconds, matches refresh token TTL)
 CSRF_TOKEN_LIFETIME_SECONDS: Final[int] = 7 * 86400
 CSRF_MAX_FUTURE_SKEW_SECONDS: Final[int] = 60  # 60 seconds clock skew tolerance
+
+# Rate Limiters & IP Resolution
+proxy_resolver = TrustedProxyResolver()
+
+register_ip_limiter = RateLimiter(
+    policy=RateLimitPolicy(*default_settings.RATE_LIMIT_REGISTER_IP),
+    namespace="auth:register",
+    proxy_resolver=proxy_resolver,
+)
+
+login_ip_limiter = RateLimiter(
+    policy=RateLimitPolicy(*default_settings.RATE_LIMIT_LOGIN_IP),
+    namespace="auth:login:ip",
+    proxy_resolver=proxy_resolver,
+)
+
+login_account_limiter = RateLimiter(
+    policy=RateLimitPolicy(*default_settings.RATE_LIMIT_LOGIN_ACCOUNT),
+    namespace="auth:login:account",
+    proxy_resolver=proxy_resolver,
+)
+
+refresh_ip_limiter = RateLimiter(
+    policy=RateLimitPolicy(*default_settings.RATE_LIMIT_REFRESH_IP),
+    namespace="auth:refresh:ip",
+    proxy_resolver=proxy_resolver,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -299,13 +341,35 @@ def clear_auth_cookies(
 )
 async def register(
     req: UserRegisterRequest,
+    request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
 ) -> RegistrationResponse:
     """Register a new user account with timing and enumeration defenses."""
-    # 1. Compute Argon2id hash upfront for constant CPU execution time
+    client_ip = proxy_resolver.resolve(request)
+    masked_ip = mask_ip_address(client_ip)
+
+    # 1. IP-based rate limiting check
+    ip_res = await register_ip_limiter.check_ip(client_ip, redis_client=redis_client)
+    if not ip_res.allowed:
+        log_audit_event(
+            AuditEventType.RATE_LIMIT_EXCEEDED,
+            AuditOutcome.RATE_LIMITED,
+            metadata={
+                "scope": "auth.register",
+                "limit": ip_res.limit,
+                "window": register_ip_limiter.policy.window,
+                "remaining": ip_res.remaining,
+                "retry_after": ip_res.retry_after,
+                "client_ip_masked": masked_ip,
+            },
+        )
+        raise RateLimitExceededException(ip_res)
+
+    # 2. Compute Argon2id hash upfront for constant CPU execution time
     hashed_password = get_password_hash(req.password)
 
-    # 2. Prepare new user entity (default is_active=True, is_verified=False)
+    # 3. Prepare new user entity (default is_active=True, is_verified=False)
     new_user = User(
         email=req.email,
         full_name=req.full_name,
@@ -314,13 +378,13 @@ async def register(
         is_verified=False,
     )
 
-    # 3. Insert using nested transaction (savepoint) to handle duplicate email collision
+    # 4. Insert using nested transaction (savepoint) to handle duplicate email collision
+    is_expected_collision = False
     try:
         async with db.begin_nested():
             db.add(new_user)
             await db.flush()
     except IntegrityError as exc:
-        is_expected_collision = False
         orig = getattr(exc, "orig", None)
         sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
         err_msg = str(exc).lower()
@@ -337,8 +401,21 @@ async def register(
         else:
             raise
 
-    # 4. Outer db.commit() outside the IntegrityError handler
+    # 5. Outer db.commit() outside the IntegrityError handler
     await db.commit()
+
+    # 6. Audit successful registration only after database commit and only if genuinely created
+    if not is_expected_collision:
+        account_hash = hash_account_identifier(req.email)
+        log_audit_event(
+            AuditEventType.AUTH_REGISTER_SUCCESS,
+            AuditOutcome.SUCCESS,
+            actor_id=new_user.id,
+            metadata={
+                "client_ip_masked": masked_ip,
+                "target_identifier_hash": account_hash,
+            },
+        )
 
     return RegistrationResponse(message="Registration request received.")
 
@@ -355,16 +432,63 @@ async def login(
     request: Request,
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
 ) -> AuthTokenResponse:
     """Authenticate user credentials and deliver tokens via dual transport."""
-    # 1. Enforce universal Origin and client_type security policy
+    client_ip = proxy_resolver.resolve(request)
+    masked_ip = mask_ip_address(client_ip)
+    account_hash = hash_account_identifier(req.email)
+
+    # 1. IP-based rate limiting check (mitigates volumetric Argon2id compute DoS)
+    ip_res = await login_ip_limiter.check_ip(client_ip, redis_client=redis_client)
+    if not ip_res.allowed:
+        log_audit_event(
+            AuditEventType.RATE_LIMIT_EXCEEDED,
+            AuditOutcome.RATE_LIMITED,
+            metadata={
+                "scope": "auth.login.ip",
+                "limit": ip_res.limit,
+                "window": login_ip_limiter.policy.window,
+                "remaining": ip_res.remaining,
+                "retry_after": ip_res.retry_after,
+                "client_ip_masked": masked_ip,
+            },
+        )
+        raise RateLimitExceededException(ip_res)
+
+    # 2. Account-based lockout evaluation (non-consuming check prior to CPU-heavy password verification)
+    acct_check_res = await login_account_limiter.check_account(
+        req.email,
+        consume=False,
+        redis_client=redis_client,
+    )
+    if not acct_check_res.allowed:
+        log_audit_event(
+            AuditEventType.RATE_LIMIT_EXCEEDED,
+            AuditOutcome.RATE_LIMITED,
+            metadata={
+                "scope": "auth.login.account",
+                "limit": acct_check_res.limit,
+                "window": login_account_limiter.policy.window,
+                "remaining": acct_check_res.remaining,
+                "retry_after": acct_check_res.retry_after,
+                "client_ip_masked": masked_ip,
+                "target_identifier_hash": account_hash,
+            },
+        )
+        raise RateLimitExceededException(
+            acct_check_res,
+            detail="Account temporarily locked due to too many failed attempts. Please try again later.",
+        )
+
+    # 3. Enforce universal Origin and client_type security policy
     is_browser = validate_client_transport(
         request=request,
         client_type=req.client_type,
         settings_obj=default_settings,
     )
 
-    # 2. Case-insensitive user lookup, excluding soft-deleted accounts
+    # 4. Case-insensitive user lookup, excluding soft-deleted accounts
     stmt = select(User).where(
         func.lower(User.email) == req.email.lower(),
         User.deleted_at.is_(None),
@@ -372,23 +496,52 @@ async def login(
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
 
-    # 3. Constant-time password verification against stored hash or dummy hash
+    # 5. Constant-time password verification against stored hash or dummy hash
     stored_hash = user.hashed_password if user is not None else None
     if not verify_password_timing_safe(req.password, stored_hash):
+        # Verification failed! Record account failure in Redis (for both existing and non-existing accounts)
+        record_res = await login_account_limiter.record_account_failure(
+            req.email,
+            redis_client=redis_client,
+        )
+        current_failures = record_res.limit - record_res.remaining
+        log_audit_event(
+            AuditEventType.AUTH_LOGIN_FAILURE,
+            AuditOutcome.FAILED,
+            actor_id=user.id if user is not None else None,
+            reason_code="invalid_credentials",
+            metadata={
+                "client_ip_masked": masked_ip,
+                "target_identifier_hash": account_hash,
+                "failure_count": current_failures,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
 
-    # 4. Inactive account verification after successful credential match
+    # 6. Inactive account verification after successful credential match
     if not user.is_active:
+        log_audit_event(
+            AuditEventType.AUTH_LOGIN_FAILURE,
+            AuditOutcome.DENIED,
+            actor_id=user.id,
+            reason_code="inactive_account",
+            metadata={
+                "client_ip_masked": masked_ip,
+                "target_identifier_hash": account_hash,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Inactive user account",
         )
 
-    # 5. Create new session token pair
-    client_ip = request.client.host if request.client else None
+    # 7. Credential match is valid! Clear the account failure counter
+    await login_account_limiter.clear_account(req.email, redis_client=redis_client)
+
+    # 8. Create new session token pair
     user_agent = request.headers.get("User-Agent")
 
     token_pair = await create_token_session(
@@ -399,11 +552,22 @@ async def login(
         settings_obj=default_settings,
     )
 
-    # 6. Update last_login_at timestamp and commit transaction
+    # 9. Update last_login_at timestamp and commit transaction
     user.last_login_at = datetime.now(timezone.utc)
     await db.commit()
 
-    # 7. Deliver tokens according to client transport
+    # 10. Audit successful login strictly after transaction commit
+    log_audit_event(
+        AuditEventType.AUTH_LOGIN_SUCCESS,
+        AuditOutcome.SUCCESS,
+        actor_id=user.id,
+        metadata={
+            "client_ip_masked": masked_ip,
+            "target_identifier_hash": account_hash,
+        },
+    )
+
+    # 11. Deliver tokens according to client transport
     user_response = UserResponse.model_validate(user)
 
     if is_browser:
@@ -444,11 +608,33 @@ async def refresh(
     request: Request,
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
     body: TokenRefreshRequest | None = None,
 ) -> TokenRefreshResponse:
     """Rotate single-use refresh token and issue new token pair."""
-    # 1. Determine transport mechanism (cookie takes precedence)
+    client_ip = proxy_resolver.resolve(request)
+    masked_ip = mask_ip_address(client_ip)
+
+    # 1. IP-based rate limiting check
+    ip_res = await refresh_ip_limiter.check_ip(client_ip, redis_client=redis_client)
+    if not ip_res.allowed:
+        log_audit_event(
+            AuditEventType.RATE_LIMIT_EXCEEDED,
+            AuditOutcome.RATE_LIMITED,
+            metadata={
+                "scope": "auth.refresh",
+                "limit": ip_res.limit,
+                "window": refresh_ip_limiter.policy.window,
+                "remaining": ip_res.remaining,
+                "retry_after": ip_res.retry_after,
+                "client_ip_masked": masked_ip,
+            },
+        )
+        raise RateLimitExceededException(ip_res)
+
+    # 2. Determine transport mechanism (cookie takes precedence)
     cookie_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    actor_id: uuid.UUID | None = None
 
     if cookie_refresh:
         # Browser transport mode
@@ -495,6 +681,7 @@ async def refresh(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid or expired CSRF token",
             )
+        actor_id = token_record.user_id
     else:
         # Mobile/CLI JSON transport mode
         is_browser = False
@@ -519,8 +706,7 @@ async def refresh(
                 detail="Refresh token required in request body",
             )
 
-    # 2. Call single-use token rotation service
-    client_ip = request.client.host if request.client else None
+    # 3. Call single-use token rotation service
     user_agent = request.headers.get("User-Agent")
 
     try:
@@ -536,6 +722,15 @@ async def refresh(
         # rotate_refresh_token has revoked all tokens in the session family and flushed.
         # Commit the transaction so family revocation persists before returning 401.
         await db.commit()
+        log_audit_event(
+            AuditEventType.AUTH_TOKEN_REPLAY_DETECTED,
+            AuditOutcome.REPLAY_DETECTED,
+            actor_id=actor_id,
+            reason_code="replay_detected",
+            metadata={
+                "client_ip_masked": masked_ip,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token replay detected",
@@ -553,10 +748,20 @@ async def refresh(
             detail="Invalid or unknown refresh token",
         ) from exc
 
-    # 3. Commit successful rotation
+    # 4. Commit successful rotation
     await db.commit()
 
-    # 4. Deliver rotated tokens
+    # 5. Audit successful rotation (never log raw token strings or hashes)
+    log_audit_event(
+        AuditEventType.AUTH_TOKEN_ROTATED,
+        AuditOutcome.SUCCESS,
+        actor_id=actor_id,
+        metadata={
+            "client_ip_masked": masked_ip,
+        },
+    )
+
+    # 6. Deliver rotated tokens
     if is_browser:
         new_csrf = create_csrf_token(new_token_pair.family_id, settings_obj=default_settings)
         set_auth_cookies(
@@ -600,8 +805,12 @@ async def logout(
     body: LogoutRequest | None = None,
 ) -> MessageResponse:
     """Terminate authenticated session and revoke refresh token."""
+    client_ip = proxy_resolver.resolve(request)
+    masked_ip = mask_ip_address(client_ip)
+
     # 1. Determine transport mechanism (cookie takes precedence)
     cookie_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    actor_user_id: uuid.UUID | None = None
 
     if cookie_refresh:
         # Browser transport mode
@@ -647,6 +856,7 @@ async def logout(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid or expired CSRF token",
             )
+        actor_user_id = token_record.user_id
     else:
         # Mobile/CLI JSON transport mode
         is_browser = False
@@ -670,7 +880,7 @@ async def logout(
                 detail="Refresh token required in request body",
             )
 
-    # 2. Revoke presented refresh token
+    # 2. Revoke presented refresh token (handles repeated logout safely via idempotent revocation)
     if raw_refresh:
         await revoke_token(db, raw_refresh_token=raw_refresh)
     await db.commit()
@@ -678,6 +888,16 @@ async def logout(
     # 3. Clear session cookies for browser clients
     if is_browser:
         clear_auth_cookies(response, default_settings)
+
+    # 4. Audit successful logout strictly after database commit
+    log_audit_event(
+        AuditEventType.AUTH_LOGOUT,
+        AuditOutcome.SUCCESS,
+        actor_id=actor_user_id,
+        metadata={
+            "client_ip_masked": masked_ip,
+        },
+    )
 
     return MessageResponse(message="Successfully logged out")
 

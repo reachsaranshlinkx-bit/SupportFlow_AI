@@ -13,8 +13,9 @@ import logging
 from typing import Annotated
 import uuid
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+import redis.asyncio as aioredis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -273,6 +274,28 @@ def require_workspace_permission(
         context: Annotated[WorkspaceContext, Depends(get_current_workspace_context)],
     ) -> WorkspaceContext:
         if not has_workspace_permission(context.membership.role, permission):
+            from app.core.audit import (
+                AuditEventType,
+                AuditOutcome,
+                log_audit_event,
+            )
+
+            role_str = (
+                context.membership.role.value
+                if hasattr(context.membership.role, "value")
+                else str(context.membership.role)
+            )
+
+            log_audit_event(
+                AuditEventType.AUTHZ_PERMISSION_DENIED,
+                AuditOutcome.DENIED,
+                actor_id=context.user.id,
+                workspace_id=context.workspace.id,
+                reason_code="insufficient_permissions",
+                metadata={
+                    "role": role_str,
+                },
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Insufficient workspace permissions",
@@ -280,6 +303,13 @@ def require_workspace_permission(
         return context
 
     return permission_checker
+
+
+def get_redis(request: Request) -> aioredis.Redis:
+    """FastAPI dependency to retrieve shared Redis client from request app state or manager."""
+    from app.core.redis import get_redis_client
+
+    return get_redis_client(request)
 
 
 __all__ = [
@@ -290,4 +320,5 @@ __all__ = [
     "WorkspaceContext",
     "get_current_workspace_context",
     "require_workspace_permission",
+    "get_redis",
 ]
