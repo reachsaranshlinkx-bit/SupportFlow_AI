@@ -26,6 +26,9 @@ import uuid
 from app.models.membership import WorkspaceRole
 
 logger = logging.getLogger("supportflow.audit")
+logger.disabled = False
+if logger.level == logging.NOTSET:
+    logger.setLevel(logging.INFO)
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +423,8 @@ def log_audit_event(
     never raise unhandled exceptions into the caller's request transaction.
     """
     try:
+        if logger.disabled:
+            logger.disabled = False
         event = AuditEvent(
             event_type=event_type,
             outcome=outcome,

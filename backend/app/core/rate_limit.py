@@ -24,6 +24,7 @@ from app.core.config import Settings, settings as default_settings
 from app.core.redis import get_redis_client, redis_manager
 
 logger = logging.getLogger("supportflow.rate_limit")
+logger.disabled = False
 
 # Reserved identifier for requests where direct client peer socket is unavailable
 UNKNOWN_CLIENT_IDENTIFIER: Final[str] = "unknown_client"
