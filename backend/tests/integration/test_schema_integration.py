@@ -36,7 +36,7 @@ async def test_live_postgres_test_database_schema(test_engine):
             WHERE table_schema = 'public'
         """))
         db_tables = {row[0] for row in tables_res.fetchall()}
-        assert {"alembic_version", "workspaces", "users", "workspace_memberships"}.issubset(db_tables)
+        assert {"alembic_version", "workspaces", "users", "workspace_memberships", "refresh_tokens"}.issubset(db_tables)
 
         # Check expected indexes exist in pg_indexes
         indexes_res = await conn.execute(text("""
@@ -51,8 +51,13 @@ async def test_live_postgres_test_database_schema(test_engine):
             "ix_workspace_memberships_user_id",
             "ix_workspace_memberships_workspace_id",
             "ix_workspace_memberships_workspace_id_status",
+            "ix_workspace_memberships_invited_by_id",
             "uq_workspace_memberships_single_active_owner",
             "uq_workspace_memberships_workspace_id_user_id",
+            "ix_refresh_tokens_family_id",
+            "ix_refresh_tokens_user_id",
+            "ix_refresh_tokens_user_id_active",
+            "uq_refresh_tokens_token_hash",
         }
         assert expected_indexes.issubset(db_indexes)
 
@@ -67,15 +72,21 @@ async def test_live_postgres_test_database_schema(test_engine):
             "pk_users",
             "pk_workspaces",
             "pk_workspace_memberships",
+            "pk_refresh_tokens",
             "ck_users_email_not_empty",
             "ck_users_full_name_not_empty",
+            "ck_users_hashed_password_not_empty",
             "ck_workspaces_slug_format",
             "ck_workspaces_slug_length",
             "ck_workspaces_name_not_empty",
             "ck_workspace_memberships_role",
             "ck_workspace_memberships_status",
+            "ck_refresh_tokens_token_hash_length",
             "fk_workspace_memberships_workspace_id_workspaces",
             "fk_workspace_memberships_user_id_users",
+            "fk_workspace_memberships_invited_by_id_users",
+            "fk_refresh_tokens_user_id_users",
             "uq_workspace_memberships_workspace_id_user_id",
+            "uq_refresh_tokens_token_hash",
         }
         assert expected_constraints.issubset(db_constraints)

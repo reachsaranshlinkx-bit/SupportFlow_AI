@@ -17,7 +17,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "a6a859a6737c"
+EXPECTED_HEAD_REVISION: Final[str] = "b4f81c9d23e5"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
 
 EXPECTED_TABLES: Final[frozenset[str]] = frozenset({
@@ -25,6 +25,7 @@ EXPECTED_TABLES: Final[frozenset[str]] = frozenset({
     "workspaces",
     "users",
     "workspace_memberships",
+    "refresh_tokens",
 })
 
 EXPECTED_INDEXES: Final[frozenset[str]] = frozenset({
@@ -33,24 +34,35 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset({
     "ix_workspace_memberships_user_id",
     "ix_workspace_memberships_workspace_id",
     "ix_workspace_memberships_workspace_id_status",
+    "ix_workspace_memberships_invited_by_id",
     "uq_workspace_memberships_single_active_owner",
     "uq_workspace_memberships_workspace_id_user_id",
+    "ix_refresh_tokens_family_id",
+    "ix_refresh_tokens_user_id",
+    "ix_refresh_tokens_user_id_active",
+    "uq_refresh_tokens_token_hash",
 })
 
 EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset({
     "pk_users",
     "pk_workspaces",
     "pk_workspace_memberships",
+    "pk_refresh_tokens",
     "ck_users_email_not_empty",
     "ck_users_full_name_not_empty",
+    "ck_users_hashed_password_not_empty",
     "ck_workspaces_slug_format",
     "ck_workspaces_slug_length",
     "ck_workspaces_name_not_empty",
     "ck_workspace_memberships_role",
     "ck_workspace_memberships_status",
+    "ck_refresh_tokens_token_hash_length",
     "fk_workspace_memberships_workspace_id_workspaces",
     "fk_workspace_memberships_user_id_users",
+    "fk_workspace_memberships_invited_by_id_users",
+    "fk_refresh_tokens_user_id_users",
     "uq_workspace_memberships_workspace_id_user_id",
+    "uq_refresh_tokens_token_hash",
 })
 
 
@@ -307,3 +319,76 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
         # Clean up inserted record
         await conn.execute(text("DELETE FROM workspaces WHERE id = :id;"), {"id": ws_id})
         await conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_migration_upgrade_with_existing_users_backfill(migration_engine: AsyncEngine):
+    """Test 5: Verify that upgrading to b4f81c9d23e5 safely backfills pre-existing user records."""
+    async with migration_engine.connect() as conn:
+        await assert_migration_database(conn)
+
+    # 1. Downgrade to base revision a6a859a6737c (pre-auth schema)
+    await run_alembic_command(migration_engine, "downgrade", "a6a859a6737c")
+
+    try:
+        async with migration_engine.connect() as conn:
+            await assert_migration_database(conn)
+            rev = await get_current_revision(conn)
+            assert rev == "a6a859a6737c"
+
+            # Clean any old test records
+            await conn.execute(text("DELETE FROM workspace_memberships;"))
+            await conn.execute(text("DELETE FROM users;"))
+            await conn.commit()
+
+            # Insert pre-existing user using only Phase 2 columns
+            await conn.execute(
+                text("INSERT INTO users (email, full_name) VALUES ('legacy.user@example.com', 'Legacy Pre-Auth User');")
+            )
+            await conn.commit()
+
+        # 2. Upgrade to head revision b4f81c9d23e5
+        await run_alembic_command(migration_engine, "upgrade", EXPECTED_HEAD_REVISION)
+
+        # 3. Verify user record still exists and was backfilled with unusable password hash
+        async with migration_engine.connect() as conn:
+            await assert_migration_database(conn)
+            rev = await get_current_revision(conn)
+            assert rev == EXPECTED_HEAD_REVISION
+
+            res = await conn.execute(
+                text("SELECT email, full_name, hashed_password, is_verified, last_login_at FROM users WHERE email = 'legacy.user@example.com';")
+            )
+            row = res.fetchone()
+            assert row is not None
+            assert row[0] == "legacy.user@example.com"
+            assert row[1] == "Legacy Pre-Auth User"
+            assert row[2] == "$argon2id$v=19$m=65536,t=3,p=1$unusable_password_hash_placeholder"
+            assert row[3] is False
+            assert row[4] is None
+
+        # 4. Verify downgrade to a6a859a6737c drops the column while preserving the user row
+        await run_alembic_command(migration_engine, "downgrade", "a6a859a6737c")
+
+        async with migration_engine.connect() as conn:
+            await assert_migration_database(conn)
+            res = await conn.execute(
+                text("SELECT email, full_name FROM users WHERE email = 'legacy.user@example.com';")
+            )
+            row = res.fetchone()
+            assert row is not None
+            assert row[0] == "legacy.user@example.com"
+
+            # Clean up inserted record
+            await conn.execute(text("DELETE FROM users WHERE email = 'legacy.user@example.com';"))
+            await conn.commit()
+
+    finally:
+        # Always restore head revision
+        await run_alembic_command(migration_engine, "upgrade", EXPECTED_HEAD_REVISION)
+        async with migration_engine.connect() as conn:
+            await assert_migration_database(conn)
+            # Ensure zero domain rows remain
+            await conn.execute(text("DELETE FROM workspace_memberships;"))
+            await conn.execute(text("DELETE FROM users;"))
+            await conn.commit()

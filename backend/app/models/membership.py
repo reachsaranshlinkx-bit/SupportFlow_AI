@@ -77,6 +77,12 @@ class WorkspaceMembership(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         default=None,
     )
+    invited_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        default=None,
+    )
 
     __table_args__ = (
         UniqueConstraint(
@@ -94,6 +100,7 @@ class WorkspaceMembership(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         Index("ix_workspace_memberships_workspace_id", "workspace_id"),
         Index("ix_workspace_memberships_user_id", "user_id"),
+        Index("ix_workspace_memberships_invited_by_id", "invited_by_id"),
         Index(
             "ix_workspace_memberships_workspace_id_status",
             "workspace_id",
@@ -115,7 +122,13 @@ class WorkspaceMembership(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     user: Mapped[User] = relationship(
         "User",
+        foreign_keys=[user_id],
         back_populates="memberships",
+        lazy="raise",
+    )
+    invited_by: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[invited_by_id],
         lazy="raise",
     )
 
