@@ -8,7 +8,9 @@ export function useSidebarState() {
 
   useEffect(() => {
     const stored = localStorage.getItem('sf-sidebar-collapsed');
-    if (stored === 'true') setCollapsed(true);
+    if (stored === 'true') {
+      queueMicrotask(() => setCollapsed(true));
+    }
   }, []);
 
   useEffect(() => {

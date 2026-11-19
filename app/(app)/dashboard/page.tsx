@@ -300,7 +300,7 @@ export default function DashboardPage() {
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <div>
             <CardTitle className="text-base">Team Performance</CardTitle>
-            <CardDescription className="text-xs">This week's leaderboard</CardDescription>
+            <CardDescription className="text-xs">  This week&apos;s leaderboard</CardDescription>
           </div>
           <TrendingUp className="h-4 w-4 text-muted-foreground" />
         </CardHeader>
