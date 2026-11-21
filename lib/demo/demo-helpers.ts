@@ -337,3 +337,190 @@ export function filterTickets(
 export function getDemoMetadata(): DemoFixtureMetadata {
   return DEMO_METADATA;
 }
+
+// ============================================================================
+// Dashboard Analytics & Metrics Extraction
+// ============================================================================
+
+export interface DashboardDistributionItem<T> {
+  key: T;
+  label: string;
+  count: number;
+  percentage: number;
+  color: string;
+}
+
+export interface DashboardMetrics {
+  totalTickets: number;
+  openTickets: number;
+  pendingTickets: number;
+  resolvedTickets: number;
+  urgentTickets: number;
+  highPriorityTickets: number;
+  urgentOrHighTickets: number;
+  requiresApprovalTickets: number;
+  atRiskSlaTickets: number;
+  uniqueOrderCount: number;
+  totalOrderValueMinor: number;
+  statusDistribution: DashboardDistributionItem<TicketStatus>[];
+  categoryDistribution: DashboardDistributionItem<TicketCategory>[];
+  channelDistribution: DashboardDistributionItem<CommunicationChannel>[];
+  priorityDistribution: DashboardDistributionItem<TicketPriority>[];
+  atRiskTickets: SupportTicketDetail[];
+  approvalPendingTickets: SupportTicketDetail[];
+}
+
+/**
+ * Deterministically computes operational dashboard metrics strictly derived
+ * from the synthetic e-commerce ticket fixtures.
+ */
+export function getDashboardMetrics(): DashboardMetrics {
+  const tickets = DEMO_TICKETS;
+  const total = tickets.length;
+
+  const openTickets = tickets.filter((t) => t.status === 'open').length;
+  const pendingTickets = tickets.filter((t) => t.status === 'pending').length;
+  const resolvedTickets = tickets.filter((t) => t.status === 'resolved').length;
+
+  const urgentTickets = tickets.filter((t) => t.priority === 'urgent').length;
+  const highPriorityTickets = tickets.filter((t) => t.priority === 'high').length;
+  const urgentOrHighTickets = urgentTickets + highPriorityTickets;
+
+  const approvalPendingTickets = tickets.filter(
+    (t) => t.aiInvestigation.proposedAction.requiresSupervisorApproval
+  );
+  const requiresApprovalTickets = approvalPendingTickets.length;
+
+  const atRiskTickets = tickets.filter((t) => t.slaRemainingMinutes <= 60);
+  const atRiskSlaTickets = atRiskTickets.length;
+
+  // Deduplicate orders by unique orderNumber to ensure each unique order is counted exactly once
+  const uniqueOrders = new Map<string, CustomerOrderSummary>();
+  tickets.forEach((t) => {
+    if (t.order && t.order.orderNumber) {
+      uniqueOrders.set(t.order.orderNumber, t.order);
+    }
+  });
+
+  const uniqueOrderCount = uniqueOrders.size;
+  const totalOrderValueMinor = Array.from(uniqueOrders.values()).reduce(
+    (acc, order) => acc + order.totalMinor,
+    0
+  );
+
+  // Status distribution
+  const statusMap: Record<TicketStatus, { count: number; color: string; label: string }> = {
+    open: { count: openTickets, color: '#3b82f6', label: 'Open' },
+    pending: { count: pendingTickets, color: '#f59e0b', label: 'Pending' },
+    resolved: { count: resolvedTickets, color: '#10b981', label: 'Resolved' },
+    closed: { count: 0, color: '#6b7280', label: 'Closed' },
+  };
+
+  const statusDistribution: DashboardDistributionItem<TicketStatus>[] = (
+    Object.keys(statusMap) as TicketStatus[]
+  )
+    .filter((s) => statusMap[s].count > 0)
+    .map((s) => ({
+      key: s,
+      label: statusMap[s].label,
+      count: statusMap[s].count,
+      percentage: total > 0 ? Math.round((statusMap[s].count / total) * 100) : 0,
+      color: statusMap[s].color,
+    }));
+
+  // Category distribution
+  const categoryCounts: Partial<Record<TicketCategory, number>> = {};
+  tickets.forEach((t) => {
+    categoryCounts[t.category] = (categoryCounts[t.category] || 0) + 1;
+  });
+
+  const categoryColors: Record<TicketCategory, string> = {
+    damaged_item: '#ef4444',
+    delivery_delay: '#f59e0b',
+    return_refund: '#3b82f6',
+    billing_issue: '#ec4899',
+    order_cancellation: '#8b5cf6',
+    warranty_claim: '#06b6d4',
+    product_inquiry: '#10b981',
+  };
+
+  const categoryDistribution: DashboardDistributionItem<TicketCategory>[] = (
+    Object.keys(categoryCounts) as TicketCategory[]
+  ).map((cat) => ({
+    key: cat,
+    label: getTicketCategoryLabel(cat),
+    count: categoryCounts[cat] || 0,
+    percentage: total > 0 ? Math.round(((categoryCounts[cat] || 0) / total) * 100) : 0,
+    color: categoryColors[cat] || '#64748b',
+  }));
+
+  // Channel distribution
+  const channelCounts: Partial<Record<CommunicationChannel, number>> = {};
+  tickets.forEach((t) => {
+    channelCounts[t.channel] = (channelCounts[t.channel] || 0) + 1;
+  });
+
+  const channelColors: Record<CommunicationChannel, string> = {
+    email: '#3b82f6',
+    chat: '#10b981',
+    web: '#8b5cf6',
+    phone: '#f59e0b',
+  };
+
+  const channelDistribution: DashboardDistributionItem<CommunicationChannel>[] = (
+    Object.keys(channelCounts) as CommunicationChannel[]
+  ).map((ch) => ({
+    key: ch,
+    label: getChannelLabel(ch),
+    count: channelCounts[ch] || 0,
+    percentage: total > 0 ? Math.round(((channelCounts[ch] || 0) / total) * 100) : 0,
+    color: channelColors[ch] || '#64748b',
+  }));
+
+  // Priority distribution
+  const priorityCounts: Record<TicketPriority, number> = {
+    urgent: urgentTickets,
+    high: highPriorityTickets,
+    normal: tickets.filter((t) => t.priority === 'normal').length,
+    low: tickets.filter((t) => t.priority === 'low').length,
+  };
+
+  const priorityColors: Record<TicketPriority, string> = {
+    urgent: '#ef4444',
+    high: '#f97316',
+    normal: '#3b82f6',
+    low: '#64748b',
+  };
+
+  const priorityDistribution: DashboardDistributionItem<TicketPriority>[] = (
+    Object.keys(priorityCounts) as TicketPriority[]
+  )
+    .filter((p) => priorityCounts[p] > 0)
+    .map((p) => ({
+      key: p,
+      label: p.charAt(0).toUpperCase() + p.slice(1),
+      count: priorityCounts[p],
+      percentage: total > 0 ? Math.round((priorityCounts[p] / total) * 100) : 0,
+      color: priorityColors[p],
+    }));
+
+  return {
+    totalTickets: total,
+    openTickets,
+    pendingTickets,
+    resolvedTickets,
+    urgentTickets,
+    highPriorityTickets,
+    urgentOrHighTickets,
+    requiresApprovalTickets,
+    atRiskSlaTickets,
+    uniqueOrderCount,
+    totalOrderValueMinor,
+    statusDistribution,
+    categoryDistribution,
+    channelDistribution,
+    priorityDistribution,
+    atRiskTickets,
+    approvalPendingTickets,
+  };
+}
