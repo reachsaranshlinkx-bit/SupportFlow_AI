@@ -37,6 +37,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { getTicketById } from '@/lib/demo/demo-helpers';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -121,10 +122,23 @@ export function Topbar() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const currentMeta = routeMetadata[pathname] ?? {
-    section: 'SupportFlow',
-    title: 'Operations',
-  };
+  const currentMeta = React.useMemo(() => {
+    if (routeMetadata[pathname]) {
+      return routeMetadata[pathname];
+    }
+    if (pathname.startsWith('/tickets/')) {
+      const ticketParam = pathname.replace('/tickets/', '');
+      const ticket = getTicketById(ticketParam);
+      return {
+        section: 'Operations',
+        title: ticket ? `Ticket ${ticket.displayId}` : `Ticket ${ticketParam.toUpperCase()}`,
+      };
+    }
+    return {
+      section: 'SupportFlow',
+      title: 'Operations',
+    };
+  }, [pathname]);
 
   const renderMobileNavItem = (item: NavItem) => {
     const Icon = iconMap[item.icon] || Sparkles;

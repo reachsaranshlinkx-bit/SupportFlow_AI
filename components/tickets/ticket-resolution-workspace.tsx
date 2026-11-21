@@ -17,21 +17,53 @@ import { AiInvestigationPanel } from './ai-investigation-panel';
 interface TicketResolutionWorkspaceProps {
   initialTicketId?: string;
   initialTickets?: SupportTicketDetail[];
+  onTicketSelect?: (ticketId: string) => void;
   className?: string;
 }
 
 export function TicketResolutionWorkspace({
   initialTicketId,
   initialTickets = DEMO_TICKETS,
+  onTicketSelect,
   className,
 }: TicketResolutionWorkspaceProps) {
   // Local state for tickets so user status / reply modifications persist in session
   const [ticketsState, setTicketsState] = React.useState<SupportTicketDetail[]>(initialTickets);
 
-  // Active selected ticket ID
+  // Active selected ticket ID with prop change tracking
+  const [prevInitialId, setPrevInitialId] = React.useState(initialTicketId);
   const [selectedTicketId, setSelectedTicketId] = React.useState<string>(
     initialTicketId || (initialTickets.length > 0 ? initialTickets[0].id : '')
   );
+
+  // Synchronize state during render when initialTicketId prop updates
+  if (initialTicketId && initialTicketId !== prevInitialId) {
+    setPrevInitialId(initialTicketId);
+    setSelectedTicketId(initialTicketId);
+  }
+
+  // Sync with browser back/forward (popstate)
+  React.useEffect(() => {
+    const handlePopState = (event: PopStateEvent) => {
+      if (typeof window === 'undefined') return;
+
+      if (event.state && typeof event.state.ticketId === 'string') {
+        setSelectedTicketId(event.state.ticketId);
+        return;
+      }
+
+      const pathParts = window.location.pathname.split('/').filter(Boolean);
+      const ticketsIndex = pathParts.indexOf('tickets');
+      if (ticketsIndex !== -1 && pathParts[ticketsIndex + 1]) {
+        setSelectedTicketId(pathParts[ticketsIndex + 1]);
+      } else if (ticketsIndex !== -1 && initialTicketId) {
+        setSelectedTicketId(initialTicketId);
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [initialTicketId]);
 
   // Panel collapse states for desktop
   const [leftCollapsed, setLeftCollapsed] = React.useState(false);
@@ -42,19 +74,34 @@ export function TicketResolutionWorkspace({
     'conversation'
   );
 
-  // Find active ticket
+  // Find active ticket (resilient to both ID and displayId)
   const activeTicket = React.useMemo(() => {
     return (
-      ticketsState.find((t) => t.id === selectedTicketId) ||
-      ticketsState[0]
+      ticketsState.find(
+        (t) =>
+          t.id.toLowerCase() === selectedTicketId.toLowerCase() ||
+          t.displayId.toLowerCase() === selectedTicketId.toLowerCase()
+      ) || ticketsState[0]
     );
   }, [ticketsState, selectedTicketId]);
 
-  // Handle ticket selection with mobile tab switch
-  const handleSelectTicket = (id: string) => {
-    setSelectedTicketId(id);
-    setMobileTab('conversation');
-  };
+  // Handle ticket selection with mobile tab switch and URL sync
+  const handleSelectTicket = React.useCallback(
+    (id: string) => {
+      setSelectedTicketId(id);
+      setMobileTab('conversation');
+
+      if (onTicketSelect) {
+        onTicketSelect(id);
+      } else if (typeof window !== 'undefined') {
+        const targetPath = `/tickets/${id}`;
+        if (window.location.pathname !== targetPath) {
+          window.history.pushState({ ticketId: id }, '', targetPath);
+        }
+      }
+    },
+    [onTicketSelect]
+  );
 
   // Handle status update
   const handleStatusChange = (newStatus: TicketStatus) => {
@@ -120,13 +167,13 @@ export function TicketResolutionWorkspace({
         e.preventDefault();
         const currentIndex = ticketsState.findIndex((t) => t.id === selectedTicketId);
         if (currentIndex < ticketsState.length - 1) {
-          setSelectedTicketId(ticketsState[currentIndex + 1].id);
+          handleSelectTicket(ticketsState[currentIndex + 1].id);
         }
       } else if (e.key === 'k' || e.key === 'ArrowUp') {
         e.preventDefault();
         const currentIndex = ticketsState.findIndex((t) => t.id === selectedTicketId);
         if (currentIndex > 0) {
-          setSelectedTicketId(ticketsState[currentIndex - 1].id);
+          handleSelectTicket(ticketsState[currentIndex - 1].id);
         }
       } else if (e.key === '[') {
         e.preventDefault();
@@ -139,12 +186,12 @@ export function TicketResolutionWorkspace({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [ticketsState, selectedTicketId]);
+  }, [ticketsState, selectedTicketId, handleSelectTicket]);
 
   return (
     <div
       className={cn(
-        'flex flex-col h-[calc(100vh-4.5rem)] rounded-xl border border-border/80 bg-card overflow-hidden shadow-sm',
+        'flex flex-col h-[calc(100vh-8.5rem)] min-h-[640px] rounded-xl border border-border/80 bg-card overflow-hidden shadow-sm',
         className
       )}
     >

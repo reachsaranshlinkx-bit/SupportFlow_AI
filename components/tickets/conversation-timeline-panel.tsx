@@ -46,6 +46,21 @@ interface ConversationTimelinePanelProps {
 const statusOptions: TicketStatus[] = ['open', 'pending', 'resolved', 'closed'];
 const priorityOptions: TicketPriority[] = ['low', 'normal', 'high', 'urgent'];
 
+// Date formatter — module scope, outside React component
+function formatTicketDate(value: string): string {
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return 'Unknown date';
+  }
+
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const year = date.getUTCFullYear();
+
+  return `${day}/${month}/${year}`;
+}
+
 export function ConversationTimelinePanel({
   ticket,
   onSendReply,
@@ -218,19 +233,24 @@ export function ConversationTimelinePanel({
         </div>
       </div>
 
+
       {/* Scrollable Message Timeline */}
       <ScrollArea className="flex-1 p-5">
         <div className="flex flex-col gap-4 max-w-3xl mx-auto pb-4">
+
           {/* Timeline start marker */}
           <div className="flex items-center justify-center my-1">
             <span className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground/70 bg-muted/50 px-2 py-0.5 rounded-full border border-border/50">
-              Conversation Started on {new Date(ticket.createdAt).toLocaleDateString()}
+              Conversation Started on {formatTicketDate(ticket.createdAt)}
             </span>
           </div>
 
           {/* Chronological Messages */}
           {ticket.messages.map((message) => (
-            <TicketMessageBubble key={message.id} message={message} />
+            <TicketMessageBubble
+              key={message.id}
+              message={message}
+            />
           ))}
 
           <div ref={messagesEndRef} />
@@ -240,7 +260,10 @@ export function ConversationTimelinePanel({
       {/* Composer at Bottom */}
       <div className="border-t bg-card/60 p-4 backdrop-blur-sm">
         <div className="max-w-3xl mx-auto">
-          <TicketReplyComposer ticket={ticket} onSendReply={onSendReply} />
+          <TicketReplyComposer
+            ticket={ticket}
+            onSendReply={onSendReply}
+          />
         </div>
       </div>
     </section>

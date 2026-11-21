@@ -133,12 +133,18 @@ export function TicketMessageBubble({
 
   // Format ISO timestamp into human readable time
   const formattedTime = React.useMemo(() => {
-    try {
-      const d = new Date(message.timestamp);
-      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    } catch {
-      return message.timestamp;
+    const date = new Date(message.timestamp);
+
+    if (Number.isNaN(date.getTime())) {
+      return 'Unknown time';
     }
+
+    return new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'UTC',
+    }).format(date);
   }, [message.timestamp]);
 
   // 1. Internal Note Visual Treatment (Amber Card with Lock)

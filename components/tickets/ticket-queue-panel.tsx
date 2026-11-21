@@ -225,7 +225,10 @@ export function TicketQueuePanel({
               <TicketQueueItem
                 key={ticket.id}
                 ticket={ticket}
-                isSelected={ticket.id === selectedTicketId}
+                isSelected={
+                  ticket.id.toLowerCase() === selectedTicketId.toLowerCase() ||
+                  ticket.displayId.toLowerCase() === selectedTicketId.toLowerCase()
+                }
                 onSelect={() => onSelectTicket(ticket.id)}
               />
             ))}
