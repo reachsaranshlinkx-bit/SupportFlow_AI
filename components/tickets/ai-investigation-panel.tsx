@@ -1,6 +1,7 @@
 'use client';
 
 import * as React from 'react';
+import Link from 'next/link';
 import {
   Sparkles,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   FileText,
   Wrench,
   User,
+  ExternalLink,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -350,9 +352,16 @@ export function AiInvestigationPanel({
                     className="rounded-lg border border-border/60 bg-muted/20 p-2.5 space-y-1.5"
                   >
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-foreground truncate max-w-[220px]">
-                        {cite.articleTitle}
-                      </span>
+                      <Link
+                        href={`/knowledge-base?article=${cite.articleId}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-foreground hover:text-primary hover:underline truncate max-w-[220px] flex items-center gap-1 group"
+                        title={`View ${cite.articleTitle} in Knowledge Base`}
+                      >
+                        <span className="truncate">{cite.articleTitle}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity text-primary" />
+                      </Link>
                       <Badge variant="outline" className="text-[10px] text-primary border-primary/30 font-mono">
                         {Math.round(cite.relevanceScore * 100)}% match
                       </Badge>

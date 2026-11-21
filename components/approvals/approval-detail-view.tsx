@@ -247,9 +247,16 @@ export function ApprovalDetailView({
                   className="rounded-lg border border-border/80 bg-muted/20 p-3 space-y-1.5 text-xs"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-foreground">
-                      {cite.articleTitle}
-                    </span>
+                    <Link
+                      href={`/knowledge-base?article=${cite.articleId}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-semibold text-foreground hover:text-primary hover:underline flex items-center gap-1.5 group"
+                      title={`View ${cite.articleTitle} in Knowledge Base`}
+                    >
+                      <span>{cite.articleTitle}</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity text-primary" />
+                    </Link>
                     <Badge variant="outline" className="text-[10px] text-primary border-primary/30 font-mono">
                       {Math.round(cite.relevanceScore * 100)}% match
                     </Badge>

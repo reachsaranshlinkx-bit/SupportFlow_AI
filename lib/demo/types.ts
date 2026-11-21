@@ -119,6 +119,51 @@ export interface PolicyCitation {
   citationUrl: string;
 }
 
+export type PolicyCategory =
+  | 'damaged_goods'
+  | 'shipping_delivery'
+  | 'returns_refunds'
+  | 'billing'
+  | 'cancellation'
+  | 'warranty'
+  | 'vip_courtesy'
+  | 'general';
+
+export type PolicyDocumentStatus = 'published' | 'under_review' | 'archived';
+
+export interface PolicyDocumentSection {
+  sectionNumber: string;
+  title: string;
+  content: string;
+}
+
+export interface PolicyVersionRecord {
+  version: string;
+  effectiveDate: string;
+  updatedDate: string;
+  summary: string;
+  author: string;
+}
+
+export interface PolicyDocument {
+  id: string; // e.g. "KB-POL-03" (matches citation.articleId)
+  slug: string;
+  title: string;
+  category: PolicyCategory;
+  categoryLabel: string;
+  version: string;
+  status: PolicyDocumentStatus;
+  effectiveDate: string;
+  updatedDate: string;
+  author: string;
+  summary: string;
+  tags: string[];
+  sections: PolicyDocumentSection[];
+  versionHistory: PolicyVersionRecord[];
+  relatedTicketIds: string[];
+  isDemo: true;
+}
+
 export type ToolExecutionStatus = 'success' | 'failed' | 'cached';
 
 export interface ToolExecutionRecord {

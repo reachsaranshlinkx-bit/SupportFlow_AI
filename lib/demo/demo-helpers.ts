@@ -18,6 +18,7 @@ import {
   CustomerProfile,
   CustomerOrderSummary,
   DemoFixtureMetadata,
+  PolicyDocument,
 } from './types';
 import {
   DEMO_TICKETS,
@@ -25,6 +26,7 @@ import {
   DEMO_ORDERS,
   DEMO_METADATA,
 } from './ecommerce-fixtures';
+import { DEMO_POLICY_DOCUMENTS } from './knowledge-fixtures';
 
 // ============================================================================
 // Currency & Monetary Formatting
@@ -522,5 +524,122 @@ export function getDashboardMetrics(): DashboardMetrics {
     priorityDistribution,
     atRiskTickets,
     approvalPendingTickets,
+  };
+}
+
+// ============================================================================
+// Knowledge Base & Policy Helpers
+// ============================================================================
+
+/**
+ * Returns all synthetic policy documents.
+ */
+export function getAllPolicyDocuments(): PolicyDocument[] {
+  return DEMO_POLICY_DOCUMENTS;
+}
+
+/**
+ * Retrieves a policy document by ID (e.g. 'KB-POL-03') or slug (e.g. 'damaged-goods').
+ */
+export function getPolicyDocumentById(idOrSlug: string): PolicyDocument | undefined {
+  const normalized = idOrSlug.trim().toLowerCase();
+  return DEMO_POLICY_DOCUMENTS.find(
+    (doc) => doc.id.toLowerCase() === normalized || doc.slug.toLowerCase() === normalized
+  );
+}
+
+/**
+ * Retrieves all tickets that cite a specific policy document ID or slug.
+ */
+export function getTicketsCitingPolicy(policyId: string): SupportTicketDetail[] {
+  const normalized = policyId.trim().toLowerCase();
+  return DEMO_TICKETS.filter((ticket) =>
+    ticket.aiInvestigation.citations.some(
+      (cite) => cite.articleId.toLowerCase() === normalized
+    )
+  );
+}
+
+/**
+ * Filters policy documents by text search query, category, and status.
+ */
+export function filterPolicyDocuments(
+  query = '',
+  category = 'all',
+  status = 'all'
+): PolicyDocument[] {
+  const cleanQuery = query.trim().toLowerCase();
+  const cleanCategory = category.trim().toLowerCase();
+  const cleanStatus = status.trim().toLowerCase();
+
+  return DEMO_POLICY_DOCUMENTS.filter((doc) => {
+    // Category match
+    if (cleanCategory !== 'all' && doc.category.toLowerCase() !== cleanCategory) {
+      return false;
+    }
+
+    // Status match
+    if (cleanStatus !== 'all' && doc.status.toLowerCase() !== cleanStatus) {
+      return false;
+    }
+
+    // Text search query across ID, title, summary, author, tags, and section content
+    if (cleanQuery) {
+      const matchId = doc.id.toLowerCase().includes(cleanQuery);
+      const matchTitle = doc.title.toLowerCase().includes(cleanQuery);
+      const matchSummary = doc.summary.toLowerCase().includes(cleanQuery);
+      const matchAuthor = doc.author.toLowerCase().includes(cleanQuery);
+      const matchTag = doc.tags.some((tag) => tag.toLowerCase().includes(cleanQuery));
+      const matchSection = doc.sections.some(
+        (sec) =>
+          sec.title.toLowerCase().includes(cleanQuery) ||
+          sec.content.toLowerCase().includes(cleanQuery)
+      );
+
+      if (!matchId && !matchTitle && !matchSummary && !matchAuthor && !matchTag && !matchSection) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
+export interface KnowledgeBaseMetrics {
+  totalArticles: number;
+  publishedCount: number;
+  underReviewCount: number;
+  totalCategories: number;
+  totalActiveCitations: number;
+  citedArticleCount: number;
+}
+
+/**
+ * Deterministically computes aggregate Knowledge Base statistics for the demo workspace.
+ */
+export function getKnowledgeBaseMetrics(): KnowledgeBaseMetrics {
+  const totalArticles = DEMO_POLICY_DOCUMENTS.length;
+  const publishedCount = DEMO_POLICY_DOCUMENTS.filter((d) => d.status === 'published').length;
+  const underReviewCount = DEMO_POLICY_DOCUMENTS.filter((d) => d.status === 'under_review').length;
+  const categories = new Set(DEMO_POLICY_DOCUMENTS.map((d) => d.category));
+
+  // Count total citations across all tickets
+  let totalActiveCitations = 0;
+  const citedArticleIds = new Set<string>();
+
+  for (const ticket of DEMO_TICKETS) {
+    for (const cite of ticket.aiInvestigation.citations) {
+      totalActiveCitations++;
+      citedArticleIds.add(cite.articleId.toLowerCase());
+    }
+  }
+
+  return {
+    totalArticles,
+    publishedCount,
+    underReviewCount,
+    totalCategories: categories.size,
+    totalActiveCitations,
+    citedArticleCount: citedArticleIds.size,
   };
 }
