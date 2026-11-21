@@ -49,7 +49,7 @@ import {
 
 export default function DashboardPage() {
   const mounted = React.useSyncExternalStore(
-    () => () => {},
+    () => () => { },
     () => true,
     () => false
   );
@@ -130,7 +130,9 @@ export default function DashboardPage() {
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground leading-relaxed">
-              2 tickets are nearing their SLA deadlines and 2 high-value resolution actions require supervisor review before execution.
+              {metrics.atRiskSlaTickets} tickets are nearing their SLA
+              deadlines and {metrics.requiresApprovalTickets} high-value
+              resolution actions require supervisor review before execution.
             </p>
           </div>
           <Button asChild variant="outline" size="sm" className="h-8 text-xs shrink-0 border-warning/40 hover:bg-warning/10">
