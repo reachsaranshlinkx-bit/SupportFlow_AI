@@ -1,5 +1,5 @@
 'use client';
-
+import { RecentActivityFeed } from '@/components/dashboard/recent-activity-feed';
 import * as React from 'react';
 import Link from 'next/link';
 import {
@@ -604,6 +604,10 @@ export default function DashboardPage() {
           </div>
         </CardContent>
       </Card>
+
+      {/* Recent Activity Feed */}
+      <RecentActivityFeed />
+
     </div>
   );
 }
