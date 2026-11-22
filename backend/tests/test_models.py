@@ -4,11 +4,11 @@ Validates Workspace, User, and WorkspaceMembership model definitions,
 constraints, functional indexes, mixin inheritance, normalization, and relationships.
 """
 
-from datetime import datetime, timedelta, timezone
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import CheckConstraint, ForeignKeyConstraint, Index, UniqueConstraint
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex
 
@@ -17,6 +17,8 @@ from app.db.base import Base
 pytestmark = pytest.mark.unit
 
 from app.models import (
+    Customer,
+    CustomerTier,
     MembershipStatus,
     RefreshToken,
     User,
@@ -24,7 +26,6 @@ from app.models import (
     WorkspaceMembership,
     WorkspaceRole,
 )
-
 
 # -----------------------------------------------------------------------------
 # Metadata Registration & Table/Column Inspection
@@ -38,6 +39,7 @@ def test_models_registered_in_base_metadata():
     assert "users" in tables
     assert "workspace_memberships" in tables
     assert "refresh_tokens" in tables
+    assert "customers" in tables
 
 
 def test_workspace_table_and_column_names():
@@ -158,7 +160,12 @@ def test_uuid_primary_keys_and_mixins():
         user_id=user.id,
         token_hash="a" * 64,
         family_id=uuid.uuid4(),
-        expires_at=datetime.now(timezone.utc),
+        expires_at=datetime.now(UTC),
+    )
+    customer = Customer(
+        workspace_id=workspace.id,
+        full_name="Customer Mixin",
+        email="custmixin@example.com",
     )
 
     # UUID primary keys
@@ -170,6 +177,8 @@ def test_uuid_primary_keys_and_mixins():
     assert membership.id.version == 4
     assert isinstance(token.id, uuid.UUID)
     assert token.id.version == 4
+    assert isinstance(customer.id, uuid.UUID)
+    assert customer.id.version == 4
 
     # Timestamp mixin
     assert isinstance(workspace.created_at, datetime)
@@ -180,12 +189,16 @@ def test_uuid_primary_keys_and_mixins():
     assert isinstance(membership.updated_at, datetime)
     assert isinstance(token.created_at, datetime)
     assert isinstance(token.updated_at, datetime)
+    assert isinstance(customer.created_at, datetime)
+    assert isinstance(customer.updated_at, datetime)
 
     # SoftDelete mixin
     assert workspace.deleted_at is None
     assert not workspace.is_deleted
     assert user.deleted_at is None
     assert not user.is_deleted
+    assert customer.deleted_at is None
+    assert not customer.is_deleted
     assert not hasattr(membership, "deleted_at")
 
 
@@ -390,7 +403,10 @@ def test_workspace_constraints_and_functional_indexes():
     assert lower_slug_idx.unique is True
 
     ddl = str(CreateIndex(lower_slug_idx).compile(dialect=postgresql.dialect()))
-    assert "CREATE UNIQUE INDEX uq_workspaces_lower_slug ON workspaces (lower(slug))" in ddl
+    assert (
+        "CREATE UNIQUE INDEX uq_workspaces_lower_slug ON workspaces (lower(slug))"
+        in ddl
+    )
 
 
 def test_user_constraints_and_functional_indexes():
@@ -458,7 +474,9 @@ def test_refresh_token_constraints_and_indexes():
     assert fk.name == "fk_refresh_tokens_user_id_users"
 
     # Unique constraint on token_hash
-    unique_constraints = [c for c in table.constraints if isinstance(c, UniqueConstraint)]
+    unique_constraints = [
+        c for c in table.constraints if isinstance(c, UniqueConstraint)
+    ]
     assert len(unique_constraints) == 1
     assert unique_constraints[0].name == "uq_refresh_tokens_token_hash"
     assert set(unique_constraints[0].columns.keys()) == {"token_hash"}
@@ -490,10 +508,14 @@ def test_user_hashed_password_validation():
         User(email="user@test.com", full_name="User", hashed_password=12345)  # type: ignore
 
     # Empty or whitespace-only rejected
-    with pytest.raises(ValueError, match="Hashed password cannot be empty or whitespace-only"):
+    with pytest.raises(
+        ValueError, match="Hashed password cannot be empty or whitespace-only"
+    ):
         User(email="user@test.com", full_name="User", hashed_password="")
 
-    with pytest.raises(ValueError, match="Hashed password cannot be empty or whitespace-only"):
+    with pytest.raises(
+        ValueError, match="Hashed password cannot be empty or whitespace-only"
+    ):
         User(email="user@test.com", full_name="User", hashed_password="   ")
 
     # Exceeding 255 chars rejected
@@ -512,7 +534,7 @@ def test_refresh_token_validation():
         user_id=user_id,
         token_hash=valid_hash,
         family_id=family_id,
-        expires_at=datetime.now(timezone.utc),
+        expires_at=datetime.now(UTC),
     )
     assert token.token_hash == valid_hash
 
@@ -521,7 +543,7 @@ def test_refresh_token_validation():
         user_id=user_id,
         token_hash=("A" * 32) + ("b" * 32),
         family_id=family_id,
-        expires_at=datetime.now(timezone.utc),
+        expires_at=datetime.now(UTC),
     )
     assert token_upper.token_hash == ("a" * 32) + ("b" * 32)
 
@@ -531,7 +553,7 @@ def test_refresh_token_validation():
             user_id=user_id,
             token_hash="a" * 63,
             family_id=family_id,
-            expires_at=datetime.now(timezone.utc),
+            expires_at=datetime.now(UTC),
         )
 
     # Non-hex characters rejected
@@ -540,7 +562,7 @@ def test_refresh_token_validation():
             user_id=user_id,
             token_hash=("z" * 64),
             family_id=family_id,
-            expires_at=datetime.now(timezone.utc),
+            expires_at=datetime.now(UTC),
         )
 
     # Non-string rejected
@@ -549,7 +571,7 @@ def test_refresh_token_validation():
             user_id=user_id,
             token_hash=12345,  # type: ignore
             family_id=family_id,
-            expires_at=datetime.now(timezone.utc),
+            expires_at=datetime.now(UTC),
         )
 
     # Timezone-aware UTC datetime accepted
@@ -557,9 +579,9 @@ def test_refresh_token_validation():
         user_id=user_id,
         token_hash=valid_hash,
         family_id=family_id,
-        expires_at=datetime.now(timezone.utc),
+        expires_at=datetime.now(UTC),
     )
-    assert token_utc.expires_at.tzinfo == timezone.utc
+    assert token_utc.expires_at.tzinfo == UTC
 
     # Other timezone-aware datetime accepted
     other_tz = timezone(timedelta(hours=5, minutes=30))
@@ -572,7 +594,9 @@ def test_refresh_token_validation():
     assert token_tz.expires_at.tzinfo == other_tz
 
     # Naive datetime rejected
-    with pytest.raises(ValueError, match="expires_at must be a timezone-aware datetime"):
+    with pytest.raises(
+        ValueError, match="expires_at must be a timezone-aware datetime"
+    ):
         RefreshToken(
             user_id=user_id,
             token_hash=valid_hash,
@@ -601,7 +625,7 @@ def test_refresh_token_relationships():
         user=u,
         token_hash="c" * 64,
         family_id=uuid.uuid4(),
-        expires_at=datetime.now(timezone.utc),
+        expires_at=datetime.now(UTC),
     )
     assert t in u.refresh_tokens
     assert t.user is u
@@ -612,7 +636,9 @@ def test_membership_unique_and_check_constraints():
     table = Base.metadata.tables["workspace_memberships"]
 
     # Composite UniqueConstraint on (workspace_id, user_id)
-    unique_constraints = [c for c in table.constraints if isinstance(c, UniqueConstraint)]
+    unique_constraints = [
+        c for c in table.constraints if isinstance(c, UniqueConstraint)
+    ]
     assert len(unique_constraints) == 1
     uc = unique_constraints[0]
     assert uc.name == "uq_workspace_memberships_workspace_id_user_id"
@@ -704,3 +730,495 @@ def test_in_memory_relationship_wiring():
     assert m in u.memberships
     assert m.workspace is ws
     assert m.user is u
+
+
+# -----------------------------------------------------------------------------
+# Customer Model Tests
+# -----------------------------------------------------------------------------
+
+
+def test_customer_table_and_column_names():
+    """Verify customers table schema, column names, lengths, and nullability."""
+    table = Base.metadata.tables["customers"]
+    expected_columns = {
+        "id",
+        "workspace_id",
+        "full_name",
+        "email",
+        "phone",
+        "tier",
+        "lifetime_orders",
+        "lifetime_spend_minor",
+        "currency",
+        "member_since",
+        "notes",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+    }
+    assert set(table.columns.keys()) == expected_columns
+
+    assert not table.columns["workspace_id"].nullable
+    assert table.columns["full_name"].type.length == 255
+    assert not table.columns["full_name"].nullable
+    assert table.columns["email"].type.length == 255
+    assert not table.columns["email"].nullable
+    assert table.columns["phone"].type.length == 32
+    assert table.columns["phone"].nullable
+    assert table.columns["tier"].type.length == 32
+    assert not table.columns["tier"].nullable
+    assert not table.columns["lifetime_orders"].nullable
+    assert not table.columns["lifetime_spend_minor"].nullable
+    assert table.columns["currency"].type.length == 3
+    assert not table.columns["currency"].nullable
+    assert table.columns["member_since"].nullable
+    assert table.columns["notes"].nullable
+    assert table.columns["deleted_at"].nullable
+
+
+def test_customer_uuid_and_mixins():
+    """Verify UUID primary keys, timestamp mixin, and soft-delete mixin on Customer."""
+    ws_id = uuid.uuid4()
+    c = Customer(
+        workspace_id=ws_id,
+        full_name="Jane Doe",
+        email="jane.doe@example.com",
+        tier=CustomerTier.STANDARD,
+    )
+
+    # UUID primary key
+    assert isinstance(c.id, uuid.UUID)
+    assert c.id.version == 4
+
+    # Timestamp mixin
+    assert isinstance(c.created_at, datetime)
+    assert isinstance(c.updated_at, datetime)
+
+    # SoftDelete mixin
+    assert c.deleted_at is None
+    assert not c.is_deleted
+
+    # Soft deletion transition
+    now = datetime.now(UTC)
+    c.deleted_at = now
+    assert c.is_deleted is True
+    assert c.deleted_at == now
+
+
+def test_customer_tier_enum_and_validation():
+    """Verify CustomerTier StrEnum values and customer tier validation/rejection."""
+    expected = {"standard", "vip", "wholesale"}
+    assert {t.value for t in CustomerTier} == expected
+
+    ws_id = uuid.uuid4()
+
+    # Accepts enum member
+    c1 = Customer(
+        workspace_id=ws_id,
+        full_name="Standard User",
+        email="standard@example.com",
+        tier=CustomerTier.STANDARD,
+    )
+    assert c1.tier == "standard"
+
+    c2 = Customer(
+        workspace_id=ws_id,
+        full_name="VIP User",
+        email="vip@example.com",
+        tier=CustomerTier.VIP,
+    )
+    assert c2.tier == "vip"
+
+    c3 = Customer(
+        workspace_id=ws_id,
+        full_name="Wholesale User",
+        email="wholesale@example.com",
+        tier=CustomerTier.WHOLESALE,
+    )
+    assert c3.tier == "wholesale"
+
+    # Accepts string values (case-insensitive / trimmed)
+    c4 = Customer(
+        workspace_id=ws_id,
+        full_name="Case User",
+        email="case@example.com",
+        tier="  VIP  ",
+    )
+    assert c4.tier == "vip"
+
+    # Rejection of invalid tiers
+    with pytest.raises(ValueError, match="Invalid customer tier"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Invalid Tier",
+            email="invalid@example.com",
+            tier="gold",
+        )
+
+    with pytest.raises(ValueError, match="Invalid customer tier"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Empty Tier",
+            email="empty@example.com",
+            tier="",
+        )
+
+    with pytest.raises(ValueError, match="Customer tier cannot be empty"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="None Tier",
+            email="none@example.com",
+            tier=None,  # type: ignore
+        )
+
+
+def test_customer_name_and_email_normalization_and_validation():
+    """Verify Customer full_name and email trimming, normalization, and validation."""
+    ws_id = uuid.uuid4()
+
+    # Name trimming
+    c = Customer(
+        workspace_id=ws_id,
+        full_name="  Eleanor Vance  ",
+        email="  Eleanor.Vance@Example.COM  ",
+    )
+    assert c.full_name == "Eleanor Vance"
+    assert c.email == "eleanor.vance@example.com"
+
+    # Name validation
+    with pytest.raises(ValueError, match="Full name cannot be empty"):
+        Customer(workspace_id=ws_id, full_name="   ", email="test@example.com")
+
+    with pytest.raises(TypeError, match="Full name must be a string"):
+        Customer(workspace_id=ws_id, full_name=12345, email="test@example.com")  # type: ignore
+
+    with pytest.raises(ValueError, match="Full name exceeds 255 characters"):
+        Customer(workspace_id=ws_id, full_name="A" * 256, email="test@example.com")
+
+    # Email validation
+    with pytest.raises(ValueError, match="Email cannot be empty"):
+        Customer(workspace_id=ws_id, full_name="Test", email="   ")
+
+    with pytest.raises(TypeError, match="Email must be a string"):
+        Customer(workspace_id=ws_id, full_name="Test", email=None)  # type: ignore
+
+    with pytest.raises(ValueError, match="Email exceeds 255 characters"):
+        Customer(workspace_id=ws_id, full_name="Test", email="a" * 245 + "@example.com")
+
+    with pytest.raises(ValueError, match="Invalid email address format"):
+        Customer(workspace_id=ws_id, full_name="Test", email="notanemail")
+
+    with pytest.raises(ValueError, match="Invalid email address format"):
+        Customer(workspace_id=ws_id, full_name="Test", email="user@missingtld")
+
+
+def test_customer_optional_fields():
+    """Verify optional phone, member_since, and notes handling and validation."""
+    ws_id = uuid.uuid4()
+
+    # Defaults to None
+    c_defaults = Customer(
+        workspace_id=ws_id,
+        full_name="Default Customer",
+        email="default@example.com",
+    )
+    assert c_defaults.phone is None
+    assert c_defaults.member_since is None
+    assert c_defaults.notes is None
+
+    # Valid phone trimming
+    c_phone = Customer(
+        workspace_id=ws_id,
+        full_name="Phone Customer",
+        email="phone@example.com",
+        phone="  +1-555-867-5309  ",
+    )
+    assert c_phone.phone == "+1-555-867-5309"
+
+    # Whitespace phone becomes None
+    c_empty_phone = Customer(
+        workspace_id=ws_id,
+        full_name="Empty Phone",
+        email="emptyphone@example.com",
+        phone="   ",
+    )
+    assert c_empty_phone.phone is None
+
+    # Invalid phone
+    with pytest.raises(TypeError, match="Phone must be a string"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Bad Phone",
+            email="bad@example.com",
+            phone=123456789,
+        )  # type: ignore
+
+    with pytest.raises(ValueError, match="Phone exceeds 32 characters"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Long Phone",
+            email="long@example.com",
+            phone="1" * 33,
+        )
+
+    # Valid timezone-aware member_since
+    now_utc = datetime.now(UTC)
+    c_member = Customer(
+        workspace_id=ws_id,
+        full_name="Member Customer",
+        email="member@example.com",
+        member_since=now_utc,
+    )
+    assert c_member.member_since == now_utc
+
+    # Timezone-aware non-UTC
+    tz_offset = timezone(timedelta(hours=5, minutes=30))
+    now_tz = datetime.now(tz_offset)
+    c_member_tz = Customer(
+        workspace_id=ws_id,
+        full_name="Member TZ",
+        email="membertz@example.com",
+        member_since=now_tz,
+    )
+    assert c_member_tz.member_since == now_tz
+
+    # Naive member_since rejected
+    with pytest.raises(
+        ValueError, match="member_since must be a timezone-aware datetime"
+    ):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Naive Member",
+            email="naive@example.com",
+            member_since=datetime(2025, 1, 1, 12, 0, 0),
+        )
+
+    # Non-datetime member_since rejected
+    with pytest.raises(TypeError, match="member_since must be a datetime object"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Bad Date",
+            email="baddate@example.com",
+            member_since="2025-01-01T12:00:00Z",  # type: ignore
+        )
+
+    # Valid notes
+    c_notes = Customer(
+        workspace_id=ws_id,
+        full_name="Notes Customer",
+        email="notes@example.com",
+        notes="High-value repeat customer. Prefers expedited shipping.",
+    )
+    assert c_notes.notes == "High-value repeat customer. Prefers expedited shipping."
+
+    # Non-string notes rejected
+    with pytest.raises(TypeError, match="Notes must be a string"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Bad Notes",
+            email="badnotes@example.com",
+            notes=999,  # type: ignore
+        )
+
+
+def test_customer_non_negative_metrics():
+    """Verify lifetime_orders and lifetime_spend_minor non-negative integer validation."""
+    ws_id = uuid.uuid4()
+
+    # Defaults to 0
+    c = Customer(
+        workspace_id=ws_id,
+        full_name="Metric Customer",
+        email="metric@example.com",
+    )
+    assert c.lifetime_orders == 0
+    assert c.lifetime_spend_minor == 0
+
+    # Valid non-negative values
+    c.lifetime_orders = 12
+    assert c.lifetime_orders == 12
+    c.lifetime_spend_minor = 145000
+    assert c.lifetime_spend_minor == 145000
+
+    # Negative orders rejected
+    with pytest.raises(ValueError, match="Lifetime orders cannot be negative"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Neg Orders",
+            email="negorders@example.com",
+            lifetime_orders=-1,
+        )
+
+    # Negative spend rejected
+    with pytest.raises(ValueError, match="Lifetime spend minor cannot be negative"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Neg Spend",
+            email="negspend@example.com",
+            lifetime_spend_minor=-50,
+        )
+
+    # Non-integer orders rejected
+    with pytest.raises(TypeError, match="Lifetime orders must be an integer"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Float Orders",
+            email="floatorders@example.com",
+            lifetime_orders=5.5,  # type: ignore
+        )
+
+    with pytest.raises(TypeError, match="Lifetime orders must be an integer"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Bool Orders",
+            email="boolorders@example.com",
+            lifetime_orders=True,  # type: ignore
+        )
+
+    # Non-integer spend rejected
+    with pytest.raises(TypeError, match="Lifetime spend minor must be an integer"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Float Spend",
+            email="floatspend@example.com",
+            lifetime_spend_minor=99.99,  # type: ignore
+        )
+
+
+def test_customer_currency_normalization_and_validation():
+    """Verify currency normalization to uppercase and validation as 3-letter ISO code."""
+    ws_id = uuid.uuid4()
+
+    # Default is USD
+    c = Customer(
+        workspace_id=ws_id,
+        full_name="Currency Customer",
+        email="currency@example.com",
+    )
+    assert c.currency == "USD"
+
+    # Lowercase normalized to uppercase
+    c_eur = Customer(
+        workspace_id=ws_id,
+        full_name="EUR Customer",
+        email="eur@example.com",
+        currency="  eur  ",
+    )
+    assert c_eur.currency == "EUR"
+
+    # Valid other currencies
+    for code in ("GBP", "CAD", "JPY", "AUD"):
+        c_code = Customer(
+            workspace_id=ws_id,
+            full_name=f"{code} Customer",
+            email=f"{code.lower()}@example.com",
+            currency=code,
+        )
+        assert c_code.currency == code
+
+    # Invalid currency codes rejected
+    for invalid in ("US", "USDT", "123", "U$D", "   ", ""):
+        with pytest.raises(ValueError, match="Invalid currency code"):
+            Customer(
+                workspace_id=ws_id,
+                full_name="Bad Currency",
+                email="badcurr@example.com",
+                currency=invalid,
+            )
+
+    # Non-string rejected
+    with pytest.raises(TypeError, match="Currency must be a string"):
+        Customer(
+            workspace_id=ws_id,
+            full_name="Type Currency",
+            email="typecurr@example.com",
+            currency=840,  # type: ignore
+        )
+
+
+def test_customer_workspace_foreign_key_and_cascade():
+    """Verify foreign key constraint linking customers to workspaces with CASCADE deletion."""
+    table = Base.metadata.tables["customers"]
+    fks = [c for c in table.constraints if isinstance(c, ForeignKeyConstraint)]
+    assert len(fks) == 1
+
+    fk = fks[0]
+    assert fk.columns.keys() == ["workspace_id"]
+    assert fk.elements[0].column.table.name == "workspaces"
+    assert fk.ondelete == "CASCADE"
+    assert fk.name == "fk_customers_workspace_id_workspaces"
+
+
+def test_customer_constraints_and_indexes():
+    """Verify Customer named CHECK constraints and PostgreSQL partial unique index."""
+    table = Base.metadata.tables["customers"]
+
+    # Named CHECK constraints
+    check_names = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
+    assert "ck_customers_full_name_not_empty" in check_names
+    assert "ck_customers_email_not_empty" in check_names
+    assert "ck_customers_tier_valid" in check_names
+    assert "ck_customers_lifetime_orders_non_negative" in check_names
+    assert "ck_customers_lifetime_spend_minor_non_negative" in check_names
+    assert "ck_customers_currency_format" in check_names
+
+    # Indexes
+    index_map = {idx.name: idx for idx in table.indexes}
+
+    # Standard index on workspace_id
+    assert "ix_customers_workspace_id" in index_map
+    assert not index_map["ix_customers_workspace_id"].unique
+
+    # Functional partial unique index on (workspace_id, lower(email)) WHERE deleted_at IS NULL
+    assert "uq_customers_workspace_id_lower_email" in index_map
+    email_idx = index_map["uq_customers_workspace_id_lower_email"]
+    assert email_idx.unique is True
+
+    ddl = str(CreateIndex(email_idx).compile(dialect=postgresql.dialect()))
+    expected_ddl = (
+        "CREATE UNIQUE INDEX uq_customers_workspace_id_lower_email "
+        "ON customers (workspace_id, lower(email)) WHERE deleted_at IS NULL"
+    )
+    assert ddl == expected_ddl
+
+
+def test_customer_workspace_relationships_and_wiring():
+    """Verify relationship configuration between Workspace and Customer and in-memory wiring."""
+    # Workspace -> customers
+    ws_customers_rel = Workspace.customers.property
+    assert ws_customers_rel.back_populates == "workspace"
+    assert ws_customers_rel.passive_deletes is True
+    assert ws_customers_rel.lazy == "raise"
+
+    # Customer -> workspace
+    customer_ws_rel = Customer.workspace.property
+    assert customer_ws_rel.back_populates == "customers"
+    assert customer_ws_rel.lazy == "raise"
+
+    # In-memory relationship wiring without database access
+    ws = Workspace(name="E-Commerce Store", slug="ecommerce-store")
+    c = Customer(
+        workspace=ws,
+        full_name="Marcus Aurelius",
+        email="marcus@example.com",
+        tier=CustomerTier.WHOLESALE,
+    )
+
+    assert c in ws.customers
+    assert c.workspace is ws
+
+    # Setting with explicit foreign key and appending to collection
+    c2 = Customer(
+        workspace_id=ws.id,
+        full_name="Seneca",
+        email="seneca@example.com",
+        tier=CustomerTier.VIP,
+    )
+    ws.customers.append(c2)
+    assert c2 in ws.customers
+    assert c2.workspace is ws
+    assert c2.workspace_id == ws.id
+    assert (
+        repr(c2)
+        == f"<Customer id={c2.id} workspace_id={ws.id} email='seneca@example.com' tier='vip'>"
+    )
