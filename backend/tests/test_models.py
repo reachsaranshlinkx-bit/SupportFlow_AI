@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.schema import CreateIndex
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.db.base import Base
 
@@ -20,7 +20,11 @@ from app.models import (
     Customer,
     CustomerTier,
     MembershipStatus,
+    Order,
+    OrderFulfillmentStatus,
+    OrderItem,
     RefreshToken,
+    ShippingCarrier,
     User,
     Workspace,
     WorkspaceMembership,
@@ -40,6 +44,8 @@ def test_models_registered_in_base_metadata():
     assert "workspace_memberships" in tables
     assert "refresh_tokens" in tables
     assert "customers" in tables
+    assert "orders" in tables
+    assert "order_items" in tables
 
 
 def test_workspace_table_and_column_names():
@@ -1150,8 +1156,12 @@ def test_customer_workspace_foreign_key_and_cascade():
 
 
 def test_customer_constraints_and_indexes():
-    """Verify Customer named CHECK constraints and PostgreSQL partial unique index."""
+    """Verify Customer named CHECK constraints, unique constraints, and PostgreSQL partial unique index."""
     table = Base.metadata.tables["customers"]
+
+    # Unique constraints
+    unique_names = {c.name for c in table.constraints if isinstance(c, UniqueConstraint)}
+    assert "uq_customers_workspace_id_id" in unique_names
 
     # Named CHECK constraints
     check_names = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
@@ -1195,6 +1205,14 @@ def test_customer_workspace_relationships_and_wiring():
     assert customer_ws_rel.back_populates == "customers"
     assert customer_ws_rel.lazy == "raise"
 
+    # Customer -> orders (retains orders on customer deletion)
+    cust_orders_rel = Customer.orders.property
+    assert cust_orders_rel.back_populates == "customer"
+    assert cust_orders_rel.passive_deletes == "all"
+    assert "delete" not in cust_orders_rel.cascade
+    assert "delete-orphan" not in cust_orders_rel.cascade
+    assert cust_orders_rel.lazy == "raise"
+
     # In-memory relationship wiring without database access
     ws = Workspace(name="E-Commerce Store", slug="ecommerce-store")
     c = Customer(
@@ -1221,4 +1239,935 @@ def test_customer_workspace_relationships_and_wiring():
     assert (
         repr(c2)
         == f"<Customer id={c2.id} workspace_id={ws.id} email='seneca@example.com' tier='vip'>"
+    )
+
+
+# -----------------------------------------------------------------------------
+# Order & OrderItem Domain Models
+# -----------------------------------------------------------------------------
+
+
+def test_order_table_and_column_names():
+    """Verify orders table schema, column definitions, and no soft-delete column."""
+    table = Base.metadata.tables["orders"]
+    expected_columns = {
+        "id",
+        "workspace_id",
+        "customer_id",
+        "order_number",
+        "external_order_id",
+        "order_date",
+        "delivered_date",
+        "status",
+        "currency",
+        "total_minor",
+        "tracking_number",
+        "carrier",
+        "shipping_name",
+        "shipping_street",
+        "shipping_city",
+        "shipping_state",
+        "shipping_postal_code",
+        "shipping_country",
+        "created_at",
+        "updated_at",
+    }
+    assert set(table.columns.keys()) == expected_columns
+    assert "deleted_at" not in table.columns
+
+    assert not table.columns["workspace_id"].nullable
+    assert not table.columns["customer_id"].nullable
+
+    assert table.columns["order_number"].type.length == 64
+    assert not table.columns["order_number"].nullable
+
+    assert table.columns["external_order_id"].type.length == 128
+    assert table.columns["external_order_id"].nullable
+
+    assert not table.columns["order_date"].nullable
+    assert table.columns["delivered_date"].nullable
+
+    assert table.columns["status"].type.length == 32
+    assert not table.columns["status"].nullable
+
+    assert table.columns["currency"].type.length == 3
+    assert not table.columns["currency"].nullable
+
+    assert not table.columns["total_minor"].nullable
+
+    assert table.columns["tracking_number"].type.length == 128
+    assert table.columns["tracking_number"].nullable
+
+    assert table.columns["carrier"].type.length == 32
+    assert table.columns["carrier"].nullable
+
+    assert table.columns["shipping_name"].type.length == 255
+    assert table.columns["shipping_name"].nullable
+    assert table.columns["shipping_street"].type.length == 255
+    assert table.columns["shipping_street"].nullable
+    assert table.columns["shipping_city"].type.length == 128
+    assert table.columns["shipping_city"].nullable
+    assert table.columns["shipping_state"].type.length == 128
+    assert table.columns["shipping_state"].nullable
+    assert table.columns["shipping_postal_code"].type.length == 32
+    assert table.columns["shipping_postal_code"].nullable
+    assert table.columns["shipping_country"].type.length == 64
+    assert table.columns["shipping_country"].nullable
+
+
+def test_order_item_table_and_column_names():
+    """Verify order_items table schema, column definitions, and no soft-delete column."""
+    table = Base.metadata.tables["order_items"]
+    expected_columns = {
+        "id",
+        "order_id",
+        "sku",
+        "title",
+        "variant",
+        "quantity",
+        "unit_price_minor",
+        "return_eligible",
+        "image_url",
+        "created_at",
+        "updated_at",
+    }
+    assert set(table.columns.keys()) == expected_columns
+    assert "deleted_at" not in table.columns
+
+    assert not table.columns["order_id"].nullable
+
+    assert table.columns["sku"].type.length == 128
+    assert not table.columns["sku"].nullable
+
+    assert table.columns["title"].type.length == 255
+    assert not table.columns["title"].nullable
+
+    assert table.columns["variant"].type.length == 255
+    assert table.columns["variant"].nullable
+
+    assert not table.columns["quantity"].nullable
+    assert not table.columns["unit_price_minor"].nullable
+    assert not table.columns["return_eligible"].nullable
+
+    assert table.columns["image_url"].type.length == 2048
+    assert table.columns["image_url"].nullable
+
+
+def test_order_and_item_uuid_and_mixins():
+    """Verify UUID generation, TimestampMixin, and initial default values."""
+    from app.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+    assert issubclass(Order, UUIDPrimaryKeyMixin)
+    assert issubclass(Order, TimestampMixin)
+    assert issubclass(OrderItem, UUIDPrimaryKeyMixin)
+    assert issubclass(OrderItem, TimestampMixin)
+
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    order = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-001",
+        order_date=now,
+    )
+    assert isinstance(order.id, uuid.UUID)
+    assert order.status == OrderFulfillmentStatus.UNFULFILLED
+    assert order.status == "unfulfilled"
+    assert order.currency == "USD"
+    assert order.total_minor == 0
+    assert order.delivered_date is None
+    assert order.carrier is None
+    assert order.tracking_number is None
+    assert order.external_order_id is None
+
+    item = OrderItem(
+        order_id=order.id,
+        sku="SKU-001",
+        title="Test Item",
+    )
+    assert isinstance(item.id, uuid.UUID)
+    assert item.quantity == 1
+    assert item.unit_price_minor == 0
+    assert item.return_eligible is False
+    assert item.variant is None
+    assert item.image_url is None
+
+
+def test_order_fulfillment_status_enum_and_validation():
+    """Verify OrderFulfillmentStatus StrEnum values, case-normalization, and rejection."""
+    expected = {
+        "unfulfilled",
+        "processing",
+        "shipped",
+        "delivered",
+        "returned",
+        "cancelled",
+    }
+    assert {s.value for s in OrderFulfillmentStatus} == expected
+
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # Valid string and enum members
+    for status_val in expected:
+        o = Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number=f"ORD-{status_val}",
+            order_date=now,
+            status=status_val,
+        )
+        assert o.status == status_val
+
+    # Case-insensitive normalization
+    o_upper = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-CASE",
+        order_date=now,
+        status="  SHIPPED  ",
+    )
+    assert o_upper.status == "shipped"
+
+    # Invalid status rejection
+    for invalid in ("pending", "completed", "refunded", "invalid", "", "   "):
+        with pytest.raises(ValueError, match="Invalid order status"):
+            Order(
+                workspace_id=ws_id,
+                customer_id=cust_id,
+                order_number="ORD-BAD",
+                order_date=now,
+                status=invalid,
+            )
+
+    with pytest.raises(ValueError, match="Order status cannot be empty"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-NONE",
+            order_date=now,
+            status=None,  # type: ignore
+        )
+
+
+def test_shipping_carrier_enum_and_validation():
+    """Verify ShippingCarrier StrEnum values, normalization, and invalid rejection."""
+    expected = {"fedex", "ups", "usps", "dhl"}
+    assert {c.value for c in ShippingCarrier} == expected
+
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # Valid carriers
+    for carrier_val in expected:
+        o = Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number=f"ORD-{carrier_val}",
+            order_date=now,
+            carrier=carrier_val,
+        )
+        assert o.carrier == carrier_val
+
+    # Case-insensitive trimming
+    o_case = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-UPS",
+        order_date=now,
+        carrier="  FedEx  ",
+    )
+    assert o_case.carrier == "fedex"
+
+    # None and empty string normalize to None
+    o_none = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-NOCARRIER",
+        order_date=now,
+        carrier=None,
+    )
+    assert o_none.carrier is None
+
+    o_empty = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-EMPTYCARRIER",
+        order_date=now,
+        carrier="   ",
+    )
+    assert o_empty.carrier is None
+
+    # Invalid carriers rejected
+    for invalid in ("amazon", "ontrac", "dhl_express", "laser_ship"):
+        with pytest.raises(ValueError, match="Invalid shipping carrier"):
+            Order(
+                workspace_id=ws_id,
+                customer_id=cust_id,
+                order_number="ORD-INVALID-CARRIER",
+                order_date=now,
+                carrier=invalid,
+            )
+
+
+def test_order_field_validations():
+    """Verify order_number, external_order_id, total_minor, tracking_number, and address validations."""
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # order_number validations
+    o = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="  ORD-12345  ",
+        order_date=now,
+    )
+    assert o.order_number == "ORD-12345"
+
+    with pytest.raises(ValueError, match="Order number cannot be empty"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="   ",
+            order_date=now,
+        )
+
+    with pytest.raises(TypeError, match="Order number must be a string"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number=12345,  # type: ignore
+            order_date=now,
+        )
+
+    with pytest.raises(ValueError, match="Order number exceeds 64 characters"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="O" * 65,
+            order_date=now,
+        )
+
+    # external_order_id validations
+    o_ext = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-EXT",
+        external_order_id="  ext_shopify_99  ",
+        order_date=now,
+    )
+    assert o_ext.external_order_id == "ext_shopify_99"
+
+    with pytest.raises(ValueError, match="External order id cannot be empty"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-BADEXT",
+            external_order_id="   ",
+            order_date=now,
+        )
+
+    with pytest.raises(TypeError, match="External order id must be a string"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-BADEXT2",
+            external_order_id=999,  # type: ignore
+            order_date=now,
+        )
+
+    with pytest.raises(ValueError, match="External order id exceeds 128 characters"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-BADEXT3",
+            external_order_id="E" * 129,
+            order_date=now,
+        )
+
+    # total_minor validations
+    o_tot = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-TOT",
+        total_minor=86200,
+        order_date=now,
+    )
+    assert o_tot.total_minor == 86200
+
+    with pytest.raises(ValueError, match="Total minor cannot be negative"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-NEGTOT",
+            total_minor=-100,
+            order_date=now,
+        )
+
+    with pytest.raises(TypeError, match="Total minor must be an integer"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-FLOAT-TOT",
+            total_minor=10.5,  # type: ignore
+            order_date=now,
+        )
+
+    with pytest.raises(TypeError, match="Total minor must be an integer"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-BOOL-TOT",
+            total_minor=True,  # type: ignore
+            order_date=now,
+        )
+
+    # tracking_number validations
+    o_trk = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-TRK",
+        tracking_number="  TRK-987654  ",
+        order_date=now,
+    )
+    assert o_trk.tracking_number == "TRK-987654"
+
+    o_trk_empty = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-TRK-EMPTY",
+        tracking_number="   ",
+        order_date=now,
+    )
+    assert o_trk_empty.tracking_number is None
+
+    with pytest.raises(TypeError, match="Tracking number must be a string"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-TRK-BAD",
+            tracking_number=123456,  # type: ignore
+            order_date=now,
+        )
+
+    with pytest.raises(ValueError, match="Tracking number exceeds 128 characters"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-TRK-TOOLONG",
+            tracking_number="T" * 129,
+            order_date=now,
+        )
+
+    # shipping address fields
+    o_addr = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-ADDR",
+        shipping_name="  Jane Doe  ",
+        shipping_street="  123 Market St  ",
+        shipping_city="  San Francisco  ",
+        shipping_state="  CA  ",
+        shipping_postal_code="  94105  ",
+        shipping_country="  USA  ",
+        order_date=now,
+    )
+    assert o_addr.shipping_name == "Jane Doe"
+    assert o_addr.shipping_street == "123 Market St"
+    assert o_addr.shipping_city == "San Francisco"
+    assert o_addr.shipping_state == "CA"
+    assert o_addr.shipping_postal_code == "94105"
+    assert o_addr.shipping_country == "USA"
+
+    # Address empty whitespace normalizes to None
+    o_addr_empty = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-ADDR-EMPTY",
+        shipping_street="   ",
+        order_date=now,
+    )
+    assert o_addr_empty.shipping_street is None
+
+    with pytest.raises(TypeError, match="shipping_name must be a string"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-ADDR-BADTYPE",
+            shipping_name=123,  # type: ignore
+            order_date=now,
+        )
+
+    with pytest.raises(ValueError, match="shipping_name exceeds 255 characters"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-ADDR-TOOLONG",
+            shipping_name="N" * 256,
+            order_date=now,
+        )
+
+
+def test_order_item_field_validations():
+    """Verify OrderItem sku, title, variant, quantity, unit_price_minor, return_eligible, image_url."""
+    order_id = uuid.uuid4()
+
+    # Valid item
+    item = OrderItem(
+        order_id=order_id,
+        sku="  SKU-WOOL-01  ",
+        title="  Fine Merino Wool Sweater  ",
+        variant="  Navy / L  ",
+        quantity=3,
+        unit_price_minor=12500,
+        return_eligible=True,
+        image_url="  https://example.com/img.jpg  ",
+    )
+    assert item.sku == "SKU-WOOL-01"
+    assert item.title == "Fine Merino Wool Sweater"
+    assert item.variant == "Navy / L"
+    assert item.quantity == 3
+    assert item.unit_price_minor == 12500
+    assert item.return_eligible is True
+    assert item.image_url == "https://example.com/img.jpg"
+
+    # sku validations
+    with pytest.raises(ValueError, match="SKU cannot be empty"):
+        OrderItem(order_id=order_id, sku="   ", title="Title")
+
+    with pytest.raises(TypeError, match="SKU must be a string"):
+        OrderItem(order_id=order_id, sku=123, title="Title")  # type: ignore
+
+    with pytest.raises(ValueError, match="SKU exceeds 128 characters"):
+        OrderItem(order_id=order_id, sku="S" * 129, title="Title")
+
+    # title validations
+    with pytest.raises(ValueError, match="Item title cannot be empty"):
+        OrderItem(order_id=order_id, sku="SKU", title="   ")
+
+    with pytest.raises(TypeError, match="Item title must be a string"):
+        OrderItem(order_id=order_id, sku="SKU", title=456)  # type: ignore
+
+    with pytest.raises(ValueError, match="Item title exceeds 255 characters"):
+        OrderItem(order_id=order_id, sku="SKU", title="T" * 256)
+
+    # variant validations
+    item_no_var = OrderItem(order_id=order_id, sku="SKU", title="Title", variant="   ")
+    assert item_no_var.variant is None
+
+    with pytest.raises(TypeError, match="Variant must be a string"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", variant=789)  # type: ignore
+
+    with pytest.raises(ValueError, match="Variant exceeds 255 characters"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", variant="V" * 256)
+
+    # quantity validations
+    with pytest.raises(ValueError, match="Quantity must be greater than zero"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", quantity=0)
+
+    with pytest.raises(ValueError, match="Quantity must be greater than zero"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", quantity=-1)
+
+    with pytest.raises(TypeError, match="Quantity must be an integer"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", quantity=1.5)  # type: ignore
+
+    with pytest.raises(TypeError, match="Quantity must be an integer"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", quantity=True)  # type: ignore
+
+    # unit_price_minor validations
+    with pytest.raises(ValueError, match="Unit price minor cannot be negative"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", unit_price_minor=-10)
+
+    with pytest.raises(TypeError, match="Unit price minor must be an integer"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", unit_price_minor=9.99)  # type: ignore
+
+    with pytest.raises(TypeError, match="Unit price minor must be an integer"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", unit_price_minor=False)  # type: ignore
+
+    # return_eligible validations
+    with pytest.raises(TypeError, match="return_eligible must be a boolean"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", return_eligible="yes")  # type: ignore
+
+    # image_url validations
+    item_no_img = OrderItem(order_id=order_id, sku="SKU", title="Title", image_url="   ")
+    assert item_no_img.image_url is None
+
+    with pytest.raises(TypeError, match="Image URL must be a string"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", image_url=123)  # type: ignore
+
+    with pytest.raises(ValueError, match="Image URL exceeds 2048 characters"):
+        OrderItem(order_id=order_id, sku="SKU", title="Title", image_url="https://" + "x" * 2045)
+
+
+def test_order_currency_normalization_and_validation():
+    """Verify Order currency normalization to uppercase and ISO validation."""
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    o_usd = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-USD",
+        order_date=now,
+    )
+    assert o_usd.currency == "USD"
+
+    # Lowercase normalized to uppercase
+    o_eur = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-EUR",
+        order_date=now,
+        currency="  eur  ",
+    )
+    assert o_eur.currency == "EUR"
+
+    # Other ISO codes
+    for code in ("GBP", "CAD", "JPY", "AUD"):
+        o_code = Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number=f"ORD-{code}",
+            order_date=now,
+            currency=code,
+        )
+        assert o_code.currency == code
+
+    # Invalid currency codes
+    for invalid in ("US", "USDT", "123", "U$D", "   ", ""):
+        with pytest.raises(ValueError, match="Invalid currency code"):
+            Order(
+                workspace_id=ws_id,
+                customer_id=cust_id,
+                order_number="ORD-BADCURR",
+                order_date=now,
+                currency=invalid,
+            )
+
+    # Non-string rejected
+    with pytest.raises(TypeError, match="Currency must be a string"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-TYPECURR",
+            order_date=now,
+            currency=840,  # type: ignore
+        )
+
+
+def test_order_dates_validation():
+    """Verify timezone-aware datetime validation for order_date and delivered_date ordering."""
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    delivered = now + timedelta(days=3)
+
+    # Valid timezone-aware datetimes
+    o = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-DATES",
+        order_date=now,
+        delivered_date=delivered,
+    )
+    assert o.order_date == now
+    assert o.delivered_date == delivered
+
+    # Naive order_date rejected
+    naive_dt = datetime(2026, 1, 1, 12, 0, 0)
+    with pytest.raises(ValueError, match="order_date must be a timezone-aware datetime"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-NAIVE-ORDER",
+            order_date=naive_dt,
+        )
+
+    # Non-datetime order_date rejected
+    with pytest.raises(TypeError, match="order_date must be a datetime object"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-TYPEDATE",
+            order_date="2026-01-01T12:00:00Z",  # type: ignore
+        )
+
+    # Naive delivered_date rejected
+    with pytest.raises(ValueError, match="delivered_date must be a timezone-aware datetime"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-NAIVE-DELIV",
+            order_date=now,
+            delivered_date=naive_dt,
+        )
+
+    # Non-datetime delivered_date rejected
+    with pytest.raises(TypeError, match="delivered_date must be a datetime object"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-TYPEDELIV",
+            order_date=now,
+            delivered_date=1234567890,  # type: ignore
+        )
+
+    # delivered_date preceding order_date rejected
+    earlier = now - timedelta(days=1)
+    with pytest.raises(ValueError, match="delivered_date cannot precede order_date"):
+        Order(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            order_number="ORD-DELIV-BEFORE-ORDER",
+            order_date=now,
+            delivered_date=earlier,
+        )
+
+    # mutating order_date to be after existing delivered_date rejected
+    o_valid = Order(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_number="ORD-MUTATE",
+        order_date=now,
+        delivered_date=delivered,
+    )
+    with pytest.raises(ValueError, match="delivered_date cannot precede order_date"):
+        o_valid.order_date = delivered + timedelta(days=1)
+
+
+def test_order_foreign_keys_and_composite_tenant_integrity():
+    """Verify orders table foreign keys, CASCADE deletion, and composite multi-tenant FK to customers."""
+    table = Base.metadata.tables["orders"]
+    fks = [c for c in table.constraints if isinstance(c, ForeignKeyConstraint)]
+    assert len(fks) == 2
+
+    fk_map = {fk.name: fk for fk in fks}
+
+    # Direct FK to workspaces
+    ws_fk = next(fk for fk in fks if fk.referred_table.name == "workspaces")
+    assert ws_fk.columns.keys() == ["workspace_id"]
+    assert ws_fk.elements[0].column.table.name == "workspaces"
+    assert ws_fk.elements[0].column.name == "id"
+    assert ws_fk.ondelete == "CASCADE"
+
+    # Composite FK to customers(workspace_id, id) with NO ACTION on customer deletion
+    assert "fk_orders_workspace_id_customer_id_customers" in fk_map
+    cust_fk = fk_map["fk_orders_workspace_id_customer_id_customers"]
+    assert cust_fk.columns.keys() == ["workspace_id", "customer_id"]
+    assert cust_fk.referred_table.name == "customers"
+    assert [elem.column.name for elem in cust_fk.elements] == ["workspace_id", "id"]
+    assert cust_fk.ondelete == "NO ACTION"
+
+    # OrderItem FK to orders
+    item_table = Base.metadata.tables["order_items"]
+    item_fks = [c for c in item_table.constraints if isinstance(c, ForeignKeyConstraint)]
+    assert len(item_fks) == 1
+    item_fk = item_fks[0]
+    assert item_fk.columns.keys() == ["order_id"]
+    assert item_fk.referred_table.name == "orders"
+    assert item_fk.elements[0].column.name == "id"
+    assert item_fk.ondelete == "CASCADE"
+
+
+def test_order_and_item_constraints_and_indexes():
+    """Verify unique constraint, CHECK constraints, and indexes on orders and order_items."""
+    orders_table = Base.metadata.tables["orders"]
+
+    # Unique constraint (workspace_id, order_number)
+    uqs = {c.name: c for c in orders_table.constraints if isinstance(c, UniqueConstraint)}
+    assert "uq_orders_workspace_id_order_number" in uqs
+    assert [col.name for col in uqs["uq_orders_workspace_id_order_number"].columns] == [
+        "workspace_id",
+        "order_number",
+    ]
+
+    # Named CHECK constraints on orders
+    order_checks = {c.name for c in orders_table.constraints if isinstance(c, CheckConstraint)}
+    assert "ck_orders_order_number_not_empty" in order_checks
+    assert "ck_orders_external_order_id_not_empty" in order_checks
+    assert "ck_orders_status_valid" in order_checks
+    assert "ck_orders_carrier_valid" in order_checks
+    assert "ck_orders_total_minor_non_negative" in order_checks
+    assert "ck_orders_currency_format" in order_checks
+    assert "ck_orders_delivered_date_after_order_date" in order_checks
+
+    # Indexes on orders
+    order_idx_map = {idx.name: idx for idx in orders_table.indexes}
+    assert "ix_orders_workspace_id" in order_idx_map
+    assert [c.name for c in order_idx_map["ix_orders_workspace_id"].columns] == ["workspace_id"]
+
+    assert "ix_orders_customer_id" in order_idx_map
+    assert [c.name for c in order_idx_map["ix_orders_customer_id"].columns] == ["customer_id"]
+
+    assert "ix_orders_workspace_id_customer_id" in order_idx_map
+    assert [c.name for c in order_idx_map["ix_orders_workspace_id_customer_id"].columns] == [
+        "workspace_id",
+        "customer_id",
+    ]
+
+    assert "ix_orders_order_date" in order_idx_map
+    assert [c.name for c in order_idx_map["ix_orders_order_date"].columns] == ["order_date"]
+
+    # Constraints and indexes on order_items
+    items_table = Base.metadata.tables["order_items"]
+    item_checks = {c.name for c in items_table.constraints if isinstance(c, CheckConstraint)}
+    assert "ck_order_items_sku_not_empty" in item_checks
+    assert "ck_order_items_title_not_empty" in item_checks
+    assert "ck_order_items_quantity_positive" in item_checks
+    assert "ck_order_items_unit_price_minor_non_negative" in item_checks
+
+    item_idx_map = {idx.name: idx for idx in items_table.indexes}
+    assert "ix_order_items_order_id" in item_idx_map
+    assert [c.name for c in item_idx_map["ix_order_items_order_id"].columns] == ["order_id"]
+
+
+def test_order_and_order_item_postgres_ddl_compilation():
+    """Verify PostgreSQL DDL compiles correctly for orders and order_items tables."""
+    orders_table = Base.metadata.tables["orders"]
+    order_items_table = Base.metadata.tables["order_items"]
+    dialect = postgresql.dialect()
+
+    orders_ddl = str(CreateTable(orders_table).compile(dialect=dialect))
+    assert "CREATE TABLE orders (" in orders_ddl
+    assert "workspace_id UUID NOT NULL" in orders_ddl
+    assert "customer_id UUID NOT NULL" in orders_ddl
+    assert "order_number VARCHAR(64) NOT NULL" in orders_ddl
+    assert "external_order_id VARCHAR(128)" in orders_ddl
+    assert "order_date TIMESTAMP WITH TIME ZONE NOT NULL" in orders_ddl
+    assert "delivered_date TIMESTAMP WITH TIME ZONE" in orders_ddl
+    assert "status VARCHAR(32) NOT NULL" in orders_ddl
+    assert "currency VARCHAR(3) DEFAULT 'USD' NOT NULL" in orders_ddl
+    assert "total_minor BIGINT DEFAULT 0 NOT NULL" in orders_ddl
+    assert (
+        "CONSTRAINT uq_orders_workspace_id_order_number UNIQUE (workspace_id, order_number)"
+        in orders_ddl
+    )
+    assert (
+        "CONSTRAINT fk_orders_workspace_id_customer_id_customers FOREIGN KEY(workspace_id, customer_id) "
+        "REFERENCES customers (workspace_id, id) ON DELETE NO ACTION" in orders_ddl
+    )
+    assert (
+        "CONSTRAINT fk_orders_workspace_id_workspaces FOREIGN KEY(workspace_id) "
+        "REFERENCES workspaces (id) ON DELETE CASCADE" in orders_ddl
+    )
+
+    items_ddl = str(CreateTable(order_items_table).compile(dialect=dialect))
+    assert "CREATE TABLE order_items (" in items_ddl
+    assert "order_id UUID NOT NULL" in items_ddl
+    assert "sku VARCHAR(128) NOT NULL" in items_ddl
+    assert "title VARCHAR(255) NOT NULL" in items_ddl
+    assert "quantity INTEGER DEFAULT 1 NOT NULL" in items_ddl
+    assert "unit_price_minor BIGINT DEFAULT 0 NOT NULL" in items_ddl
+    assert "return_eligible BOOLEAN DEFAULT false NOT NULL" in items_ddl
+    assert (
+        "CONSTRAINT fk_order_items_order_id_orders FOREIGN KEY(order_id) "
+        "REFERENCES orders (id) ON DELETE CASCADE" in items_ddl
+    )
+
+    # Index DDL compilation
+    for idx in orders_table.indexes:
+        idx_ddl = str(CreateIndex(idx).compile(dialect=dialect))
+        assert f"CREATE INDEX {idx.name} ON orders (" in idx_ddl
+
+    for idx in order_items_table.indexes:
+        idx_ddl = str(CreateIndex(idx).compile(dialect=dialect))
+        assert f"CREATE INDEX {idx.name} ON order_items (" in idx_ddl
+
+
+def test_order_relationships_and_in_memory_wiring():
+    """Verify relationship properties across Workspace, Customer, Order, OrderItem and in-memory wiring."""
+    # Workspace.orders
+    ws_orders_rel = Workspace.orders.property
+    assert ws_orders_rel.back_populates == "workspace"
+    assert ws_orders_rel.passive_deletes is True
+    assert "delete" in ws_orders_rel.cascade
+    assert "delete-orphan" in ws_orders_rel.cascade
+    assert ws_orders_rel.lazy == "raise"
+
+    # Customer.orders
+    cust_orders_rel = Customer.orders.property
+    assert cust_orders_rel.back_populates == "customer"
+    assert cust_orders_rel.passive_deletes == "all"
+    assert "delete" not in cust_orders_rel.cascade
+    assert "delete-orphan" not in cust_orders_rel.cascade
+    assert cust_orders_rel.lazy == "raise"
+
+    # Order.workspace
+    order_ws_rel = Order.workspace.property
+    assert order_ws_rel.back_populates == "orders"
+    assert order_ws_rel.lazy == "raise"
+
+    # Order.customer
+    order_cust_rel = Order.customer.property
+    assert order_cust_rel.back_populates == "orders"
+    assert order_cust_rel.lazy == "raise"
+
+    # Order.items
+    order_items_rel = Order.items.property
+    assert order_items_rel.back_populates == "order"
+    assert "delete-orphan" in order_items_rel.cascade
+    assert order_items_rel.passive_deletes is True
+    assert order_items_rel.lazy == "raise"
+
+    # OrderItem.order
+    item_order_rel = OrderItem.order.property
+    assert item_order_rel.back_populates == "items"
+    assert item_order_rel.lazy == "raise"
+
+    # In-memory hierarchy wiring without DB access
+    ws = Workspace(name="Test Boutique", slug="test-boutique")
+    cust = Customer(
+        workspace=ws,
+        workspace_id=ws.id,
+        full_name="Elena Rostova",
+        email="elena@example.com",
+        tier=CustomerTier.VIP,
+    )
+    now = datetime.now(UTC)
+    order = Order(
+        workspace=ws,
+        workspace_id=ws.id,
+        customer=cust,
+        customer_id=cust.id,
+        order_number="ORD-2026-001",
+        order_date=now,
+        status=OrderFulfillmentStatus.PROCESSING,
+        total_minor=24900,
+    )
+    item1 = OrderItem(
+        order=order,
+        order_id=order.id,
+        sku="SKU-ESPRESSO-01",
+        title="Compact Espresso Machine",
+        quantity=1,
+        unit_price_minor=24900,
+        return_eligible=True,
+    )
+
+    # Assert hierarchy links in memory
+    assert cust in ws.customers
+    assert cust.workspace is ws
+
+    assert order in ws.orders
+    assert order in cust.orders
+    assert order.workspace is ws
+    assert order.customer is cust
+
+    assert item1 in order.items
+    assert item1.order is order
+
+    # Verify __repr__ strings
+    assert (
+        repr(order)
+        == f"<Order id={order.id} workspace_id={ws.id} order_number='ORD-2026-001' status='processing'>"
+    )
+    assert (
+        repr(item1)
+        == f"<OrderItem id={item1.id} order_id={order.id} sku='SKU-ESPRESSO-01' quantity=1>"
     )

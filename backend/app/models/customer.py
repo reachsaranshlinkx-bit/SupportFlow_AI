@@ -17,6 +17,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -27,6 +28,7 @@ from app.db.base import Base
 from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.order import Order
     from app.models.workspace import Workspace
 
 MAX_NAME_LENGTH = 255
@@ -110,6 +112,11 @@ class Customer(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     )
 
     __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "id",
+            name="uq_customers_workspace_id_id",
+        ),
         Index("ix_customers_workspace_id", "workspace_id"),
         Index(
             "uq_customers_workspace_id_lower_email",
@@ -148,6 +155,15 @@ class Customer(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     workspace: Mapped[Workspace] = relationship(
         "Workspace",
         back_populates="customers",
+        lazy="raise",
+    )
+    orders: Mapped[list[Order]] = relationship(
+        "Order",
+        back_populates="customer",
+        foreign_keys="[Order.workspace_id, Order.customer_id]",
+        cascade="save-update, merge",
+        passive_deletes="all",
+        overlaps="workspace,orders",
         lazy="raise",
     )
 

@@ -14,6 +14,7 @@ from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 if TYPE_CHECKING:
     from app.models.customer import Customer
     from app.models.membership import WorkspaceMembership
+    from app.models.order import Order
 
 # Slug format: lowercase alphanumeric words separated by single hyphens
 SLUG_REGEX = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -68,6 +69,15 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         back_populates="workspace",
         cascade="all, delete-orphan",
         passive_deletes=True,
+        lazy="raise",
+    )
+    orders: Mapped[list[Order]] = relationship(
+        "Order",
+        back_populates="workspace",
+        foreign_keys="[Order.workspace_id]",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        overlaps="customer,orders",
         lazy="raise",
     )
 
