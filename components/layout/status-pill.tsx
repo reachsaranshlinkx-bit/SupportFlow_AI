@@ -1,6 +1,6 @@
 import { cn } from '@/lib/utils';
 
-type Tone = 'success' | 'warning' | 'destructive' | 'info' | 'neutral' | 'primary';
+type Tone = 'success' | 'warning' | 'destructive' | 'info' | 'neutral' | 'primary' | 'ai';
 
 const toneClasses: Record<Tone, string> = {
   success: 'bg-success/10 text-success border-success/20',
@@ -9,6 +9,7 @@ const toneClasses: Record<Tone, string> = {
   info: 'bg-info/10 text-info border-info/20',
   neutral: 'bg-muted text-muted-foreground border-border',
   primary: 'bg-primary/10 text-primary border-primary/20',
+  ai: 'bg-ai/10 text-ai border-ai/20',
 };
 
 export function StatusPill({
@@ -39,6 +40,7 @@ export function StatusPill({
             'bg-info': tone === 'info',
             'bg-muted-foreground': tone === 'neutral',
             'bg-primary': tone === 'primary',
+            'bg-ai': tone === 'ai',
           })}
         />
       )}

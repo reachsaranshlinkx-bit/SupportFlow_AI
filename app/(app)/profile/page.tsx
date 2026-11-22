@@ -180,7 +180,7 @@ export default function ProfilePage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Recent Tickets</CardTitle>
-              <CardDescription className="text-xs">Tickets you've worked on recently</CardDescription>
+              <CardDescription className="text-xs">  Tickets you&apos;ve worked on recently </CardDescription>
             </CardHeader>
             <CardContent className="p-0">
               <div className="divide-y">
