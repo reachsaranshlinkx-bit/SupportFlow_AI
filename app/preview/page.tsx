@@ -13,7 +13,6 @@ import {
   Settings,
   UserCircle,
   ArrowRight,
-  Check,
   Zap,
   ShieldCheck,
   BrainCircuit,
@@ -21,13 +20,11 @@ import {
   CheckCircle2,
   Clock,
   Star,
-  Search,
-  Bell,
   ChevronLeft,
 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Separator } from '@/components/ui/separator';
@@ -60,6 +57,7 @@ const pages = [
   { name: 'Knowledge Base', href: '/knowledge-base', icon: BookOpen, desc: 'Searchable, filterable article library' },
   { name: 'Tickets', href: '/tickets', icon: Ticket, desc: 'Full data table with filters and bulk actions' },
   { name: 'Conversations', href: '/conversations', icon: MessagesSquare, desc: 'Live inbox with thread and AI insights' },
+  { name: 'Approval Center', href: '/approvals', icon: ShieldCheck, desc: 'Human-in-the-loop review queue for AI-proposed actions' },
   { name: 'Analytics', href: '/analytics', icon: BarChart3, desc: 'Charts, SLA gauge, CSAT and accuracy trends' },
   { name: 'Workflow Logs', href: '/workflow-logs', icon: Workflow, desc: 'Execution monitoring and run history' },
   { name: 'Settings', href: '/settings', icon: Settings, desc: 'Tabbed config for AI, security, team, integrations' },
