@@ -3,67 +3,176 @@
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Final
+
 import pytest
 import pytest_asyncio
-from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from alembic import command
 from tests.db_utils import get_validated_test_database_url
 
 pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "b4f81c9d23e5"
+EXPECTED_HEAD_REVISION: Final[str] = "cf7bc0af346c"
+AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
 
-EXPECTED_TABLES: Final[frozenset[str]] = frozenset({
-    "alembic_version",
-    "workspaces",
-    "users",
-    "workspace_memberships",
-    "refresh_tokens",
-})
+EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
+    {
+        "alembic_version",
+        "workspaces",
+        "users",
+        "workspace_memberships",
+        "refresh_tokens",
+        "customers",
+        "orders",
+        "order_items",
+        "tickets",
+        "ticket_messages",
+        "ticket_attachments",
+    }
+)
 
-EXPECTED_INDEXES: Final[frozenset[str]] = frozenset({
-    "uq_users_lower_email",
-    "uq_workspaces_lower_slug",
-    "ix_workspace_memberships_user_id",
-    "ix_workspace_memberships_workspace_id",
-    "ix_workspace_memberships_workspace_id_status",
-    "ix_workspace_memberships_invited_by_id",
-    "uq_workspace_memberships_single_active_owner",
-    "uq_workspace_memberships_workspace_id_user_id",
-    "ix_refresh_tokens_family_id",
-    "ix_refresh_tokens_user_id",
-    "ix_refresh_tokens_user_id_active",
-    "uq_refresh_tokens_token_hash",
-})
+EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
+    {
+        # Phase 2 Core indexes
+        "uq_users_lower_email",
+        "uq_workspaces_lower_slug",
+        "ix_workspace_memberships_user_id",
+        "ix_workspace_memberships_workspace_id",
+        "ix_workspace_memberships_workspace_id_status",
+        "uq_workspace_memberships_single_active_owner",
+        "uq_workspace_memberships_workspace_id_user_id",
+        # Phase 3 Auth indexes
+        "ix_workspace_memberships_invited_by_id",
+        "ix_refresh_tokens_family_id",
+        "ix_refresh_tokens_user_id",
+        "ix_refresh_tokens_user_id_active",
+        "uq_refresh_tokens_token_hash",
+        # Phase 5 E-commerce & Ticket Domain indexes
+        "ix_customers_workspace_id",
+        "uq_customers_workspace_id_lower_email",
+        "uq_customers_workspace_id_id",
+        "ix_orders_workspace_id",
+        "ix_orders_customer_id",
+        "ix_orders_order_date",
+        "ix_orders_workspace_id_customer_id",
+        "uq_orders_workspace_id_customer_id_id",
+        "uq_orders_workspace_id_order_number",
+        "ix_order_items_order_id",
+        "ix_tickets_workspace_id",
+        "ix_tickets_customer_id",
+        "ix_tickets_order_id",
+        "ix_tickets_workspace_id_assigned_agent_id",
+        "ix_tickets_workspace_id_created_at",
+        "ix_tickets_workspace_id_priority",
+        "ix_tickets_workspace_id_status",
+        "uq_tickets_workspace_id_display_id",
+        "uq_tickets_workspace_id_id",
+        "ix_ticket_messages_workspace_id",
+        "ix_ticket_messages_ticket_id",
+        "ix_ticket_messages_ticket_id_created_at",
+        "ix_ticket_messages_author_customer_id",
+        "ix_ticket_messages_author_user_id",
+        "uq_ticket_messages_workspace_id_id",
+        "ix_ticket_attachments_workspace_id",
+        "ix_ticket_attachments_ticket_message_id",
+        "uq_ticket_attachments_storage_key",
+    }
+)
 
-EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset({
-    "pk_users",
-    "pk_workspaces",
-    "pk_workspace_memberships",
-    "pk_refresh_tokens",
-    "ck_users_email_not_empty",
-    "ck_users_full_name_not_empty",
-    "ck_users_hashed_password_not_empty",
-    "ck_workspaces_slug_format",
-    "ck_workspaces_slug_length",
-    "ck_workspaces_name_not_empty",
-    "ck_workspace_memberships_role",
-    "ck_workspace_memberships_status",
-    "ck_refresh_tokens_token_hash_length",
-    "fk_workspace_memberships_workspace_id_workspaces",
-    "fk_workspace_memberships_user_id_users",
-    "fk_workspace_memberships_invited_by_id_users",
-    "fk_refresh_tokens_user_id_users",
-    "uq_workspace_memberships_workspace_id_user_id",
-    "uq_refresh_tokens_token_hash",
-})
+EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
+    {
+        # Primary keys
+        "pk_users",
+        "pk_workspaces",
+        "pk_workspace_memberships",
+        "pk_refresh_tokens",
+        "pk_customers",
+        "pk_orders",
+        "pk_order_items",
+        "pk_tickets",
+        "pk_ticket_messages",
+        "pk_ticket_attachments",
+        # Check constraints
+        "ck_users_email_not_empty",
+        "ck_users_full_name_not_empty",
+        "ck_users_hashed_password_not_empty",
+        "ck_workspaces_slug_format",
+        "ck_workspaces_slug_length",
+        "ck_workspaces_name_not_empty",
+        "ck_workspace_memberships_role",
+        "ck_workspace_memberships_status",
+        "ck_refresh_tokens_token_hash_length",
+        "ck_customers_currency_format",
+        "ck_customers_tier_valid",
+        "ck_customers_email_not_empty",
+        "ck_customers_full_name_not_empty",
+        "ck_customers_lifetime_orders_non_negative",
+        "ck_customers_lifetime_spend_minor_non_negative",
+        "ck_orders_carrier_valid",
+        "ck_orders_currency_format",
+        "ck_orders_status_valid",
+        "ck_orders_delivered_date_after_order_date",
+        "ck_orders_external_order_id_not_empty",
+        "ck_orders_order_number_not_empty",
+        "ck_orders_total_minor_non_negative",
+        "ck_order_items_sku_not_empty",
+        "ck_order_items_title_not_empty",
+        "ck_order_items_quantity_positive",
+        "ck_order_items_unit_price_minor_non_negative",
+        "ck_tickets_category_valid",
+        "ck_tickets_channel_valid",
+        "ck_tickets_priority_valid",
+        "ck_tickets_status_valid",
+        "ck_tickets_display_id_not_empty",
+        "ck_tickets_subject_not_empty",
+        "ck_ticket_messages_author_identity_valid",
+        "ck_ticket_messages_author_type_valid",
+        "ck_ticket_messages_visibility_valid",
+        "ck_ticket_messages_author_avatar_not_empty",
+        "ck_ticket_messages_author_name_not_empty",
+        "ck_ticket_messages_content_not_empty",
+        "ck_ticket_attachments_mime_type_not_empty",
+        "ck_ticket_attachments_name_not_empty",
+        "ck_ticket_attachments_storage_key_not_empty",
+        "ck_ticket_attachments_size_bytes_positive",
+        # Foreign keys
+        "fk_workspace_memberships_workspace_id_workspaces",
+        "fk_workspace_memberships_user_id_users",
+        "fk_workspace_memberships_invited_by_id_users",
+        "fk_refresh_tokens_user_id_users",
+        "fk_customers_workspace_id_workspaces",
+        "fk_orders_workspace_id_customer_id_customers",
+        "fk_orders_workspace_id_workspaces",
+        "fk_order_items_order_id_orders",
+        "fk_tickets_assigned_agent_id_users",
+        "fk_tickets_workspace_id_customer_id_order_id_orders",
+        "fk_tickets_workspace_id_customer_id_customers",
+        "fk_tickets_workspace_id_workspaces",
+        "fk_ticket_messages_author_user_id_users",
+        "fk_ticket_messages_workspace_id_author_customer_id_customers",
+        "fk_ticket_messages_workspace_id_ticket_id_tickets",
+        "fk_ticket_messages_workspace_id_workspaces",
+        "fk_ticket_attachments_message_id_ticket_messages",
+        "fk_ticket_attachments_workspace_id_workspaces",
+        # Unique constraints
+        "uq_workspace_memberships_workspace_id_user_id",
+        "uq_refresh_tokens_token_hash",
+        "uq_customers_workspace_id_id",
+        "uq_orders_workspace_id_customer_id_id",
+        "uq_orders_workspace_id_order_number",
+        "uq_tickets_workspace_id_display_id",
+        "uq_tickets_workspace_id_id",
+        "uq_ticket_messages_workspace_id_id",
+        "uq_ticket_attachments_storage_key",
+    }
+)
 
 
 async def assert_migration_database(conn) -> None:
@@ -105,7 +214,9 @@ async def run_alembic_command(engine: AsyncEngine, action: str, target: str) -> 
 
 async def get_current_revision(conn) -> str | None:
     """Query current Alembic revision from alembic_version table."""
-    table_check = await conn.execute(text("SELECT to_regclass('public.alembic_version');"))
+    table_check = await conn.execute(
+        text("SELECT to_regclass('public.alembic_version');")
+    )
     if table_check.scalar() is None:
         return None
     res = await conn.execute(text("SELECT version_num FROM alembic_version;"))
@@ -114,31 +225,37 @@ async def get_current_revision(conn) -> str | None:
 
 async def get_public_tables(conn) -> set[str]:
     """Retrieve all table names currently present in the public schema."""
-    res = await conn.execute(text("""
+    res = await conn.execute(
+        text("""
         SELECT table_name
         FROM information_schema.tables
         WHERE table_schema = 'public';
-    """))
+    """)
+    )
     return {row[0] for row in res.fetchall()}
 
 
 async def get_public_indexes(conn) -> set[str]:
     """Retrieve all index names currently present in the public schema."""
-    res = await conn.execute(text("""
+    res = await conn.execute(
+        text("""
         SELECT indexname
         FROM pg_indexes
         WHERE schemaname = 'public';
-    """))
+    """)
+    )
     return {row[0] for row in res.fetchall()}
 
 
 async def get_public_constraints(conn) -> set[str]:
     """Retrieve all constraint names currently defined in the public schema."""
-    res = await conn.execute(text("""
+    res = await conn.execute(
+        text("""
         SELECT conname
         FROM pg_constraint
         WHERE connamespace = 'public'::regnamespace;
-    """))
+    """)
+    )
     return {row[0] for row in res.fetchall()}
 
 
@@ -168,7 +285,7 @@ async def migration_engine() -> AsyncGenerator[AsyncEngine, None]:
         # Failure recovery: restore supportflow_migration_test to head
         try:
             await run_alembic_command(engine, "upgrade", "head")
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
         await engine.dispose()
 
@@ -199,6 +316,13 @@ async def test_migration_downgrade_to_base(migration_engine: AsyncEngine):
         assert "workspaces" not in tables
         assert "users" not in tables
         assert "workspace_memberships" not in tables
+        assert "refresh_tokens" not in tables
+        assert "customers" not in tables
+        assert "orders" not in tables
+        assert "order_items" not in tables
+        assert "tickets" not in tables
+        assert "ticket_messages" not in tables
+        assert "ticket_attachments" not in tables
 
         # Verify custom indexes are removed
         indexes = await get_public_indexes(conn)
@@ -289,6 +413,15 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
         assert await get_current_revision(conn) is None
         tables_at_base = await get_public_tables(conn)
         assert "workspaces" not in tables_at_base
+        assert "users" not in tables_at_base
+        assert "workspace_memberships" not in tables_at_base
+        assert "refresh_tokens" not in tables_at_base
+        assert "customers" not in tables_at_base
+        assert "orders" not in tables_at_base
+        assert "order_items" not in tables_at_base
+        assert "tickets" not in tables_at_base
+        assert "ticket_messages" not in tables_at_base
+        assert "ticket_attachments" not in tables_at_base
 
     # Step 3: Full upgrade back to head
     await run_alembic_command(migration_engine, "upgrade", "head")
@@ -308,21 +441,27 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
         assert EXPECTED_CONSTRAINTS.issubset(final_constraints)
 
         # Verify newly restored schema is fully writable and operational
-        insert_res = await conn.execute(text("""
+        insert_res = await conn.execute(
+            text("""
             INSERT INTO workspaces (name, slug)
             VALUES ('Lifecycle Corp', 'lifecycle-corp')
             RETURNING id;
-        """))
+        """)
+        )
         ws_id = insert_res.scalar_one()
         assert ws_id is not None
 
         # Clean up inserted record
-        await conn.execute(text("DELETE FROM workspaces WHERE id = :id;"), {"id": ws_id})
+        await conn.execute(
+            text("DELETE FROM workspaces WHERE id = :id;"), {"id": ws_id}
+        )
         await conn.commit()
 
 
 @pytest.mark.asyncio
-async def test_migration_upgrade_with_existing_users_backfill(migration_engine: AsyncEngine):
+async def test_migration_upgrade_with_existing_users_backfill(
+    migration_engine: AsyncEngine,
+):
     """Test 5: Verify that upgrading to b4f81c9d23e5 safely backfills pre-existing user records."""
     async with migration_engine.connect() as conn:
         await assert_migration_database(conn)
@@ -343,27 +482,34 @@ async def test_migration_upgrade_with_existing_users_backfill(migration_engine: 
 
             # Insert pre-existing user using only Phase 2 columns
             await conn.execute(
-                text("INSERT INTO users (email, full_name) VALUES ('legacy.user@example.com', 'Legacy Pre-Auth User');")
+                text(
+                    "INSERT INTO users (email, full_name) VALUES ('legacy.user@example.com', 'Legacy Pre-Auth User');"
+                )
             )
             await conn.commit()
 
-        # 2. Upgrade to head revision b4f81c9d23e5
-        await run_alembic_command(migration_engine, "upgrade", EXPECTED_HEAD_REVISION)
+        # 2. Upgrade to auth revision b4f81c9d23e5
+        await run_alembic_command(migration_engine, "upgrade", AUTH_REVISION)
 
         # 3. Verify user record still exists and was backfilled with unusable password hash
         async with migration_engine.connect() as conn:
             await assert_migration_database(conn)
             rev = await get_current_revision(conn)
-            assert rev == EXPECTED_HEAD_REVISION
+            assert rev == AUTH_REVISION
 
             res = await conn.execute(
-                text("SELECT email, full_name, hashed_password, is_verified, last_login_at FROM users WHERE email = 'legacy.user@example.com';")
+                text(
+                    "SELECT email, full_name, hashed_password, is_verified, last_login_at FROM users WHERE email = 'legacy.user@example.com';"
+                )
             )
             row = res.fetchone()
             assert row is not None
             assert row[0] == "legacy.user@example.com"
             assert row[1] == "Legacy Pre-Auth User"
-            assert row[2] == "$argon2id$v=19$m=65536,t=3,p=1$unusable_password_hash_placeholder"
+            assert (
+                row[2]
+                == "$argon2id$v=19$m=65536,t=3,p=1$unusable_password_hash_placeholder"
+            )
             assert row[3] is False
             assert row[4] is None
 
@@ -373,14 +519,18 @@ async def test_migration_upgrade_with_existing_users_backfill(migration_engine: 
         async with migration_engine.connect() as conn:
             await assert_migration_database(conn)
             res = await conn.execute(
-                text("SELECT email, full_name FROM users WHERE email = 'legacy.user@example.com';")
+                text(
+                    "SELECT email, full_name FROM users WHERE email = 'legacy.user@example.com';"
+                )
             )
             row = res.fetchone()
             assert row is not None
             assert row[0] == "legacy.user@example.com"
 
             # Clean up inserted record
-            await conn.execute(text("DELETE FROM users WHERE email = 'legacy.user@example.com';"))
+            await conn.execute(
+                text("DELETE FROM users WHERE email = 'legacy.user@example.com';")
+            )
             await conn.commit()
 
     finally:

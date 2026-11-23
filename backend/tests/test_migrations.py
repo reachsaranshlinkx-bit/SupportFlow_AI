@@ -5,6 +5,7 @@ DDL operations without requiring active database connections.
 """
 
 from pathlib import Path
+
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -12,7 +13,6 @@ from alembic.script import ScriptDirectory
 from app.db.base import Base
 
 pytestmark = pytest.mark.unit
-
 
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -39,25 +39,43 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1, f"Expected 1 head revision, got {heads}"
-    assert heads[0] == "b4f81c9d23e5"
+    assert heads[0] == "cf7bc0af346c"
 
     head_rev = script_dir.get_revision(heads[0])
     assert head_rev is not None
-    assert head_rev.down_revision == "a6a859a6737c"
-    assert "add_auth_and_refresh_tokens" in head_rev.doc
+    assert head_rev.down_revision == "b4f81c9d23e5"
+    assert "add customer order and ticket domain" in head_rev.doc
 
-    base_rev = script_dir.get_revision(head_rev.down_revision)
+    auth_rev = script_dir.get_revision(head_rev.down_revision)
+    assert auth_rev is not None
+    assert auth_rev.down_revision == "a6a859a6737c"
+    assert "add_auth_and_refresh_tokens" in auth_rev.doc
+
+    base_rev = script_dir.get_revision(auth_rev.down_revision)
     assert base_rev is not None
     assert base_rev.down_revision is None
     assert "create_initial_core_models" in base_rev.doc
 
 
 def test_model_metadata_registers_all_tables():
-    """Verify Base.metadata has registered workspaces, users, workspace_memberships, and refresh_tokens."""
+    """Verify Base.metadata has registered all ten domain model tables."""
     import app.models  # noqa: F401 Ensure models are loaded
 
+    expected_tables = {
+        "workspaces",
+        "users",
+        "workspace_memberships",
+        "refresh_tokens",
+        "customers",
+        "orders",
+        "order_items",
+        "tickets",
+        "ticket_messages",
+        "ticket_attachments",
+    }
     table_names = set(Base.metadata.tables.keys())
-    assert {"workspaces", "users", "workspace_memberships", "refresh_tokens"}.issubset(table_names)
+    assert expected_tables.issubset(table_names)
+    assert len(expected_tables) == 10
 
 
 def test_alembic_ini_does_not_expose_credentials():
@@ -74,7 +92,7 @@ def test_migration_script_contains_expected_indexes_and_constraints():
     """Verify the initial migration script contains required indexes and constraints."""
     versions_dir = ALEMBIC_DIR / "versions"
     migration_files = list(versions_dir.glob("*.py"))
-    assert len(migration_files) >= 2
+    assert len(migration_files) >= 3
 
     initial_file = next(f for f in migration_files if "a6a859a6737c" in f.name)
     content = initial_file.read_text(encoding="utf-8")
@@ -122,7 +140,10 @@ def test_auth_migration_script_contains_expected_operations():
     content = auth_file.read_text(encoding="utf-8")
 
     # Column additions to users (three-step backward-compatible migration)
-    assert "op.add_column('users', sa.Column('hashed_password', sa.String(length=255), nullable=True))" in content
+    assert (
+        "op.add_column('users', sa.Column('hashed_password', sa.String(length=255), nullable=True))"
+        in content
+    )
     assert "UNUSABLE_PASSWORD_HASH" in content
     assert "op.alter_column('users', 'hashed_password', nullable=False)" in content
     assert "op.add_column('users', sa.Column('is_verified'" in content
@@ -135,7 +156,11 @@ def test_auth_migration_script_contains_expected_operations():
     assert "ix_workspace_memberships_invited_by_id" in content
 
     # Refresh tokens table and indexes (no redundant token_hash index)
-    assert "op.create_table(\n        'refresh_tokens'" in content or "op.create_table('refresh_tokens'" in content or "'refresh_tokens'" in content
+    assert (
+        "op.create_table(\n        'refresh_tokens'" in content
+        or "op.create_table('refresh_tokens'" in content
+        or "'refresh_tokens'" in content
+    )
     assert "uq_refresh_tokens_token_hash" in content
     assert "ix_refresh_tokens_token_hash" not in content
     assert "ix_refresh_tokens_family_id" in content
@@ -148,3 +173,147 @@ def test_auth_migration_script_contains_expected_operations():
     assert "op.drop_table('refresh_tokens')" in content
     assert "op.drop_column('users', 'hashed_password')" in content
     assert "op.drop_column('workspace_memberships', 'invited_by_id')" in content
+
+
+def test_ecommerce_and_ticket_domain_migration_script_contains_expected_operations():
+    """Verify the domain migration script creates customers, orders, tickets, and attachments tables with safety policies."""
+    versions_dir = ALEMBIC_DIR / "versions"
+    migration_files = list(versions_dir.glob("*.py"))
+    domain_file = next(f for f in migration_files if "cf7bc0af346c" in f.name)
+    content = domain_file.read_text(encoding="utf-8")
+
+    # Six new tables created
+    assert "op.create_table('customers'" in content
+    assert "op.create_table('orders'" in content
+    assert "op.create_table('order_items'" in content
+    assert "op.create_table('tickets'" in content
+    assert "op.create_table('ticket_messages'" in content
+    assert "op.create_table('ticket_attachments'" in content
+
+    # Key columns and types
+    assert "'workspace_id'" in content
+    assert "'customer_id'" in content
+    assert "'order_id'" in content
+    assert "'order_number'" in content
+    assert "'total_minor'" in content
+    assert "'display_id'" in content
+    assert "'subject'" in content
+    assert "'sla_deadline'" in content
+    assert "'author_name'" in content
+    assert "'author_avatar'" in content
+    assert "'content'" in content
+    assert "'storage_key'" in content
+    assert "'size_bytes'" in content
+    assert "sa.BigInteger()" in content
+
+    # NO ACTION historical-reference foreign key policies
+    assert (
+        "name='fk_orders_workspace_id_customer_id_customers', ondelete='NO ACTION'"
+        in content
+    )
+    assert (
+        "name='fk_tickets_workspace_id_customer_id_customers', ondelete='NO ACTION'"
+        in content
+    )
+    assert (
+        "name='fk_tickets_workspace_id_customer_id_order_id_orders', ondelete='NO ACTION'"
+        in content
+    )
+    assert (
+        "name='fk_ticket_messages_workspace_id_ticket_id_tickets', ondelete='NO ACTION'"
+        in content
+    )
+    assert (
+        "name='fk_ticket_messages_workspace_id_author_customer_id_customers', ondelete='NO ACTION'"
+        in content
+    )
+    assert (
+        "name=op.f('fk_ticket_messages_author_user_id_users'), ondelete='NO ACTION'"
+        in content
+    )
+
+    # SET NULL agent assignment policy
+    assert (
+        "name=op.f('fk_tickets_assigned_agent_id_users'), ondelete='SET NULL'"
+        in content
+    )
+
+    # CASCADE attachment and child deletion policies
+    assert (
+        "name='fk_ticket_attachments_message_id_ticket_messages', ondelete='CASCADE'"
+        in content
+    )
+    assert "name=op.f('fk_order_items_order_id_orders'), ondelete='CASCADE'" in content
+    assert (
+        "name=op.f('fk_customers_workspace_id_workspaces'), ondelete='CASCADE'"
+        in content
+    )
+    assert (
+        "name=op.f('fk_orders_workspace_id_workspaces'), ondelete='CASCADE'" in content
+    )
+    assert (
+        "name=op.f('fk_tickets_workspace_id_workspaces'), ondelete='CASCADE'" in content
+    )
+    assert (
+        "name=op.f('fk_ticket_messages_workspace_id_workspaces'), ondelete='CASCADE'"
+        in content
+    )
+    assert (
+        "name=op.f('fk_ticket_attachments_workspace_id_workspaces'), ondelete='CASCADE'"
+        in content
+    )
+
+    # Unique constraints
+    assert "name='uq_customers_workspace_id_id'" in content
+    assert "name='uq_orders_workspace_id_customer_id_id'" in content
+    assert "name='uq_orders_workspace_id_order_number'" in content
+    assert "name='uq_tickets_workspace_id_display_id'" in content
+    assert "name='uq_tickets_workspace_id_id'" in content
+    assert "name='uq_ticket_messages_workspace_id_id'" in content
+    assert "name='uq_ticket_attachments_storage_key'" in content
+
+    # Check constraints
+    assert "name=op.f('ck_customers_tier_valid')" in content
+    assert "name=op.f('ck_customers_currency_format')" in content
+    assert "name=op.f('ck_orders_status_valid')" in content
+    assert "name=op.f('ck_orders_carrier_valid')" in content
+    assert "name=op.f('ck_order_items_quantity_positive')" in content
+    assert "name=op.f('ck_tickets_category_valid')" in content
+    assert "name=op.f('ck_tickets_priority_valid')" in content
+    assert "name=op.f('ck_tickets_status_valid')" in content
+    assert "name=op.f('ck_tickets_channel_valid')" in content
+    assert "name=op.f('ck_ticket_messages_author_identity_valid')" in content
+    assert "name=op.f('ck_ticket_attachments_size_bytes_positive')" in content
+
+    # Indexes (including partial index)
+    assert "'uq_customers_workspace_id_lower_email'" in content
+    assert "'deleted_at IS NULL'" in content
+    assert "'ix_customers_workspace_id'" in content
+    assert "'ix_orders_workspace_id'" in content
+    assert "'ix_orders_customer_id'" in content
+    assert "'ix_orders_order_date'" in content
+    assert "'ix_orders_workspace_id_customer_id'" in content
+    assert "'ix_order_items_order_id'" in content
+    assert "'ix_tickets_workspace_id'" in content
+    assert "'ix_tickets_customer_id'" in content
+    assert "'ix_tickets_order_id'" in content
+    assert "'ix_tickets_workspace_id_assigned_agent_id'" in content
+    assert "'ix_tickets_workspace_id_created_at'" in content
+    assert "'ix_tickets_workspace_id_priority'" in content
+    assert "'ix_tickets_workspace_id_status'" in content
+    assert "'ix_ticket_messages_workspace_id'" in content
+    assert "'ix_ticket_messages_ticket_id'" in content
+    assert "'ix_ticket_messages_ticket_id_created_at'" in content
+    assert "'ix_ticket_messages_author_customer_id'" in content
+    assert "'ix_ticket_messages_author_user_id'" in content
+    assert "'ix_ticket_attachments_workspace_id'" in content
+    assert "'ix_ticket_attachments_ticket_message_id'" in content
+
+    # Downgrade operations
+    assert "def downgrade() -> None:" in content
+    assert "op.drop_table('ticket_attachments')" in content
+    assert "op.drop_table('ticket_messages')" in content
+    assert "op.drop_table('tickets')" in content
+    assert "op.drop_table('order_items')" in content
+    assert "op.drop_table('orders')" in content
+    assert "op.drop_table('customers')" in content
