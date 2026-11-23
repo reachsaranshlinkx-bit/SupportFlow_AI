@@ -8,19 +8,39 @@ from app.models.order import (
     OrderItem,
     ShippingCarrier,
 )
+from app.models.ticket import (
+    CommunicationChannel,
+    MessageAuthorType,
+    MessageVisibility,
+    Ticket,
+    TicketAttachment,
+    TicketCategory,
+    TicketMessage,
+    TicketPriority,
+    TicketStatus,
+)
 from app.models.token import RefreshToken
 from app.models.user import User
 from app.models.workspace import Workspace
 
 __all__ = [
+    "CommunicationChannel",
     "Customer",
     "CustomerTier",
     "MembershipStatus",
+    "MessageAuthorType",
+    "MessageVisibility",
     "Order",
     "OrderFulfillmentStatus",
     "OrderItem",
     "RefreshToken",
     "ShippingCarrier",
+    "Ticket",
+    "TicketAttachment",
+    "TicketCategory",
+    "TicketMessage",
+    "TicketPriority",
+    "TicketStatus",
     "User",
     "Workspace",
     "WorkspaceMembership",

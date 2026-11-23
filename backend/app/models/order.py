@@ -30,6 +30,7 @@ from app.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.customer import Customer
+    from app.models.ticket import Ticket
     from app.models.workspace import Workspace
 
 MAX_ORDER_NUMBER_LENGTH = 64
@@ -179,6 +180,12 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "order_number",
             name="uq_orders_workspace_id_order_number",
         ),
+        UniqueConstraint(
+            "workspace_id",
+            "customer_id",
+            "id",
+            name="uq_orders_workspace_id_customer_id_id",
+        ),
         ForeignKeyConstraint(
             ["workspace_id", "customer_id"],
             ["customers.workspace_id", "customers.id"],
@@ -241,6 +248,15 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         passive_deletes=True,
         lazy="raise",
     )
+    tickets: Mapped[list[Ticket]] = relationship(
+        "Ticket",
+        back_populates="order",
+        foreign_keys="[Ticket.workspace_id, Ticket.customer_id, Ticket.order_id]",
+        cascade="save-update, merge",
+        passive_deletes="all",
+        overlaps="workspace,customer,tickets",
+        lazy="raise",
+    )
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("status", OrderFulfillmentStatus.UNFULFILLED)
@@ -294,7 +310,9 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         return value
 
     @validates("delivered_date")
-    def validate_delivered_date(self, key: str, value: datetime | None) -> datetime | None:
+    def validate_delivered_date(
+        self, key: str, value: datetime | None
+    ) -> datetime | None:
         """Ensure delivered_date is None or a timezone-aware datetime not preceding order_date."""
         if value is None:
             return None
@@ -315,7 +333,11 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         """Validate status against OrderFulfillmentStatus."""
         if value is None:
             raise ValueError("Order status cannot be empty")
-        val = value.value if isinstance(value, OrderFulfillmentStatus) else str(value).strip().lower()
+        val = (
+            value.value
+            if isinstance(value, OrderFulfillmentStatus)
+            else str(value).strip().lower()
+        )
         allowed = {s.value for s in OrderFulfillmentStatus}
         if val not in allowed:
             raise ValueError(
@@ -324,11 +346,17 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         return val
 
     @validates("carrier")
-    def validate_carrier(self, key: str, value: str | ShippingCarrier | None) -> str | None:
+    def validate_carrier(
+        self, key: str, value: str | ShippingCarrier | None
+    ) -> str | None:
         """Validate optional carrier against ShippingCarrier."""
         if value is None:
             return None
-        val = value.value if isinstance(value, ShippingCarrier) else str(value).strip().lower()
+        val = (
+            value.value
+            if isinstance(value, ShippingCarrier)
+            else str(value).strip().lower()
+        )
         if not val:
             return None
         allowed = {c.value for c in ShippingCarrier}
@@ -383,7 +411,9 @@ class Order(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         "shipping_postal_code",
         "shipping_country",
     )
-    def validate_shipping_address_fields(self, key: str, value: str | None) -> str | None:
+    def validate_shipping_address_fields(
+        self, key: str, value: str | None
+    ) -> str | None:
         """Validate optional shipping address components."""
         if value is None:
             return None
@@ -501,7 +531,9 @@ class OrderItem(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         if not normalized:
             raise ValueError("SKU cannot be empty or whitespace-only")
         if len(normalized) > MAX_SKU_LENGTH:
-            raise ValueError(f"SKU exceeds {MAX_SKU_LENGTH} characters: {len(normalized)}")
+            raise ValueError(
+                f"SKU exceeds {MAX_SKU_LENGTH} characters: {len(normalized)}"
+            )
         return normalized
 
     @validates("title")

@@ -8,7 +8,12 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    ForeignKeyConstraint,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
@@ -17,14 +22,23 @@ from app.db.base import Base
 pytestmark = pytest.mark.unit
 
 from app.models import (
+    CommunicationChannel,
     Customer,
     CustomerTier,
     MembershipStatus,
+    MessageAuthorType,
+    MessageVisibility,
     Order,
     OrderFulfillmentStatus,
     OrderItem,
     RefreshToken,
     ShippingCarrier,
+    Ticket,
+    TicketAttachment,
+    TicketCategory,
+    TicketMessage,
+    TicketPriority,
+    TicketStatus,
     User,
     Workspace,
     WorkspaceMembership,
@@ -46,6 +60,9 @@ def test_models_registered_in_base_metadata():
     assert "customers" in tables
     assert "orders" in tables
     assert "order_items" in tables
+    assert "tickets" in tables
+    assert "ticket_messages" in tables
+    assert "ticket_attachments" in tables
 
 
 def test_workspace_table_and_column_names():
@@ -1160,7 +1177,9 @@ def test_customer_constraints_and_indexes():
     table = Base.metadata.tables["customers"]
 
     # Unique constraints
-    unique_names = {c.name for c in table.constraints if isinstance(c, UniqueConstraint)}
+    unique_names = {
+        c.name for c in table.constraints if isinstance(c, UniqueConstraint)
+    }
     assert "uq_customers_workspace_id_id" in unique_names
 
     # Named CHECK constraints
@@ -1794,14 +1813,21 @@ def test_order_item_field_validations():
         OrderItem(order_id=order_id, sku="SKU", title="Title", return_eligible="yes")  # type: ignore
 
     # image_url validations
-    item_no_img = OrderItem(order_id=order_id, sku="SKU", title="Title", image_url="   ")
+    item_no_img = OrderItem(
+        order_id=order_id, sku="SKU", title="Title", image_url="   "
+    )
     assert item_no_img.image_url is None
 
     with pytest.raises(TypeError, match="Image URL must be a string"):
         OrderItem(order_id=order_id, sku="SKU", title="Title", image_url=123)  # type: ignore
 
     with pytest.raises(ValueError, match="Image URL exceeds 2048 characters"):
-        OrderItem(order_id=order_id, sku="SKU", title="Title", image_url="https://" + "x" * 2045)
+        OrderItem(
+            order_id=order_id,
+            sku="SKU",
+            title="Title",
+            image_url="https://" + "x" * 2045,
+        )
 
 
 def test_order_currency_normalization_and_validation():
@@ -1881,7 +1907,9 @@ def test_order_dates_validation():
 
     # Naive order_date rejected
     naive_dt = datetime(2026, 1, 1, 12, 0, 0)
-    with pytest.raises(ValueError, match="order_date must be a timezone-aware datetime"):
+    with pytest.raises(
+        ValueError, match="order_date must be a timezone-aware datetime"
+    ):
         Order(
             workspace_id=ws_id,
             customer_id=cust_id,
@@ -1899,7 +1927,9 @@ def test_order_dates_validation():
         )
 
     # Naive delivered_date rejected
-    with pytest.raises(ValueError, match="delivered_date must be a timezone-aware datetime"):
+    with pytest.raises(
+        ValueError, match="delivered_date must be a timezone-aware datetime"
+    ):
         Order(
             workspace_id=ws_id,
             customer_id=cust_id,
@@ -1966,7 +1996,9 @@ def test_order_foreign_keys_and_composite_tenant_integrity():
 
     # OrderItem FK to orders
     item_table = Base.metadata.tables["order_items"]
-    item_fks = [c for c in item_table.constraints if isinstance(c, ForeignKeyConstraint)]
+    item_fks = [
+        c for c in item_table.constraints if isinstance(c, ForeignKeyConstraint)
+    ]
     assert len(item_fks) == 1
     item_fk = item_fks[0]
     assert item_fk.columns.keys() == ["order_id"]
@@ -1979,16 +2011,28 @@ def test_order_and_item_constraints_and_indexes():
     """Verify unique constraint, CHECK constraints, and indexes on orders and order_items."""
     orders_table = Base.metadata.tables["orders"]
 
-    # Unique constraint (workspace_id, order_number)
-    uqs = {c.name: c for c in orders_table.constraints if isinstance(c, UniqueConstraint)}
+    # Unique constraints
+    uqs = {
+        c.name: c for c in orders_table.constraints if isinstance(c, UniqueConstraint)
+    }
     assert "uq_orders_workspace_id_order_number" in uqs
     assert [col.name for col in uqs["uq_orders_workspace_id_order_number"].columns] == [
         "workspace_id",
         "order_number",
     ]
+    assert "uq_orders_workspace_id_customer_id_id" in uqs
+    assert [
+        col.name for col in uqs["uq_orders_workspace_id_customer_id_id"].columns
+    ] == [
+        "workspace_id",
+        "customer_id",
+        "id",
+    ]
 
     # Named CHECK constraints on orders
-    order_checks = {c.name for c in orders_table.constraints if isinstance(c, CheckConstraint)}
+    order_checks = {
+        c.name for c in orders_table.constraints if isinstance(c, CheckConstraint)
+    }
     assert "ck_orders_order_number_not_empty" in order_checks
     assert "ck_orders_external_order_id_not_empty" in order_checks
     assert "ck_orders_status_valid" in order_checks
@@ -2000,23 +2044,33 @@ def test_order_and_item_constraints_and_indexes():
     # Indexes on orders
     order_idx_map = {idx.name: idx for idx in orders_table.indexes}
     assert "ix_orders_workspace_id" in order_idx_map
-    assert [c.name for c in order_idx_map["ix_orders_workspace_id"].columns] == ["workspace_id"]
+    assert [c.name for c in order_idx_map["ix_orders_workspace_id"].columns] == [
+        "workspace_id"
+    ]
 
     assert "ix_orders_customer_id" in order_idx_map
-    assert [c.name for c in order_idx_map["ix_orders_customer_id"].columns] == ["customer_id"]
+    assert [c.name for c in order_idx_map["ix_orders_customer_id"].columns] == [
+        "customer_id"
+    ]
 
     assert "ix_orders_workspace_id_customer_id" in order_idx_map
-    assert [c.name for c in order_idx_map["ix_orders_workspace_id_customer_id"].columns] == [
+    assert [
+        c.name for c in order_idx_map["ix_orders_workspace_id_customer_id"].columns
+    ] == [
         "workspace_id",
         "customer_id",
     ]
 
     assert "ix_orders_order_date" in order_idx_map
-    assert [c.name for c in order_idx_map["ix_orders_order_date"].columns] == ["order_date"]
+    assert [c.name for c in order_idx_map["ix_orders_order_date"].columns] == [
+        "order_date"
+    ]
 
     # Constraints and indexes on order_items
     items_table = Base.metadata.tables["order_items"]
-    item_checks = {c.name for c in items_table.constraints if isinstance(c, CheckConstraint)}
+    item_checks = {
+        c.name for c in items_table.constraints if isinstance(c, CheckConstraint)
+    }
     assert "ck_order_items_sku_not_empty" in item_checks
     assert "ck_order_items_title_not_empty" in item_checks
     assert "ck_order_items_quantity_positive" in item_checks
@@ -2024,7 +2078,9 @@ def test_order_and_item_constraints_and_indexes():
 
     item_idx_map = {idx.name: idx for idx in items_table.indexes}
     assert "ix_order_items_order_id" in item_idx_map
-    assert [c.name for c in item_idx_map["ix_order_items_order_id"].columns] == ["order_id"]
+    assert [c.name for c in item_idx_map["ix_order_items_order_id"].columns] == [
+        "order_id"
+    ]
 
 
 def test_order_and_order_item_postgres_ddl_compilation():
@@ -2171,3 +2227,1494 @@ def test_order_relationships_and_in_memory_wiring():
         repr(item1)
         == f"<OrderItem id={item1.id} order_id={order.id} sku='SKU-ESPRESSO-01' quantity=1>"
     )
+
+
+# -----------------------------------------------------------------------------
+# Ticket, TicketMessage, and TicketAttachment Domain Models
+# -----------------------------------------------------------------------------
+
+
+def test_ticket_table_and_column_names():
+    """Verify tickets table schema, column definitions, types, lengths, and soft-delete column."""
+    table = Base.metadata.tables["tickets"]
+    expected_columns = {
+        "id",
+        "workspace_id",
+        "customer_id",
+        "order_id",
+        "assigned_agent_id",
+        "display_id",
+        "subject",
+        "status",
+        "priority",
+        "category",
+        "channel",
+        "sla_deadline",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+    }
+    assert set(table.columns.keys()) == expected_columns
+    assert "deleted_at" in table.columns
+    assert table.columns["deleted_at"].nullable
+
+    assert not table.columns["workspace_id"].nullable
+    assert not table.columns["customer_id"].nullable
+    assert table.columns["order_id"].nullable
+    assert table.columns["assigned_agent_id"].nullable
+
+    assert table.columns["display_id"].type.length == 32
+    assert not table.columns["display_id"].nullable
+
+    assert table.columns["subject"].type.length == 255
+    assert not table.columns["subject"].nullable
+
+    assert table.columns["status"].type.length == 32
+    assert not table.columns["status"].nullable
+
+    assert table.columns["priority"].type.length == 32
+    assert not table.columns["priority"].nullable
+
+    assert table.columns["category"].type.length == 64
+    assert not table.columns["category"].nullable
+
+    assert table.columns["channel"].type.length == 32
+    assert not table.columns["channel"].nullable
+
+    assert not table.columns["sla_deadline"].nullable
+
+
+def test_ticket_message_table_and_column_names():
+    """Verify ticket_messages table schema, column definitions, and no soft-delete column."""
+    table = Base.metadata.tables["ticket_messages"]
+    expected_columns = {
+        "id",
+        "workspace_id",
+        "ticket_id",
+        "author_type",
+        "visibility",
+        "author_name",
+        "author_avatar",
+        "author_customer_id",
+        "author_user_id",
+        "content",
+        "created_at",
+        "updated_at",
+    }
+    assert set(table.columns.keys()) == expected_columns
+    assert "deleted_at" not in table.columns
+
+    assert not table.columns["workspace_id"].nullable
+    assert not table.columns["ticket_id"].nullable
+
+    assert table.columns["author_type"].type.length == 32
+    assert not table.columns["author_type"].nullable
+
+    assert table.columns["visibility"].type.length == 32
+    assert not table.columns["visibility"].nullable
+
+    assert table.columns["author_name"].type.length == 255
+    assert not table.columns["author_name"].nullable
+
+    assert table.columns["author_avatar"].type.length == 32
+    assert table.columns["author_avatar"].nullable
+
+    assert table.columns["author_customer_id"].nullable
+    assert table.columns["author_user_id"].nullable
+    assert not table.columns["content"].nullable
+
+
+def test_ticket_attachment_table_and_column_names():
+    """Verify ticket_attachments table schema, column definitions, and no soft-delete column."""
+    table = Base.metadata.tables["ticket_attachments"]
+    expected_columns = {
+        "id",
+        "workspace_id",
+        "ticket_message_id",
+        "name",
+        "mime_type",
+        "storage_key",
+        "size_bytes",
+        "created_at",
+        "updated_at",
+    }
+    assert set(table.columns.keys()) == expected_columns
+    assert "deleted_at" not in table.columns
+
+    assert not table.columns["workspace_id"].nullable
+    assert not table.columns["ticket_message_id"].nullable
+
+    assert table.columns["name"].type.length == 255
+    assert not table.columns["name"].nullable
+
+    assert table.columns["mime_type"].type.length == 127
+    assert not table.columns["mime_type"].nullable
+
+    assert table.columns["storage_key"].type.length == 512
+    assert not table.columns["storage_key"].nullable
+
+    assert isinstance(table.columns["size_bytes"].type, BigInteger)
+    assert not table.columns["size_bytes"].nullable
+
+
+def test_ticket_uuid_timestamps_and_soft_delete():
+    """Verify UUID generation, TimestampMixin, and SoftDeleteMixin behavior."""
+    from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
+
+    assert issubclass(Ticket, UUIDPrimaryKeyMixin)
+    assert issubclass(Ticket, TimestampMixin)
+    assert issubclass(Ticket, SoftDeleteMixin)
+
+    assert issubclass(TicketMessage, UUIDPrimaryKeyMixin)
+    assert issubclass(TicketMessage, TimestampMixin)
+    assert not issubclass(TicketMessage, SoftDeleteMixin)
+
+    assert issubclass(TicketAttachment, UUIDPrimaryKeyMixin)
+    assert issubclass(TicketAttachment, TimestampMixin)
+    assert not issubclass(TicketAttachment, SoftDeleteMixin)
+
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    deadline = now + timedelta(hours=4)
+
+    ticket = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-1001",
+        subject="Damaged Package",
+        category=TicketCategory.DAMAGED_ITEM,
+        sla_deadline=deadline,
+    )
+    assert isinstance(ticket.id, uuid.UUID)
+    assert ticket.status == TicketStatus.OPEN
+    assert ticket.status == "open"
+    assert ticket.priority == TicketPriority.NORMAL
+    assert ticket.priority == "normal"
+    assert ticket.channel == CommunicationChannel.EMAIL
+    assert ticket.channel == "email"
+    assert ticket.order_id is None
+    assert ticket.assigned_agent_id is None
+    assert ticket.is_deleted is False
+    assert ticket.deleted_at is None
+
+    # Test soft-deletion toggle
+    ticket.deleted_at = now
+    assert ticket.is_deleted is True
+
+    # Test TicketMessage defaults
+    msg = TicketMessage(
+        workspace_id=ws_id,
+        ticket_id=ticket.id,
+        author_type=MessageAuthorType.SYSTEM,
+        author_name="System",
+        content="Ticket created automatically.",
+    )
+    assert isinstance(msg.id, uuid.UUID)
+    assert msg.visibility == MessageVisibility.PUBLIC
+    assert msg.visibility == "public"
+    assert msg.author_avatar is None
+    assert msg.author_customer_id is None
+    assert msg.author_user_id is None
+
+
+def test_ticket_enums_and_validation():
+    """Verify all 6 StrEnum definitions, case normalization, and invalid rejection."""
+    assert {s.value for s in TicketStatus} == {"open", "pending", "resolved", "closed"}
+    assert "on_hold" not in {s.value for s in TicketStatus}
+
+    assert {p.value for p in TicketPriority} == {"low", "normal", "high", "urgent"}
+    assert "medium" not in {p.value for p in TicketPriority}
+
+    assert {c.value for c in TicketCategory} == {
+        "damaged_item",
+        "delivery_delay",
+        "return_refund",
+        "order_cancellation",
+        "product_inquiry",
+        "billing_issue",
+        "warranty_claim",
+    }
+    assert {ch.value for ch in CommunicationChannel} == {
+        "email",
+        "chat",
+        "web",
+        "phone",
+    }
+    assert "contact_form" not in {ch.value for ch in CommunicationChannel}
+    assert "social" not in {ch.value for ch in CommunicationChannel}
+
+    assert {a.value for a in MessageAuthorType} == {"customer", "agent", "system"}
+    assert {v.value for v in MessageVisibility} == {"public", "internal"}
+
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # Default priority must be NORMAL ("normal"), not medium
+    t_def = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-DEF-1",
+        subject="Default Priority Test",
+        category=TicketCategory.DAMAGED_ITEM,
+        sla_deadline=now,
+    )
+    assert t_def.priority == TicketPriority.NORMAL
+    assert t_def.priority == "normal"
+    assert t_def.priority != "medium"
+
+    # Explicit rejection of obsolete enum values: on_hold, medium, contact_form, social
+    with pytest.raises(ValueError, match="Invalid ticket status"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-OLD-1",
+            subject="Old Status",
+            category="damaged_item",
+            status="on_hold",
+            sla_deadline=now,
+        )
+
+    with pytest.raises(ValueError, match="Invalid ticket priority"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-OLD-2",
+            subject="Old Priority",
+            category="damaged_item",
+            priority="medium",
+            sla_deadline=now,
+        )
+
+    with pytest.raises(ValueError, match="Invalid communication channel"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-OLD-3",
+            subject="Old Channel Contact Form",
+            category="damaged_item",
+            channel="contact_form",
+            sla_deadline=now,
+        )
+
+    with pytest.raises(ValueError, match="Invalid communication channel"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-OLD-4",
+            subject="Old Channel Social",
+            category="damaged_item",
+            channel="social",
+            sla_deadline=now,
+        )
+
+    # Valid status normalization
+    t = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-ENUM-1",
+        subject="Status Test",
+        category="damaged_item",
+        status="  RESOLVED  ",
+        sla_deadline=now,
+    )
+    assert t.status == "resolved"
+
+    with pytest.raises(ValueError, match="Invalid ticket status"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-ENUM-BAD",
+            subject="Status Test",
+            category="damaged_item",
+            status="in_progress",
+            sla_deadline=now,
+        )
+
+    # Valid priority normalization
+    t_pri = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-ENUM-2",
+        subject="Priority Test",
+        category="damaged_item",
+        priority="  URGENT  ",
+        sla_deadline=now,
+    )
+    assert t_pri.priority == "urgent"
+
+    with pytest.raises(ValueError, match="Invalid ticket priority"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-ENUM-BAD2",
+            subject="Priority Test",
+            category="damaged_item",
+            priority="critical",
+            sla_deadline=now,
+        )
+
+    # Valid category normalization
+    t_cat = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-ENUM-3",
+        subject="Category Test",
+        category="  RETURN_REFUND  ",
+        sla_deadline=now,
+    )
+    assert t_cat.category == "return_refund"
+
+    with pytest.raises(ValueError, match="Invalid ticket category"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-ENUM-BAD3",
+            subject="Category Test",
+            category="technical_support",
+            sla_deadline=now,
+        )
+
+    # Valid channel normalization
+    t_ch = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-ENUM-4",
+        subject="Channel Test",
+        category="damaged_item",
+        channel="  CHAT  ",
+        sla_deadline=now,
+    )
+    assert t_ch.channel == "chat"
+
+    with pytest.raises(ValueError, match="Invalid communication channel"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-ENUM-BAD4",
+            subject="Channel Test",
+            category="damaged_item",
+            channel="slack",
+            sla_deadline=now,
+        )
+
+    # Valid MessageAuthorType and MessageVisibility
+    t_id = uuid.uuid4()
+    msg = TicketMessage(
+        workspace_id=ws_id,
+        ticket_id=t_id,
+        author_type="  SYSTEM  ",
+        author_name="System",
+        visibility="  INTERNAL  ",
+        content="Test",
+    )
+    assert msg.author_type == "system"
+    assert msg.visibility == "internal"
+
+    with pytest.raises(ValueError, match="Invalid author type"):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type="bot",
+            author_name="Bot",
+            content="Test",
+        )
+
+    with pytest.raises(ValueError, match="Invalid visibility"):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type="system",
+            author_name="System",
+            visibility="private",
+            content="Test",
+        )
+
+
+def test_ticket_string_normalization_and_validation():
+    """Verify display_id and subject string trimming, non-empty, and bounded length."""
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # Trimming
+    t = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="  TKT-1042  ",
+        subject="  Torn collar on cashmere sweater  ",
+        category=TicketCategory.DAMAGED_ITEM,
+        sla_deadline=now,
+    )
+    assert t.display_id == "TKT-1042"
+    assert t.subject == "Torn collar on cashmere sweater"
+
+    # Empty display_id rejected
+    with pytest.raises(ValueError, match="Display ID cannot be empty"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="   ",
+            subject="Valid Subject",
+            category=TicketCategory.DAMAGED_ITEM,
+            sla_deadline=now,
+        )
+
+    # Non-string display_id rejected
+    with pytest.raises(TypeError, match="Display ID must be a string"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id=1042,  # type: ignore
+            subject="Valid Subject",
+            category=TicketCategory.DAMAGED_ITEM,
+            sla_deadline=now,
+        )
+
+    # Length > 32 display_id rejected
+    with pytest.raises(ValueError, match="Display ID exceeds 32 characters"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="T" * 33,
+            subject="Valid Subject",
+            category=TicketCategory.DAMAGED_ITEM,
+            sla_deadline=now,
+        )
+
+    # Empty subject rejected
+    with pytest.raises(ValueError, match="Subject cannot be empty"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-1042",
+            subject="   ",
+            category=TicketCategory.DAMAGED_ITEM,
+            sla_deadline=now,
+        )
+
+    # Length > 255 subject rejected
+    with pytest.raises(ValueError, match="Subject exceeds 255 characters"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-1042",
+            subject="S" * 256,
+            category=TicketCategory.DAMAGED_ITEM,
+            sla_deadline=now,
+        )
+
+
+def test_ticket_sla_deadline_timezone_validation():
+    """Verify timezone-aware datetime validation for sla_deadline."""
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # Valid timezone-aware datetime
+    t = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-SLA",
+        subject="SLA Test",
+        category=TicketCategory.BILLING_ISSUE,
+        sla_deadline=now,
+    )
+    assert t.sla_deadline == now
+
+    # Naive datetime rejected
+    naive_dt = datetime(2026, 11, 25, 12, 0, 0)
+    with pytest.raises(
+        ValueError, match="sla_deadline must be a timezone-aware datetime"
+    ):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-SLA-NAIVE",
+            subject="SLA Test",
+            category=TicketCategory.BILLING_ISSUE,
+            sla_deadline=naive_dt,
+        )
+
+    # Non-datetime rejected
+    with pytest.raises(TypeError, match="sla_deadline must be a datetime object"):
+        Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id="TKT-SLA-STRING",
+            subject="SLA Test",
+            category=TicketCategory.BILLING_ISSUE,
+            sla_deadline="2026-11-25T12:00:00Z",  # type: ignore
+        )
+
+
+def test_ticket_foreign_keys_and_composite_tenant_integrity():
+    """Verify composite foreign keys, NO ACTION deletion on customers/orders, and CASCADE on attachments."""
+    # tickets table foreign keys
+    table = Base.metadata.tables["tickets"]
+    fks = [c for c in table.constraints if isinstance(c, ForeignKeyConstraint)]
+    assert len(fks) == 4
+    fk_map = {fk.name: fk for fk in fks}
+
+    # Direct FK to workspaces
+    ws_fk = next(fk for fk in fks if fk.referred_table.name == "workspaces")
+    assert ws_fk.columns.keys() == ["workspace_id"]
+    assert ws_fk.ondelete == "CASCADE"
+
+    # Composite FK to customers(workspace_id, id) with NO ACTION
+    assert "fk_tickets_workspace_id_customer_id_customers" in fk_map
+    cust_fk = fk_map["fk_tickets_workspace_id_customer_id_customers"]
+    assert cust_fk.columns.keys() == ["workspace_id", "customer_id"]
+    assert cust_fk.referred_table.name == "customers"
+    assert [elem.column.name for elem in cust_fk.elements] == ["workspace_id", "id"]
+    assert cust_fk.ondelete == "NO ACTION"
+
+    # Composite FK to orders(workspace_id, customer_id, id) with NO ACTION
+    assert "fk_tickets_workspace_id_customer_id_order_id_orders" in fk_map
+    order_fk = fk_map["fk_tickets_workspace_id_customer_id_order_id_orders"]
+    assert order_fk.columns.keys() == ["workspace_id", "customer_id", "order_id"]
+    assert order_fk.referred_table.name == "orders"
+    assert [elem.column.name for elem in order_fk.elements] == [
+        "workspace_id",
+        "customer_id",
+        "id",
+    ]
+    assert order_fk.ondelete == "NO ACTION"
+
+    # FK to users (assigned agent) with SET NULL
+    agent_fk = next(fk for fk in fks if fk.referred_table.name == "users")
+    assert agent_fk.columns.keys() == ["assigned_agent_id"]
+    assert agent_fk.ondelete == "SET NULL"
+
+    # ticket_messages table foreign keys
+    msg_table = Base.metadata.tables["ticket_messages"]
+    msg_fks = [c for c in msg_table.constraints if isinstance(c, ForeignKeyConstraint)]
+    assert len(msg_fks) == 4
+    msg_fk_map = {fk.name: fk for fk in msg_fks}
+
+    # Composite FK to tickets(workspace_id, id) with NO ACTION
+    assert "fk_ticket_messages_workspace_id_ticket_id_tickets" in msg_fk_map
+    ticket_fk = msg_fk_map["fk_ticket_messages_workspace_id_ticket_id_tickets"]
+    assert ticket_fk.columns.keys() == ["workspace_id", "ticket_id"]
+    assert ticket_fk.referred_table.name == "tickets"
+    assert [elem.column.name for elem in ticket_fk.elements] == ["workspace_id", "id"]
+    assert ticket_fk.ondelete == "NO ACTION"
+
+    # Composite FK to customers(workspace_id, id) with NO ACTION
+    assert "fk_ticket_messages_workspace_id_author_customer_id_customers" in msg_fk_map
+    author_cust_fk = msg_fk_map[
+        "fk_ticket_messages_workspace_id_author_customer_id_customers"
+    ]
+    assert author_cust_fk.columns.keys() == ["workspace_id", "author_customer_id"]
+    assert author_cust_fk.referred_table.name == "customers"
+    assert [elem.column.name for elem in author_cust_fk.elements] == [
+        "workspace_id",
+        "id",
+    ]
+    assert author_cust_fk.ondelete == "NO ACTION"
+
+    # FK to users (author user) with NO ACTION (protects agent identity constraint)
+    user_author_fk = next(fk for fk in msg_fks if fk.referred_table.name == "users")
+    assert user_author_fk.columns.keys() == ["author_user_id"]
+    assert user_author_fk.ondelete == "NO ACTION"
+
+    # ticket_attachments table foreign keys
+    att_table = Base.metadata.tables["ticket_attachments"]
+    att_fks = [c for c in att_table.constraints if isinstance(c, ForeignKeyConstraint)]
+    assert len(att_fks) == 2
+    att_fk_map = {fk.name: fk for fk in att_fks}
+
+    assert "fk_ticket_attachments_message_id_ticket_messages" in att_fk_map
+    msg_att_fk = att_fk_map["fk_ticket_attachments_message_id_ticket_messages"]
+    assert msg_att_fk.columns.keys() == ["workspace_id", "ticket_message_id"]
+    assert msg_att_fk.referred_table.name == "ticket_messages"
+    assert [elem.column.name for elem in msg_att_fk.elements] == ["workspace_id", "id"]
+    assert msg_att_fk.ondelete == "CASCADE"
+
+
+def test_ticket_optional_order_and_agent():
+    """Verify Ticket can be instantiated with or without optional order_id and assigned_agent_id."""
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # Ticket without order and without agent
+    t_standalone = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-NO-ORDER",
+        subject="General Question",
+        category=TicketCategory.PRODUCT_INQUIRY,
+        sla_deadline=now,
+    )
+    assert t_standalone.order_id is None
+    assert t_standalone.assigned_agent_id is None
+
+    # Ticket with order and assigned agent
+    order_id = uuid.uuid4()
+    agent_id = uuid.uuid4()
+    t_linked = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        order_id=order_id,
+        assigned_agent_id=agent_id,
+        display_id="TKT-WITH-ORDER",
+        subject="Specific Order Issue",
+        category=TicketCategory.DAMAGED_ITEM,
+        sla_deadline=now,
+    )
+    assert t_linked.order_id == order_id
+    assert t_linked.assigned_agent_id == agent_id
+
+
+def test_ticket_workspace_display_id_unique_constraint():
+    """Verify unique constraints on (workspace_id, display_id) and composite primary references."""
+    table = Base.metadata.tables["tickets"]
+    uqs = {c.name: c for c in table.constraints if isinstance(c, UniqueConstraint)}
+
+    assert "uq_tickets_workspace_id_display_id" in uqs
+    assert [col.name for col in uqs["uq_tickets_workspace_id_display_id"].columns] == [
+        "workspace_id",
+        "display_id",
+    ]
+
+    assert "uq_tickets_workspace_id_id" in uqs
+    assert [col.name for col in uqs["uq_tickets_workspace_id_id"].columns] == [
+        "workspace_id",
+        "id",
+    ]
+
+    msg_table = Base.metadata.tables["ticket_messages"]
+    msg_uqs = {
+        c.name: c for c in msg_table.constraints if isinstance(c, UniqueConstraint)
+    }
+    assert "uq_ticket_messages_workspace_id_id" in msg_uqs
+    assert [
+        col.name for col in msg_uqs["uq_ticket_messages_workspace_id_id"].columns
+    ] == [
+        "workspace_id",
+        "id",
+    ]
+
+    att_table = Base.metadata.tables["ticket_attachments"]
+    att_uqs = {
+        c.name: c for c in att_table.constraints if isinstance(c, UniqueConstraint)
+    }
+    assert "uq_ticket_attachments_storage_key" in att_uqs
+    assert [
+        col.name for col in att_uqs["uq_ticket_attachments_storage_key"].columns
+    ] == [
+        "storage_key",
+    ]
+
+
+def test_ticket_message_identity_combinations():
+    """Verify author identity CHECK constraints and Python validation rules."""
+    ws_id = uuid.uuid4()
+    t_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+
+    # Valid customer message
+    msg_cust = TicketMessage(
+        workspace_id=ws_id,
+        ticket_id=t_id,
+        author_type=MessageAuthorType.CUSTOMER,
+        author_customer_id=cust_id,
+        author_name="Customer Jane",
+        author_avatar="CJ",
+        content="Hello, my package arrived damaged.",
+    )
+    assert msg_cust.author_type == "customer"
+    assert msg_cust.author_customer_id == cust_id
+    assert msg_cust.author_user_id is None
+    assert msg_cust.author_avatar == "CJ"
+
+    # Valid agent message
+    msg_agent = TicketMessage(
+        workspace_id=ws_id,
+        ticket_id=t_id,
+        author_type=MessageAuthorType.AGENT,
+        author_user_id=user_id,
+        author_name="Agent Smith",
+        visibility=MessageVisibility.INTERNAL,
+        content="Investigating the order history.",
+    )
+    assert msg_agent.author_type == "agent"
+    assert msg_agent.author_user_id == user_id
+    assert msg_agent.author_customer_id is None
+    assert msg_agent.visibility == "internal"
+
+    # Valid system message
+    msg_sys = TicketMessage(
+        workspace_id=ws_id,
+        ticket_id=t_id,
+        author_type=MessageAuthorType.SYSTEM,
+        author_name="System",
+        content="SLA breached.",
+    )
+    assert msg_sys.author_type == "system"
+    assert msg_sys.author_customer_id is None
+    assert msg_sys.author_user_id is None
+
+    # Invalid combinations rejected
+    with pytest.raises(
+        ValueError,
+        match="Customer message must have author_customer_id and no author_user_id",
+    ):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type=MessageAuthorType.CUSTOMER,
+            author_name="Customer Missing ID",
+            content="Missing customer id",
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="Customer message must have author_customer_id and no author_user_id",
+    ):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type=MessageAuthorType.CUSTOMER,
+            author_customer_id=cust_id,
+            author_user_id=user_id,
+            author_name="Customer With User ID",
+            content="Dual id invalid",
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="Agent message must have author_user_id and no author_customer_id",
+    ):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type=MessageAuthorType.AGENT,
+            author_name="Agent Missing User ID",
+            content="Missing user id",
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="Agent message must have author_user_id and no author_customer_id",
+    ):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type=MessageAuthorType.AGENT,
+            author_user_id=user_id,
+            author_customer_id=cust_id,
+            author_name="Agent With Cust ID",
+            content="Dual id invalid",
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="System message must not have author_customer_id or author_user_id",
+    ):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type=MessageAuthorType.SYSTEM,
+            author_user_id=user_id,
+            author_name="System with user",
+            content="Invalid",
+        )
+
+    # Empty content rejected
+    with pytest.raises(ValueError, match="Content cannot be empty"):
+        TicketMessage(
+            workspace_id=ws_id,
+            ticket_id=t_id,
+            author_type=MessageAuthorType.SYSTEM,
+            author_name="System",
+            content="   ",
+        )
+
+
+def test_ticket_attachment_validations_and_constraints():
+    """Verify TicketAttachment name, mime_type, storage_key, and positive size_bytes validation."""
+    ws_id = uuid.uuid4()
+    msg_id = uuid.uuid4()
+
+    att = TicketAttachment(
+        workspace_id=ws_id,
+        ticket_message_id=msg_id,
+        name="  photo.png  ",
+        mime_type="  image/png  ",
+        storage_key="  attachments/ws-1/photo.png  ",
+        size_bytes=1048576,
+    )
+    assert att.name == "photo.png"
+    assert att.mime_type == "image/png"
+    assert att.storage_key == "attachments/ws-1/photo.png"
+    assert att.size_bytes == 1048576
+
+    # Empty name rejected
+    with pytest.raises(ValueError, match="Attachment name cannot be empty"):
+        TicketAttachment(
+            workspace_id=ws_id,
+            ticket_message_id=msg_id,
+            name="   ",
+            mime_type="image/png",
+            storage_key="attachments/key1",
+            size_bytes=100,
+        )
+
+    # Empty mime_type rejected
+    with pytest.raises(ValueError, match="MIME type cannot be empty"):
+        TicketAttachment(
+            workspace_id=ws_id,
+            ticket_message_id=msg_id,
+            name="photo.png",
+            mime_type="   ",
+            storage_key="attachments/key2",
+            size_bytes=100,
+        )
+
+    # Empty storage_key rejected
+    with pytest.raises(ValueError, match="Storage key cannot be empty"):
+        TicketAttachment(
+            workspace_id=ws_id,
+            ticket_message_id=msg_id,
+            name="photo.png",
+            mime_type="image/png",
+            storage_key="   ",
+            size_bytes=100,
+        )
+
+    # Non-positive size_bytes rejected
+    with pytest.raises(ValueError, match="Size bytes must be greater than zero"):
+        TicketAttachment(
+            workspace_id=ws_id,
+            ticket_message_id=msg_id,
+            name="photo.png",
+            mime_type="image/png",
+            storage_key="attachments/key3",
+            size_bytes=0,
+        )
+
+    with pytest.raises(ValueError, match="Size bytes must be greater than zero"):
+        TicketAttachment(
+            workspace_id=ws_id,
+            ticket_message_id=msg_id,
+            name="photo.png",
+            mime_type="image/png",
+            storage_key="attachments/key4",
+            size_bytes=-10,
+        )
+
+    with pytest.raises(TypeError, match="Size bytes must be an integer"):
+        TicketAttachment(
+            workspace_id=ws_id,
+            ticket_message_id=msg_id,
+            name="photo.png",
+            mime_type="image/png",
+            storage_key="attachments/key5",
+            size_bytes=True,  # type: ignore
+        )
+
+
+def test_ticket_indexes_and_check_constraints():
+    """Verify named CHECK constraints and indexes across tickets, ticket_messages, and ticket_attachments."""
+    # tickets table
+    ticket_table = Base.metadata.tables["tickets"]
+    t_checks = {
+        c.name for c in ticket_table.constraints if isinstance(c, CheckConstraint)
+    }
+    assert "ck_tickets_display_id_not_empty" in t_checks
+    assert "ck_tickets_subject_not_empty" in t_checks
+    assert "ck_tickets_status_valid" in t_checks
+    assert "ck_tickets_priority_valid" in t_checks
+    assert "ck_tickets_category_valid" in t_checks
+    assert "ck_tickets_channel_valid" in t_checks
+
+    t_indexes = {idx.name for idx in ticket_table.indexes}
+    assert "ix_tickets_workspace_id" in t_indexes
+    assert "ix_tickets_workspace_id_status" in t_indexes
+    assert "ix_tickets_workspace_id_priority" in t_indexes
+    assert "ix_tickets_workspace_id_assigned_agent_id" in t_indexes
+    assert "ix_tickets_workspace_id_created_at" in t_indexes
+    assert "ix_tickets_customer_id" in t_indexes
+    assert "ix_tickets_order_id" in t_indexes
+
+    # ticket_messages table
+    msg_table = Base.metadata.tables["ticket_messages"]
+    msg_checks = {
+        c.name for c in msg_table.constraints if isinstance(c, CheckConstraint)
+    }
+    assert "ck_ticket_messages_author_type_valid" in msg_checks
+    assert "ck_ticket_messages_visibility_valid" in msg_checks
+    assert "ck_ticket_messages_author_name_not_empty" in msg_checks
+    assert "ck_ticket_messages_author_avatar_not_empty" in msg_checks
+    assert "ck_ticket_messages_content_not_empty" in msg_checks
+    assert "ck_ticket_messages_author_identity_valid" in msg_checks
+
+    msg_indexes = {idx.name for idx in msg_table.indexes}
+    assert "ix_ticket_messages_workspace_id" in msg_indexes
+    assert "ix_ticket_messages_ticket_id" in msg_indexes
+    assert "ix_ticket_messages_ticket_id_created_at" in msg_indexes
+    assert "ix_ticket_messages_author_customer_id" in msg_indexes
+    assert "ix_ticket_messages_author_user_id" in msg_indexes
+
+    # ticket_attachments table
+    att_table = Base.metadata.tables["ticket_attachments"]
+    att_checks = {
+        c.name for c in att_table.constraints if isinstance(c, CheckConstraint)
+    }
+    assert "ck_ticket_attachments_name_not_empty" in att_checks
+    assert "ck_ticket_attachments_mime_type_not_empty" in att_checks
+    assert "ck_ticket_attachments_storage_key_not_empty" in att_checks
+    assert "ck_ticket_attachments_size_bytes_positive" in att_checks
+
+    att_indexes = {idx.name for idx in att_table.indexes}
+    assert "ix_ticket_attachments_workspace_id" in att_indexes
+    assert "ix_ticket_attachments_ticket_message_id" in att_indexes
+
+
+def test_ticket_postgres_ddl_compilation():
+    """Verify PostgreSQL DDL compiles correctly for tickets, ticket_messages, and ticket_attachments."""
+    ticket_table = Base.metadata.tables["tickets"]
+    msg_table = Base.metadata.tables["ticket_messages"]
+    att_table = Base.metadata.tables["ticket_attachments"]
+    dialect = postgresql.dialect()
+
+    # tickets DDL
+    t_ddl = str(CreateTable(ticket_table).compile(dialect=dialect))
+    assert "CREATE TABLE tickets (" in t_ddl
+    assert "workspace_id UUID NOT NULL" in t_ddl
+    assert "customer_id UUID NOT NULL" in t_ddl
+    assert "order_id UUID" in t_ddl
+    assert "assigned_agent_id UUID" in t_ddl
+    assert "display_id VARCHAR(32) NOT NULL" in t_ddl
+    assert "subject VARCHAR(255) NOT NULL" in t_ddl
+    assert "sla_deadline TIMESTAMP WITH TIME ZONE NOT NULL" in t_ddl
+    assert "deleted_at TIMESTAMP WITH TIME ZONE" in t_ddl
+    assert (
+        "CONSTRAINT uq_tickets_workspace_id_display_id UNIQUE (workspace_id, display_id)"
+        in t_ddl
+    )
+    assert "CONSTRAINT uq_tickets_workspace_id_id UNIQUE (workspace_id, id)" in t_ddl
+    assert (
+        "CONSTRAINT fk_tickets_workspace_id_customer_id_customers FOREIGN KEY(workspace_id, customer_id) "
+        "REFERENCES customers (workspace_id, id) ON DELETE NO ACTION" in t_ddl
+    )
+    assert (
+        "CONSTRAINT fk_tickets_workspace_id_customer_id_order_id_orders FOREIGN KEY(workspace_id, customer_id, order_id) "
+        "REFERENCES orders (workspace_id, customer_id, id) ON DELETE NO ACTION" in t_ddl
+    )
+    assert (
+        "CONSTRAINT fk_tickets_workspace_id_workspaces FOREIGN KEY(workspace_id) "
+        "REFERENCES workspaces (id) ON DELETE CASCADE" in t_ddl
+    )
+    assert (
+        "CONSTRAINT fk_tickets_assigned_agent_id_users FOREIGN KEY(assigned_agent_id) "
+        "REFERENCES users (id) ON DELETE SET NULL" in t_ddl
+    )
+
+    # ticket_messages DDL
+    msg_ddl = str(CreateTable(msg_table).compile(dialect=dialect))
+    assert "CREATE TABLE ticket_messages (" in msg_ddl
+    assert (
+        "CONSTRAINT uq_ticket_messages_workspace_id_id UNIQUE (workspace_id, id)"
+        in msg_ddl
+    )
+    assert (
+        "CONSTRAINT fk_ticket_messages_workspace_id_ticket_id_tickets FOREIGN KEY(workspace_id, ticket_id) "
+        "REFERENCES tickets (workspace_id, id) ON DELETE NO ACTION" in msg_ddl
+    )
+    assert (
+        "CONSTRAINT fk_ticket_messages_workspace_id_author_customer_id_customers FOREIGN KEY(workspace_id, author_customer_id) "
+        "REFERENCES customers (workspace_id, id) ON DELETE NO ACTION" in msg_ddl
+    )
+    assert (
+        "CONSTRAINT fk_ticket_messages_author_user_id_users FOREIGN KEY(author_user_id) "
+        "REFERENCES users (id) ON DELETE NO ACTION" in msg_ddl
+    )
+
+    # ticket_attachments DDL
+    att_ddl = str(CreateTable(att_table).compile(dialect=dialect))
+    assert "CREATE TABLE ticket_attachments (" in att_ddl
+    assert "size_bytes BIGINT NOT NULL" in att_ddl
+    assert (
+        "CONSTRAINT uq_ticket_attachments_storage_key UNIQUE (storage_key)" in att_ddl
+    )
+    assert (
+        "CONSTRAINT fk_ticket_attachments_message_id_ticket_messages "
+        "FOREIGN KEY(workspace_id, ticket_message_id) "
+        "REFERENCES ticket_messages (workspace_id, id) ON DELETE CASCADE" in att_ddl
+    )
+
+    # Index DDL
+    for idx in ticket_table.indexes:
+        ddl = str(CreateIndex(idx).compile(dialect=dialect))
+        assert f"CREATE INDEX {idx.name} ON tickets (" in ddl
+
+    for idx in msg_table.indexes:
+        ddl = str(CreateIndex(idx).compile(dialect=dialect))
+        assert f"CREATE INDEX {idx.name} ON ticket_messages (" in ddl
+
+    for idx in att_table.indexes:
+        ddl = str(CreateIndex(idx).compile(dialect=dialect))
+        assert f"CREATE INDEX {idx.name} ON ticket_attachments (" in ddl
+
+
+def test_ticket_relationships_and_in_memory_wiring():
+    """Verify relationship properties across Workspace, Customer, Order, User, Ticket, Message, Attachment."""
+    # Workspace.tickets
+    ws_tickets_rel = Workspace.tickets.property
+    assert ws_tickets_rel.back_populates == "workspace"
+    assert "delete-orphan" in ws_tickets_rel.cascade
+    assert ws_tickets_rel.passive_deletes is True
+    assert ws_tickets_rel.lazy == "raise"
+
+    # Customer.tickets (protected deletion)
+    cust_tickets_rel = Customer.tickets.property
+    assert cust_tickets_rel.back_populates == "customer"
+    assert cust_tickets_rel.passive_deletes == "all"
+    assert "delete" not in cust_tickets_rel.cascade
+    assert "delete-orphan" not in cust_tickets_rel.cascade
+    assert cust_tickets_rel.lazy == "raise"
+
+    # Order.tickets (protected deletion)
+    order_tickets_rel = Order.tickets.property
+    assert order_tickets_rel.back_populates == "order"
+    assert order_tickets_rel.passive_deletes == "all"
+    assert "delete" not in order_tickets_rel.cascade
+    assert "delete-orphan" not in order_tickets_rel.cascade
+    assert order_tickets_rel.lazy == "raise"
+
+    # User.assigned_tickets & User.authored_ticket_messages
+    user_tickets_rel = User.assigned_tickets.property
+    assert user_tickets_rel.back_populates == "assigned_agent"
+    assert user_tickets_rel.passive_deletes is True
+    assert user_tickets_rel.lazy == "raise"
+
+    user_msgs_rel = User.authored_ticket_messages.property
+    assert user_msgs_rel.back_populates == "author_user"
+    assert user_msgs_rel.passive_deletes is True
+    assert user_msgs_rel.lazy == "raise"
+
+    # Ticket.messages
+    t_msgs_rel = Ticket.messages.property
+    assert t_msgs_rel.back_populates == "ticket"
+    assert "delete-orphan" in t_msgs_rel.cascade
+    assert t_msgs_rel.passive_deletes is True
+    assert t_msgs_rel.lazy == "raise"
+
+    # TicketMessage.attachments
+    msg_atts_rel = TicketMessage.attachments.property
+    assert msg_atts_rel.back_populates == "message"
+    assert "delete-orphan" in msg_atts_rel.cascade
+    assert msg_atts_rel.passive_deletes is True
+    assert msg_atts_rel.lazy == "raise"
+
+    # In-memory graph wiring without database access
+    ws = Workspace(name="Boutique Shop", slug="boutique-shop")
+    cust = Customer(
+        workspace=ws,
+        workspace_id=ws.id,
+        full_name="Emily Watson",
+        email="emily@example.com",
+        tier=CustomerTier.VIP,
+    )
+    now = datetime.now(UTC)
+    order = Order(
+        workspace=ws,
+        workspace_id=ws.id,
+        customer=cust,
+        customer_id=cust.id,
+        order_number="ORD-89211",
+        order_date=now,
+    )
+    agent = User(
+        email="alex.rivera@supportflow.ai",
+        full_name="Alex Rivera",
+    )
+    ticket = Ticket(
+        workspace=ws,
+        workspace_id=ws.id,
+        customer=cust,
+        customer_id=cust.id,
+        order=order,
+        order_id=order.id,
+        assigned_agent=agent,
+        assigned_agent_id=agent.id,
+        display_id="TKT-1042",
+        subject="Torn collar seam on cashmere sweater",
+        category=TicketCategory.DAMAGED_ITEM,
+        priority=TicketPriority.HIGH,
+        channel=CommunicationChannel.EMAIL,
+        sla_deadline=now + timedelta(hours=3),
+    )
+    msg_cust = TicketMessage(
+        ticket=ticket,
+        ticket_id=ticket.id,
+        workspace=ws,
+        workspace_id=ws.id,
+        author_type=MessageAuthorType.CUSTOMER,
+        author_customer=cust,
+        author_customer_id=cust.id,
+        author_name="Emily Watson",
+        author_avatar="EW",
+        content="I noticed a 2-inch unraveling seam along the collar ribbing.",
+    )
+    msg_agent = TicketMessage(
+        ticket=ticket,
+        ticket_id=ticket.id,
+        workspace=ws,
+        workspace_id=ws.id,
+        author_type=MessageAuthorType.AGENT,
+        author_user=agent,
+        author_user_id=agent.id,
+        author_name="Alex Rivera",
+        author_avatar="AR",
+        visibility=MessageVisibility.INTERNAL,
+        content="Internal note: verified customer is VIP.",
+    )
+    att = TicketAttachment(
+        message=msg_cust,
+        ticket_message_id=msg_cust.id,
+        workspace=ws,
+        workspace_id=ws.id,
+        name="collar_seam_tear.jpg",
+        mime_type="image/jpeg",
+        storage_key="attachments/tkt_1042/collar_seam_tear.jpg",
+        size_bytes=1845200,
+    )
+
+    # In-memory graph assertions
+    assert ticket in ws.tickets
+    assert ticket in cust.tickets
+    assert ticket in order.tickets
+    assert ticket in agent.assigned_tickets
+    assert ticket.customer is cust
+    assert ticket.order is order
+    assert ticket.assigned_agent is agent
+
+    assert msg_cust in ticket.messages
+    assert msg_agent in ticket.messages
+    assert msg_cust.ticket is ticket
+    assert msg_agent.ticket is ticket
+    assert msg_cust.author_customer is cust
+    assert msg_agent.author_user is agent
+    assert msg_agent in agent.authored_ticket_messages
+
+    assert att in msg_cust.attachments
+    assert att.message is msg_cust
+
+    # __repr__ string assertions
+    assert (
+        repr(ticket)
+        == f"<Ticket id={ticket.id} workspace_id={ws.id} display_id='TKT-1042' status='open'>"
+    )
+    assert (
+        repr(msg_cust)
+        == f"<TicketMessage id={msg_cust.id} ticket_id={ticket.id} author_type='customer' visibility='public'>"
+    )
+    assert (
+        repr(att)
+        == f"<TicketAttachment id={att.id} ticket_message_id={msg_cust.id} name='collar_seam_tear.jpg' size_bytes=1845200>"
+    )
+
+
+def test_ticket_frontend_contract_and_ecommerce_fixtures_compatibility():
+    """Verify backend models exactly match frontend contracts in lib/demo/types.ts
+
+    and can represent all 6 demo ticket scenarios from lib/demo/ecommerce-fixtures.ts.
+    """
+    from pathlib import Path
+
+    # 1. Exact contract matching from lib/demo/types.ts
+    frontend_statuses = {"open", "pending", "resolved", "closed"}
+    frontend_priorities = {"low", "normal", "high", "urgent"}
+    frontend_categories = {
+        "damaged_item",
+        "delivery_delay",
+        "return_refund",
+        "order_cancellation",
+        "product_inquiry",
+        "billing_issue",
+        "warranty_claim",
+    }
+    frontend_channels = {"email", "chat", "web", "phone"}
+    frontend_author_types = {"customer", "agent", "system"}
+    frontend_visibilities = {"public", "internal"}
+
+    assert {s.value for s in TicketStatus} == frontend_statuses
+    assert {p.value for p in TicketPriority} == frontend_priorities
+    assert {c.value for c in TicketCategory} == frontend_categories
+    assert {ch.value for ch in CommunicationChannel} == frontend_channels
+    assert {a.value for a in MessageAuthorType} == frontend_author_types
+    assert {v.value for v in MessageVisibility} == frontend_visibilities
+
+    # 2. SLA deadline and derived sla_remaining_minutes (no database column)
+    ws_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    deadline_2h = now + timedelta(minutes=120)
+
+    ticket = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-CONTRACT-1",
+        subject="SLA Remaining Time Test",
+        category=TicketCategory.DAMAGED_ITEM,
+        sla_deadline=deadline_2h,
+    )
+    # Remaining time is derived from sla_deadline, not stored statically
+    assert 118 <= ticket.sla_remaining_minutes <= 120
+    assert "sla_remaining_minutes" not in Base.metadata.tables["tickets"].columns
+
+    # SLA past deadline yields negative minutes
+    past_ticket = Ticket(
+        workspace_id=ws_id,
+        customer_id=cust_id,
+        display_id="TKT-CONTRACT-PAST",
+        subject="Past SLA Test",
+        category=TicketCategory.BILLING_ISSUE,
+        sla_deadline=now - timedelta(minutes=45),
+    )
+    assert past_ticket.sla_remaining_minutes <= -44
+
+    # 3. TicketMessage content and body alias
+    msg = TicketMessage(
+        workspace_id=ws_id,
+        ticket_id=ticket.id,
+        author_type=MessageAuthorType.SYSTEM,
+        author_name="System",
+        body="Message initialized with body alias",
+    )
+    assert msg.content == "Message initialized with body alias"
+    assert msg.body == "Message initialized with body alias"
+    msg.body = "Updated content via body setter"
+    assert msg.content == "Updated content via body setter"
+    assert "content" in Base.metadata.tables["ticket_messages"].columns
+    assert "body" not in Base.metadata.tables["ticket_messages"].columns
+
+    # 4. TicketAttachment mappings (no preview_url column)
+    att = TicketAttachment(
+        workspace_id=ws_id,
+        ticket_message_id=msg.id,
+        name="photo.jpg",
+        mimeType="image/jpeg",
+        sizeBytes=10240,
+        storage_key="attachments/photo.jpg",
+    )
+    assert att.name == "photo.jpg"
+    assert att.mime_type == "image/jpeg"
+    assert att.mimeType == "image/jpeg"
+    assert att.size_bytes == 10240
+    assert att.sizeBytes == 10240
+    assert "preview_url" not in Base.metadata.tables["ticket_attachments"].columns
+    assert "previewUrl" not in Base.metadata.tables["ticket_attachments"].columns
+
+    # 5. Check compatibility with all 6 demo scenarios in lib/demo/ecommerce-fixtures.ts
+    demo_scenarios = [
+        {
+            "display_id": "TKT-1042",
+            "subject": "Torn collar seam on cashmere sweater delivered yesterday",
+            "status": "open",
+            "priority": "high",
+            "category": "damaged_item",
+            "channel": "email",
+            "messages": [
+                {
+                    "author_type": "customer",
+                    "author_name": "Emily Watson",
+                    "author_avatar": "EW",
+                    "visibility": "public",
+                    "attachment": {
+                        "name": "collar_seam_tear.jpg",
+                        "mime_type": "image/jpeg",
+                        "size_bytes": 1845200,
+                    },
+                },
+                {
+                    "author_type": "agent",
+                    "author_name": "Alex Rivera",
+                    "author_avatar": "AR",
+                    "visibility": "internal",
+                    "attachment": None,
+                },
+            ],
+        },
+        {
+            "display_id": "TKT-1041",
+            "subject": "Espresso machine package tracking hasn't updated in 5 days",
+            "status": "pending",
+            "priority": "urgent",
+            "category": "delivery_delay",
+            "channel": "chat",
+            "messages": [
+                {
+                    "author_type": "customer",
+                    "author_name": "Marcus Vance",
+                    "author_avatar": "MV",
+                    "visibility": "public",
+                    "attachment": None,
+                },
+                {
+                    "author_type": "agent",
+                    "author_name": "Alex Rivera",
+                    "author_avatar": "AR",
+                    "visibility": "internal",
+                    "attachment": None,
+                },
+            ],
+        },
+        {
+            "display_id": "TKT-1040",
+            "subject": "Wrong size boots received, need exchange before trip",
+            "status": "open",
+            "priority": "normal",
+            "category": "return_refund",
+            "channel": "web",
+            "messages": [
+                {
+                    "author_type": "customer",
+                    "author_name": "Sophia Chen",
+                    "author_avatar": "SC",
+                    "visibility": "public",
+                    "attachment": None,
+                },
+            ],
+        },
+        {
+            "display_id": "TKT-1039",
+            "subject": "Double charged for monthly coffee subscription renewal",
+            "status": "open",
+            "priority": "high",
+            "category": "billing_issue",
+            "channel": "email",
+            "messages": [
+                {
+                    "author_type": "customer",
+                    "author_name": "David Miller",
+                    "author_avatar": "DM",
+                    "visibility": "public",
+                    "attachment": None,
+                },
+            ],
+        },
+        {
+            "display_id": "TKT-1038",
+            "subject": "Cancel order #ORD-55420 placed 20 minutes ago",
+            "status": "open",
+            "priority": "normal",
+            "category": "order_cancellation",
+            "channel": "chat",
+            "messages": [
+                {
+                    "author_type": "customer",
+                    "author_name": "Elena Rostova",
+                    "author_avatar": "ER",
+                    "visibility": "public",
+                    "attachment": None,
+                },
+            ],
+        },
+        {
+            "display_id": "TKT-1037",
+            "subject": "Left earbud audio cutting out after 3 months of use",
+            "status": "pending",
+            "priority": "normal",
+            "category": "warranty_claim",
+            "channel": "email",
+            "messages": [
+                {
+                    "author_type": "customer",
+                    "author_name": "James Wilson",
+                    "author_avatar": "JW",
+                    "visibility": "public",
+                    "attachment": None,
+                },
+                {
+                    "author_type": "agent",
+                    "author_name": "Alex Rivera",
+                    "author_avatar": "AR",
+                    "visibility": "internal",
+                    "attachment": None,
+                },
+            ],
+        },
+    ]
+
+    for scenario in demo_scenarios:
+        t_inst = Ticket(
+            workspace_id=ws_id,
+            customer_id=cust_id,
+            display_id=scenario["display_id"],
+            subject=scenario["subject"],
+            status=scenario["status"],
+            priority=scenario["priority"],
+            category=scenario["category"],
+            channel=scenario["channel"],
+            sla_deadline=now + timedelta(hours=2),
+        )
+        assert t_inst.status == scenario["status"]
+        assert t_inst.priority == scenario["priority"]
+        assert t_inst.category == scenario["category"]
+        assert t_inst.channel == scenario["channel"]
+
+        for m in scenario["messages"]:
+            if m["author_type"] == "customer":
+                m_inst = TicketMessage(
+                    workspace_id=ws_id,
+                    ticket_id=t_inst.id,
+                    author_type=m["author_type"],
+                    author_customer_id=cust_id,
+                    author_name=m["author_name"],
+                    author_avatar=m["author_avatar"],
+                    visibility=m["visibility"],
+                    content="Demo customer message",
+                )
+            else:
+                m_inst = TicketMessage(
+                    workspace_id=ws_id,
+                    ticket_id=t_inst.id,
+                    author_type=m["author_type"],
+                    author_user_id=uuid.uuid4(),
+                    author_name=m["author_name"],
+                    author_avatar=m["author_avatar"],
+                    visibility=m["visibility"],
+                    content="Demo agent message",
+                )
+            assert m_inst.author_type == m["author_type"]
+            assert m_inst.visibility == m["visibility"]
+
+            if m["attachment"]:
+                att_inst = TicketAttachment(
+                    workspace_id=ws_id,
+                    ticket_message_id=m_inst.id,
+                    name=m["attachment"]["name"],
+                    mime_type=m["attachment"]["mime_type"],
+                    size_bytes=m["attachment"]["size_bytes"],
+                    storage_key=f"attachments/{m['attachment']['name']}",
+                )
+                assert att_inst.name == m["attachment"]["name"]
+
+    # 6. Verify filesystem fixtures if present
+    repo_root = Path(__file__).resolve().parents[2]
+    fixtures_file = repo_root / "lib" / "demo" / "ecommerce-fixtures.ts"
+    if fixtures_file.exists():
+        import re
+
+        text = fixtures_file.read_text(encoding="utf-8")
+        found_statuses = set(re.findall(r"status:\s*'([a-z_]+)'", text))
+        ticket_statuses_in_file = found_statuses.intersection(
+            {"open", "pending", "resolved", "closed"}
+        )
+        assert ticket_statuses_in_file.issubset(frontend_statuses)
+
+        found_priorities = set(re.findall(r"priority:\s*'([a-z_]+)'", text))
+        assert found_priorities.issubset(frontend_priorities)
+
+        found_categories = set(re.findall(r"category:\s*'([a-z_]+)'", text))
+        assert found_categories.issubset(frontend_categories)
+
+        found_channels = set(re.findall(r"channel:\s*'([a-z_]+)'", text))
+        assert found_channels.issubset(frontend_channels)

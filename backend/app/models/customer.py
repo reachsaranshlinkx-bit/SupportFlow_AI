@@ -29,6 +29,7 @@ from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.order import Order
+    from app.models.ticket import Ticket
     from app.models.workspace import Workspace
 
 MAX_NAME_LENGTH = 255
@@ -164,6 +165,15 @@ class Customer(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         cascade="save-update, merge",
         passive_deletes="all",
         overlaps="workspace,orders",
+        lazy="raise",
+    )
+    tickets: Mapped[list[Ticket]] = relationship(
+        "Ticket",
+        back_populates="customer",
+        foreign_keys="[Ticket.workspace_id, Ticket.customer_id]",
+        cascade="save-update, merge",
+        passive_deletes="all",
+        overlaps="workspace,tickets,order",
         lazy="raise",
     )
 
