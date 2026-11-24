@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { useAuth, getUserInitials } from '@/lib/auth';
 import {
   Camera,
   Mail,
@@ -43,6 +44,27 @@ const recentTickets = [
 
 export default function ProfilePage() {
   const [editing, setEditing] = useState(false);
+  const { user, activeWorkspace } = useAuth();
+
+  const displayName = user?.full_name?.trim() || user?.email || '—';
+  const userInitials = getUserInitials(user?.full_name, user?.email) || '—';
+  const roleDisplay = activeWorkspace?.role
+    ? activeWorkspace.role.charAt(0).toUpperCase() + activeWorkspace.role.slice(1)
+    : 'No active workspace';
+
+  const fullName = user?.full_name?.trim() ?? '';
+  const nameParts = fullName ? fullName.split(/\s+/).filter(Boolean) : [];
+  const defaultFirstName = nameParts.length > 0 ? nameParts[0] : (user ? 'Not provided' : '—');
+  const defaultLastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : (user ? (nameParts.length === 1 ? '—' : 'Not provided') : '—');
+  const defaultEmail = user?.email || (user ? 'Not provided' : '—');
+
+  const formattedJoinedDate = user?.created_at
+    ? new Date(user.created_at).toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+      })
+    : '—';
 
   return (
     <div className="space-y-6">
@@ -68,7 +90,7 @@ export default function ProfilePage() {
               <div className="relative">
                 <Avatar className="h-24 w-24 ring-4 ring-background">
                   <AvatarFallback className="bg-primary text-primary-foreground text-2xl font-semibold">
-                    AK
+                    {userInitials}
                   </AvatarFallback>
                 </Avatar>
                 <button className="absolute bottom-1 right-1 flex h-7 w-7 items-center justify-center rounded-full bg-background shadow-md ring-1 ring-border transition-colors hover:bg-accent">
@@ -76,13 +98,13 @@ export default function ProfilePage() {
                 </button>
               </div>
               <div className="pb-2">
-                <h2 className="text-xl font-semibold">Alex Kim</h2>
-                <p className="text-sm text-muted-foreground">Lead Support Agent</p>
+                <h2 className="text-xl font-semibold">{displayName}</h2>
+                <p className="text-sm text-muted-foreground">{roleDisplay}</p>
                 <div className="mt-1.5 flex items-center gap-2">
                   <StatusPill tone="success" dot>Online</StatusPill>
                   <span className="flex items-center gap-1 text-xs text-muted-foreground">
                     <MapPin className="h-3 w-3" />
-                    San Francisco, CA
+                    {activeWorkspace?.workspace_name ? activeWorkspace.workspace_name : 'No active workspace'}
                   </span>
                 </div>
               </div>
@@ -126,11 +148,11 @@ export default function ProfilePage() {
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="first">First name</Label>
-                  <Input id="first" defaultValue="Alex" disabled={!editing} />
+                  <Input key={`${user?.id ?? 'guest'}-first`} id="first" defaultValue={defaultFirstName} disabled={!editing} />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="last">Last name</Label>
-                  <Input id="last" defaultValue="Kim" disabled={!editing} />
+                  <Input key={`${user?.id ?? 'guest'}-last`} id="last" defaultValue={defaultLastName} disabled={!editing} />
                 </div>
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
@@ -138,27 +160,27 @@ export default function ProfilePage() {
                   <Label htmlFor="email">Email</Label>
                   <div className="relative">
                     <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input id="email" className="pl-9" defaultValue="alex.kim@supportflow.ai" disabled={!editing} />
+                    <Input key={`${user?.id ?? 'guest'}-email`} id="email" className="pl-9" defaultValue={defaultEmail} disabled={!editing} />
                   </div>
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="phone">Phone</Label>
                   <div className="relative">
                     <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input id="phone" className="pl-9" defaultValue="+1 (415) 555-0142" disabled={!editing} />
+                    <Input id="phone" className="pl-9" defaultValue="—" disabled={!editing} />
                   </div>
                 </div>
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="role">Role</Label>
-                  <Input id="role" defaultValue="Lead Support Agent" disabled={!editing} />
+                  <Input key={`${user?.id ?? 'guest'}-role`} id="role" defaultValue={roleDisplay} disabled={!editing} />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="dept">Department</Label>
                   <div className="relative">
                     <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input id="dept" className="pl-9" defaultValue="Customer Experience" disabled={!editing} />
+                    <Input id="dept" className="pl-9" defaultValue={activeWorkspace?.workspace_name ? `${activeWorkspace.workspace_name} Support` : '—'} disabled={!editing} />
                   </div>
                 </div>
               </div>
@@ -168,7 +190,7 @@ export default function ProfilePage() {
                   id="bio"
                   rows={3}
                   disabled={!editing}
-                  defaultValue="Leading the support team at SupportFlow. Passionate about delighting customers and building AI tools that make agents' lives easier."
+                  defaultValue="—"
                 />
               </div>
             </CardContent>
@@ -237,9 +259,13 @@ export default function ProfilePage() {
             <CardContent>
               <div className="flex items-center gap-3 text-sm">
                 <Calendar className="h-4 w-4 text-muted-foreground" />
-                <span>Joined SupportFlow on March 14, 2023</span>
+                <span>
+                  {user?.created_at ? `Joined SupportFlow on ${formattedJoinedDate}` : 'Join date not available'}
+                </span>
                 <Separator orientation="vertical" className="h-4" />
-                <span className="text-muted-foreground">2 years, 4 months</span>
+                <span className="text-muted-foreground">
+                  {activeWorkspace?.workspace_name ? `Workspace: ${activeWorkspace.workspace_name}` : 'No active workspace'}
+                </span>
               </div>
             </CardContent>
           </Card>

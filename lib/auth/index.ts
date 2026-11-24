@@ -8,6 +8,11 @@ export {
 export type { AuthStatus, AuthContextValue } from './auth-context';
 export { useAuth } from './use-auth';
 export {
+  getUserInitials,
+  getActiveWorkspaces,
+  resolveActiveWorkspace,
+} from './workspace-utils';
+export {
   EMAIL_REGEX,
   validateEmail,
   validatePassword,

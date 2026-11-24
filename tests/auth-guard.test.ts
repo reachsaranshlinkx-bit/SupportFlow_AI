@@ -292,6 +292,8 @@ describe('3. AuthGuard Component States & Transitions', () => {
       isAuthenticated,
       isLoading,
       error,
+      activeWorkspace: null,
+      selectWorkspace: () => false,
       login: async () => {},
       logout: async () => {},
       refresh: async () => {

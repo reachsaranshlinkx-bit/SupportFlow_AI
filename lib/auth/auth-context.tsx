@@ -17,7 +17,8 @@ import {
 } from '../api/auth';
 import { ApiError } from '../api/client';
 import { clearAccessToken, onAccessTokenChange } from '../api/token';
-import type { UserProfileResponse } from '../types/auth';
+import type { UserProfileResponse, UserWorkspaceMembershipSummary } from '../types/auth';
+import { getActiveWorkspaces, resolveActiveWorkspace } from './workspace-utils';
 
 export const AUTH_SYNC_CHANNEL_NAME = 'supportflow_auth_sync';
 
@@ -29,6 +30,8 @@ export interface AuthContextValue {
   isAuthenticated: boolean;
   isLoading: boolean;
   error: string | null;
+  activeWorkspace: UserWorkspaceMembershipSummary | null;
+  selectWorkspace: (workspaceId: string) => boolean;
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -38,6 +41,7 @@ export const AuthContext = createContext<AuthContextValue | undefined>(undefined
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfileResponse | null>(null);
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [status, setStatus] = useState<AuthStatus>('loading');
   const [error, setError] = useState<string | null>(null);
 
@@ -145,6 +149,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     performRefreshRef.current = performRefresh;
   }, [performRefresh]);
 
+  // Derive active workspace in-memory from user.workspaces and selectedWorkspaceId
+  const activeWorkspace = useMemo<UserWorkspaceMembershipSummary | null>(() => {
+    return resolveActiveWorkspace(user?.workspaces, selectedWorkspaceId);
+  }, [user?.workspaces, selectedWorkspaceId]);
+
+  const selectWorkspace = useCallback(
+    (workspaceId: string): boolean => {
+      const activeWorkspaces = getActiveWorkspaces(user?.workspaces);
+      const target = activeWorkspaces.find((ws) => ws.workspace_id === workspaceId);
+      if (target) {
+        setSelectedWorkspaceId(target.workspace_id);
+        return true;
+      }
+      return false;
+    },
+    [user?.workspaces]
+  );
+
   const login = useCallback(
     async (email: string, password: string): Promise<void> => {
       clearRefreshTimer();
@@ -167,6 +189,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         clearAccessToken();
         setUser(null);
+        setSelectedWorkspaceId(null);
         setStatus('unauthenticated');
 
         const message = err instanceof Error ? err.message : 'Login failed';
@@ -182,6 +205,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     // 1. Immediately clean up local authenticated UI state
     setUser(null);
+    setSelectedWorkspaceId(null);
     setStatus('unauthenticated');
     setError(null);
 
@@ -359,11 +383,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isAuthenticated,
       isLoading,
       error,
+      activeWorkspace,
+      selectWorkspace,
       login,
       logout,
       refresh: performRefresh,
     };
-  }, [user, status, error, login, logout, performRefresh]);
+  }, [
+    user,
+    status,
+    error,
+    activeWorkspace,
+    selectWorkspace,
+    login,
+    logout,
+    performRefresh,
+  ]);
 
   return (
     <AuthContext.Provider value={contextValue}>

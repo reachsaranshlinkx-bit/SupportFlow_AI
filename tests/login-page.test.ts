@@ -420,6 +420,8 @@ describe('4. LoginPage Component Lifecycle & Interactions', () => {
       isAuthenticated,
       isLoading,
       error: null,
+      activeWorkspace: null,
+      selectWorkspace: () => false,
       login: onLogin,
       logout: async () => {},
       refresh: async () => {},

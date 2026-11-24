@@ -2,7 +2,7 @@
 
 import * as React from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { useTheme } from 'next-themes';
 import {
   Search,
@@ -25,12 +25,15 @@ import {
   Sun,
   Moon,
   Laptop,
-  LogIn,
+  LogOut,
+  Loader2,
   AlertCircle,
   Clock,
   ExternalLink,
   type LucideIcon,
 } from 'lucide-react';
+
+import { useAuth, getUserInitials, getActiveWorkspaces } from '@/lib/auth';
 
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -91,25 +94,44 @@ const routeMetadata: Record<
   '/preview': { section: 'Internal', title: 'Component Preview' },
 };
 
-const mockWorkspaces = [
-  { id: 'ws_prod', name: 'Acme Commerce (Global)', role: 'Owner', active: true },
-  { id: 'ws_eu', name: 'Acme EMEA Store', role: 'Admin', active: false },
-  { id: 'ws_sand', name: 'SupportFlow Sandbox', role: 'Agent', active: false },
-];
-
 export function Topbar() {
+  const router = useRouter();
   const pathname = usePathname();
   const { theme, setTheme } = useTheme();
+  const { user, activeWorkspace, selectWorkspace, logout } = useAuth();
+  const [isSigningOut, setIsSigningOut] = React.useState(false);
+
   const mounted = React.useSyncExternalStore(
     () => () => {},
     () => true,
     () => false
   );
   const [mobileOpen, setMobileOpen] = React.useState(false);
-  const [selectedWorkspace, setSelectedWorkspace] = React.useState(
-    mockWorkspaces[0]
-  );
   const searchInputRef = React.useRef<HTMLInputElement>(null);
+
+  const activeWorkspaces = React.useMemo(
+    () => getActiveWorkspaces(user?.workspaces),
+    [user?.workspaces]
+  );
+  const userInitials = getUserInitials(user?.full_name, user?.email);
+  const displayName = user?.full_name?.trim() || user?.email || 'User';
+  const displayEmail = user?.email || '';
+  const displayRole = activeWorkspace?.role
+    ? activeWorkspace.role.charAt(0).toUpperCase() + activeWorkspace.role.slice(1)
+    : 'Member';
+
+  const handleSignOut = async () => {
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    try {
+      await logout();
+    } catch {
+      // Local session cleanup is already performed by AuthProvider even on server failure
+    } finally {
+      setIsSigningOut(false);
+      router.replace('/login');
+    }
+  };
 
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -215,15 +237,14 @@ export function Topbar() {
             <div className="flex items-center gap-2 truncate">
               <Building2 className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
               <span className="font-medium text-foreground truncate">
-                {selectedWorkspace.name}
+                {activeWorkspace?.workspace_name || 'No Active Workspace'}
               </span>
-              <Badge variant="outline" className="text-[9px] uppercase font-mono px-1 py-0 h-3.5 text-muted-foreground shrink-0">
-                DEMO
-              </Badge>
             </div>
-            <Badge variant="outline" className="text-[10px] uppercase font-mono">
-              {selectedWorkspace.role}
-            </Badge>
+            {activeWorkspace?.role && (
+              <Badge variant="outline" className="text-[10px] uppercase font-mono">
+                {activeWorkspace.role}
+              </Badge>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-5">
@@ -243,21 +264,18 @@ export function Topbar() {
             <div className="flex items-center gap-3 px-2 py-1.5">
               <Avatar className="h-8 w-8">
                 <AvatarFallback className="bg-primary/10 text-primary text-xs font-semibold">
-                  AR
+                  {userInitials}
                 </AvatarFallback>
               </Avatar>
               <div className="truncate">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-semibold text-foreground">
-                    Alex Rivera
-                  </span>
-                  <Badge variant="outline" className="text-[9px] uppercase font-mono px-1 py-0 h-3.5 text-muted-foreground">
-                    DEMO
-                  </Badge>
+                <div className="text-xs font-semibold text-foreground truncate">
+                  {displayName}
                 </div>
-                <div className="text-[11px] text-muted-foreground">
-                  alex.rivera@supportflow.ai (Sample)
-                </div>
+                {displayEmail && (
+                  <div className="text-[11px] text-muted-foreground truncate">
+                    {displayEmail}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -293,50 +311,58 @@ export function Topbar() {
               className="hidden lg:flex items-center gap-2 h-9 px-3 border-border/80 bg-background/50 hover:bg-accent/60 text-xs font-medium max-w-[220px]"
             >
               <Building2 className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-              <span className="truncate">{selectedWorkspace.name}</span>
-              <Badge
-                variant="outline"
-                className="text-[9px] uppercase font-mono px-1 py-0 h-4 leading-none text-muted-foreground border-border/80 shrink-0"
-              >
-                DEMO
-              </Badge>
+              <span className="truncate">
+                {activeWorkspace?.workspace_name || 'No Active Workspace'}
+              </span>
+              {activeWorkspace?.role && (
+                <Badge
+                  variant="outline"
+                  className="text-[9px] uppercase font-mono px-1 py-0 h-4 leading-none text-muted-foreground border-border/80 shrink-0"
+                >
+                  {activeWorkspace.role}
+                </Badge>
+              )}
               <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0 ml-auto" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-64">
-            <DropdownMenuLabel className="text-xs text-muted-foreground font-normal flex items-center justify-between">
-              <span>Active Workspace (Demo)</span>
-              <Badge variant="outline" className="text-[9px] uppercase font-mono px-1 py-0 h-3.5 text-muted-foreground">
-                Sample Data
-              </Badge>
+            <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">
+              Workspaces
             </DropdownMenuLabel>
-            {mockWorkspaces.map((ws) => (
-              <DropdownMenuItem
-                key={ws.id}
-                onClick={() => setSelectedWorkspace(ws)}
-                className="flex items-center justify-between cursor-pointer py-2"
-              >
-                <div className="flex items-center gap-2 truncate">
-                  <Building2 className="h-4 w-4 text-muted-foreground shrink-0" />
-                  <span
-                    className={cn(
-                      'text-xs truncate',
-                      ws.id === selectedWorkspace.id && 'font-semibold text-primary'
+            {activeWorkspaces.length === 0 ? (
+              <div className="px-3 py-3 text-xs text-muted-foreground text-center">
+                No active workspace memberships found.
+              </div>
+            ) : (
+              activeWorkspaces.map((ws) => (
+                <DropdownMenuItem
+                  key={ws.workspace_id}
+                  onClick={() => selectWorkspace(ws.workspace_id)}
+                  className="flex items-center justify-between cursor-pointer py-2"
+                >
+                  <div className="flex items-center gap-2 truncate">
+                    <Building2 className="h-4 w-4 text-muted-foreground shrink-0" />
+                    <span
+                      className={cn(
+                        'text-xs truncate',
+                        ws.workspace_id === activeWorkspace?.workspace_id &&
+                          'font-semibold text-primary'
+                      )}
+                    >
+                      {ws.workspace_name}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Badge variant="outline" className="text-[10px] font-mono capitalize">
+                      {ws.role}
+                    </Badge>
+                    {ws.workspace_id === activeWorkspace?.workspace_id && (
+                      <Check className="h-3.5 w-3.5 text-primary" />
                     )}
-                  >
-                    {ws.name}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <Badge variant="outline" className="text-[10px] font-mono">
-                    {ws.role}
-                  </Badge>
-                  {ws.id === selectedWorkspace.id && (
-                    <Check className="h-3.5 w-3.5 text-primary" />
-                  )}
-                </div>
-              </DropdownMenuItem>
-            ))}
+                  </div>
+                </DropdownMenuItem>
+              ))
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem asChild>
               <Link
@@ -462,11 +488,11 @@ export function Topbar() {
             <Button
               variant="ghost"
               className="relative h-9 w-9 rounded-full p-0 ring-offset-background hover:ring-2 hover:ring-primary/40 focus-visible:ring-2 focus-visible:ring-primary"
-              aria-label="User account menu (Sample Profile)"
+              aria-label="User account menu"
             >
               <Avatar className="h-8 w-8">
                 <AvatarFallback className="bg-primary/10 text-primary text-xs font-semibold">
-                  AR
+                  {userInitials}
                 </AvatarFallback>
               </Avatar>
             </Button>
@@ -475,24 +501,18 @@ export function Topbar() {
             <DropdownMenuLabel className="font-normal p-3">
               <div className="flex flex-col space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <p className="text-xs font-semibold text-foreground leading-none">
-                      Alex Rivera
-                    </p>
-                    <Badge variant="outline" className="text-[9px] uppercase font-mono px-1 py-0 h-3.5 text-muted-foreground border-border/80">
-                      DEMO
-                    </Badge>
-                  </div>
+                  <p className="text-xs font-semibold text-foreground leading-none truncate max-w-[140px]">
+                    {displayName}
+                  </p>
                   <Badge variant="outline" className="text-[10px] uppercase font-mono">
-                    Owner
+                    {displayRole}
                   </Badge>
                 </div>
-                <p className="text-[11px] leading-none text-muted-foreground">
-                  alex.rivera@supportflow.ai (Sample)
-                </p>
-                <div className="rounded bg-muted/60 px-2 py-1 text-[10px] text-muted-foreground leading-tight">
-                  Sample user fixture. Session binds to Auth API in Milestone 8.
-                </div>
+                {displayEmail && (
+                  <p className="text-[11px] leading-none text-muted-foreground truncate">
+                    {displayEmail}
+                  </p>
+                )}
               </div>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
@@ -569,14 +589,22 @@ export function Topbar() {
             )}
 
             <DropdownMenuSeparator />
-            <DropdownMenuItem asChild>
-              <Link
-                href="/login"
-                className="flex items-center gap-2 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                <LogIn className="h-4 w-4" />
-                <span>View Sign-in Page (Preview)</span>
-              </Link>
+            <DropdownMenuItem
+              onClick={handleSignOut}
+              disabled={isSigningOut}
+              className="flex items-center gap-2 text-xs text-destructive focus:text-destructive cursor-pointer"
+            >
+              {isSigningOut ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Signing out...</span>
+                </>
+              ) : (
+                <>
+                  <LogOut className="h-4 w-4" />
+                  <span>Sign out</span>
+                </>
+              )}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
