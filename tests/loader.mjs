@@ -2,22 +2,36 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
+const projectRootURL = new URL('../', import.meta.url).href;
+
 export async function resolve(specifier, context, nextResolve) {
+  let targetSpecifier = specifier;
+
+  if (specifier.startsWith('@/')) {
+    targetSpecifier = new URL(specifier.slice(2), projectRootURL).href;
+  }
+
   try {
-    return await nextResolve(specifier, context);
+    return await nextResolve(targetSpecifier, context);
   } catch (err) {
     if (
-      (err.code === 'ERR_MODULE_NOT_FOUND' || err.code === 'ERR_UNSUPPORTED_DIR_IMPORT') &&
-      (specifier.startsWith('./') || specifier.startsWith('../'))
+      err.code === 'ERR_MODULE_NOT_FOUND' ||
+      err.code === 'ERR_UNSUPPORTED_DIR_IMPORT'
     ) {
-      const parentURL = context.parentURL;
-      if (parentURL) {
+      if (
+        targetSpecifier.startsWith('file:') ||
+        targetSpecifier.startsWith('./') ||
+        targetSpecifier.startsWith('../')
+      ) {
         for (const ext of ['.ts', '.tsx', '.js', '/index.ts', '/index.tsx', '/index.js']) {
           try {
-            const candidate = specifier + ext;
-            return await nextResolve(candidate, context);
+            return await nextResolve(targetSpecifier + ext, context);
           } catch {}
         }
+      } else if (targetSpecifier.startsWith('next/') && !targetSpecifier.endsWith('.js')) {
+        try {
+          return await nextResolve(targetSpecifier + '.js', context);
+        } catch {}
       }
     }
     throw err;
