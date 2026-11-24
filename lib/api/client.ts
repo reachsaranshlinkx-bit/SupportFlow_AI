@@ -62,18 +62,30 @@ export function getApiBaseUrl(): string {
 }
 
 /**
- * Singleton in-flight token refresh promise.
+ * Stable Web Lock name for cross-tab refresh coordination.
+ */
+export const AUTH_REFRESH_LOCK_NAME = 'supportflow-auth-refresh';
+
+/**
+ * Singleton in-flight token refresh promise for the current tab.
  *
- * Guarantees that multiple concurrent 401 errors share exactly ONE refresh request,
- * preventing single-use token rotation replay detection failures.
+ * Guarantees that multiple concurrent 401 errors within the same tab share exactly ONE
+ * refresh request, preventing duplicate rotation requests.
  */
 let sharedRefreshPromise: Promise<TokenRefreshResponse> | null = null;
 
 /**
  * Mutex-protected token refresh coordinator.
  *
- * Returns the TokenRefreshResponse containing the newly issued access token.
- * If refresh fails, the in-memory access token is purged and the underlying error is propagated.
+ * Coordinates refresh requests across both the same tab (via shared in-flight promise)
+ * and across multiple browser tabs (via the Web Locks API).
+ *
+ * 1. Acquires the exclusive Web Lock 'supportflow-auth-refresh' across browser tabs.
+ * 2. Reads the fresh CSRF cookie ONLY AFTER acquiring the lock, ensuring any rotation
+ *    performed by a preceding tab has updated the cookie jar.
+ * 3. Falls back to same-tab mutex if the Web Locks API is unsupported in the current runtime.
+ * 4. Returns the TokenRefreshResponse and updates the in-memory access token.
+ * 5. Purges the in-memory access token if refresh fails.
  */
 export async function coordinateTokenRefresh(): Promise<TokenRefreshResponse> {
   if (sharedRefreshPromise) {
@@ -82,49 +94,68 @@ export async function coordinateTokenRefresh(): Promise<TokenRefreshResponse> {
 
   sharedRefreshPromise = (async () => {
     try {
-      const csrfToken = getCsrfToken();
-      if (!csrfToken) {
-        throw new ApiError(
-          403,
-          'Forbidden',
-          null,
-          'CSRF token missing for session refresh'
-        );
-      }
-
-      const refreshUrl = `${getApiBaseUrl()}/api/v1/auth/refresh`;
-      const response = await fetch(refreshUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CSRF-Token': csrfToken,
-        },
-        credentials: 'include',
-        body: JSON.stringify({}),
-      });
-
-      if (!response.ok) {
-        let errData: unknown = null;
-        try {
-          errData = await response.json();
-        } catch {
-          // Non-JSON error body fallback
+      const executeRefresh = async (): Promise<TokenRefreshResponse> => {
+        // Read fresh CSRF cookie ONLY AFTER acquiring the cross-tab lock
+        const csrfToken = getCsrfToken();
+        if (!csrfToken) {
+          throw new ApiError(
+            403,
+            'Forbidden',
+            null,
+            'CSRF token missing for session refresh'
+          );
         }
-        throw new ApiError(response.status, response.statusText, errData);
-      }
 
-      const data = (await response.json()) as TokenRefreshResponse;
-      if (!data.access_token) {
-        throw new ApiError(
-          500,
-          'Internal Server Error',
-          data,
-          'Malformed refresh response: access_token missing'
+        const refreshUrl = `${getApiBaseUrl()}/api/v1/auth/refresh`;
+        const response = await fetch(refreshUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': csrfToken,
+          },
+          credentials: 'include',
+          body: JSON.stringify({}),
+        });
+
+        if (!response.ok) {
+          let errData: unknown = null;
+          try {
+            errData = await response.json();
+          } catch {
+            // Non-JSON error body fallback
+          }
+          throw new ApiError(response.status, response.statusText, errData);
+        }
+
+        const data = (await response.json()) as TokenRefreshResponse;
+        if (!data.access_token) {
+          throw new ApiError(
+            500,
+            'Internal Server Error',
+            data,
+            'Malformed refresh response: access_token missing'
+          );
+        }
+
+        setAccessToken(data.access_token);
+        return data;
+      };
+
+      // Cross-tab coordination: Acquire exclusive Web Lock before reading cookie and refreshing
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.locks &&
+        typeof navigator.locks.request === 'function'
+      ) {
+        return await navigator.locks.request(
+          AUTH_REFRESH_LOCK_NAME,
+          { mode: 'exclusive' },
+          executeRefresh
         );
       }
 
-      setAccessToken(data.access_token);
-      return data;
+      // Fallback: Web Locks API is unavailable (e.g. Node.js, older browsers, or insecure context)
+      return await executeRefresh();
     } catch (err) {
       clearAccessToken();
       throw err;
