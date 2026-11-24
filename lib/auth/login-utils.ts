@@ -215,3 +215,31 @@ export function mapAuthError(error: unknown): MappedAuthError {
     isRetryable: true,
   };
 }
+
+/**
+ * Constructs a safe redirect URL to /login preserving the requested internal path and query string.
+ * Avoids creating redirect loops if the current pathname is already /login.
+ */
+export function createLoginRedirectUrl(
+  pathname: string | null | undefined,
+  searchParams?: string | URLSearchParams | null
+): string {
+  if (!pathname || pathname === '/login' || pathname.startsWith('/login?')) {
+    return '/login';
+  }
+
+  let queryStr = '';
+  if (typeof searchParams === 'string') {
+    queryStr = searchParams.startsWith('?') ? searchParams.slice(1) : searchParams;
+  } else if (searchParams && typeof searchParams.toString === 'function') {
+    queryStr = searchParams.toString();
+  }
+
+  const fullPath = queryStr ? `${pathname}?${queryStr}` : pathname;
+
+  if (fullPath === '/' || fullPath === '/dashboard') {
+    return '/login';
+  }
+
+  return `/login?redirect=${encodeURIComponent(fullPath)}`;
+}

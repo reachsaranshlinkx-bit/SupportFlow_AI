@@ -13,6 +13,7 @@ export {
   validatePassword,
   validateLoginForm,
   getSafeRedirectUrl,
+  createLoginRedirectUrl,
   mapAuthError,
   type LoginFormValues,
   type LoginFormErrors,
