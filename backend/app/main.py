@@ -1,5 +1,6 @@
-from contextlib import asynccontextmanager
 import logging
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -43,7 +44,9 @@ async def lifespan(app: FastAPI):
                     logger.error(
                         "Redis ping failed at startup and RATE_LIMIT_FAIL_OPEN is False."
                     )
-                    raise RuntimeError("Redis connection failed with fail-closed policy.")
+                    raise RuntimeError(
+                        "Redis connection failed with fail-closed policy."
+                    )
     except Exception as exc:
         if not settings.RATE_LIMIT_FAIL_OPEN and settings.RATE_LIMIT_ENABLED:
             raise
@@ -55,15 +58,17 @@ async def lifespan(app: FastAPI):
         # Shutdown: gracefully dispose Redis client and connection pool
         try:
             await redis_manager.close()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("Error during Redis disposal: %s", type(exc).__name__)
 
         # Shutdown: gracefully dispose database engine and pool even on exceptions
         try:
             await engine.dispose()
             logger.info("Database engine disposed successfully.")
-        except Exception as exc:
-            logger.warning("Error during database engine disposal: %s", type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Error during database engine disposal: %s", type(exc).__name__
+            )
 
 
 def create_application() -> FastAPI:
@@ -84,7 +89,7 @@ def create_application() -> FastAPI:
         allow_origins=settings.BACKEND_CORS_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
     )
 
     # Consistent Error Handlers
