@@ -15,9 +15,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.sql import Update
-
 from app.cli.bootstrap import (
     ALLOWED_DEV_DATABASE,
     BootstrapError,
@@ -35,6 +32,8 @@ from app.models.membership import MembershipStatus, WorkspaceMembership, Workspa
 from app.models.token import RefreshToken
 from app.models.user import User
 from app.models.workspace import Workspace
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql import Update
 
 pytestmark = pytest.mark.unit
 
@@ -215,6 +214,7 @@ class TestBootstrapSecurityGuards:
         prod_settings = Settings(
             ENVIRONMENT="production",
             POSTGRES_SERVER="db.internal.supportflow.io",
+            POSTGRES_PORT=5432,
             POSTGRES_USER="sf_prod_user",
             POSTGRES_PASSWORD="StrongProdPassword987!@#",
             POSTGRES_DB="supportflow_prod",
@@ -246,6 +246,7 @@ class TestBootstrapSecurityGuards:
         staging_settings = Settings(
             ENVIRONMENT="staging",
             POSTGRES_SERVER="db.staging.supportflow.io",
+            POSTGRES_PORT=5432,
             POSTGRES_USER="sf_staging_user",
             POSTGRES_PASSWORD="StrongStagingPassword987!@#",
             POSTGRES_DB="supportflow_staging",

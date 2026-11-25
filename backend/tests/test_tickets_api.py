@@ -8,17 +8,16 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import status
-from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.api.deps import WorkspaceContext, get_current_workspace_context
 from app.db.session import get_db_session
 from app.main import app
+from app.models.customer import Customer
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
+from app.models.order import Order, OrderItem
 from app.models.ticket import (
     CommunicationChannel,
     MessageAuthorType,
@@ -31,6 +30,7 @@ from app.models.ticket import (
 )
 from app.models.user import User
 from app.models.workspace import Workspace
+from app.schemas.ticket import TicketResponse
 from app.services.ticket import (
     CustomerNotFoundError,
     InvalidAssignmentError,
@@ -38,6 +38,10 @@ from app.services.ticket import (
     OrderNotFoundError,
     TicketNotFoundError,
 )
+from fastapi import status
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 pytestmark = pytest.mark.unit
 
@@ -415,16 +419,24 @@ class TestTicketEndpoints:
         }
 
         try:
-            with patch(
-                "app.api.tickets.create_ticket", new_callable=AsyncMock
-            ) as mock_create:
+            with (
+                patch(
+                    "app.api.tickets.create_ticket", new_callable=AsyncMock
+                ) as mock_create,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
                 mock_create.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
                 res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
                 assert res.status_code == status.HTTP_201_CREATED
                 data = res.json()
                 assert data["display_id"] == "TKT-1001"
                 assert mock_db.commit.call_count == 1
-                assert mock_db.refresh.call_count == 1
+                mock_get.assert_awaited_once_with(
+                    mock_db,
+                    workspace_id=ws_id,
+                    ticket_id=sample_ticket.id,
+                )
         finally:
             app.dependency_overrides.clear()
 
@@ -500,12 +512,16 @@ class TestTicketEndpoints:
         payload = {"status": "resolved", "priority": "urgent"}
 
         try:
-            with patch(
-                "app.api.tickets.update_ticket", new_callable=AsyncMock
-            ) as mock_update:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
                 sample_ticket.status = TicketStatus.RESOLVED
                 sample_ticket.priority = TicketPriority.URGENT
                 mock_update.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
 
                 res = client.patch(
                     f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
@@ -516,7 +532,615 @@ class TestTicketEndpoints:
                 assert data["status"] == "resolved"
                 assert data["priority"] == "urgent"
                 assert mock_db.commit.call_count == 1
-                assert mock_db.refresh.call_count == 1
+                mock_get.assert_awaited_once_with(
+                    mock_db,
+                    workspace_id=ws_id,
+                    ticket_id=sample_ticket.id,
+                )
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_post_ticket_returns_customer_summary(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """POST ticket returns customer summary from reloaded ticket."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        customer = Customer(
+            workspace_id=ws_id,
+            full_name="Sarah Connor",
+            email="sarah.connor@example.com",
+            phone="+15550192834",
+            tier="vip",
+        )
+        customer.id = sample_ticket.customer_id
+        sample_ticket.customer = customer
+        sample_ticket.order = None
+        sample_ticket.assigned_agent = None
+
+        payload = {
+            "customer_id": str(sample_ticket.customer_id),
+            "subject": "Inquiry about delivery schedule",
+            "category": "delivery_delay",
+            "sla_deadline": (datetime.now(UTC) + timedelta(hours=4)).isoformat(),
+        }
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.create_ticket", new_callable=AsyncMock
+                ) as mock_create,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_create.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
+                assert res.status_code == status.HTTP_201_CREATED
+                data = res.json()
+                assert data["customer"] is not None
+                assert data["customer"]["id"] == str(customer.id)
+                assert data["customer"]["full_name"] == "Sarah Connor"
+                assert data["customer"]["email"] == "sarah.connor@example.com"
+                assert data["customer"]["phone"] == "+15550192834"
+                assert data["customer"]["tier"] == "vip"
+                assert data["order"] is None
+                assert data["assigned_agent"] is None
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_post_ticket_returns_order_summary_and_items(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """POST ticket returns order summary and nested items when order is associated."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        customer = Customer(
+            workspace_id=ws_id,
+            full_name="David Kim",
+            email="david.kim@example.com",
+        )
+        customer.id = sample_ticket.customer_id
+
+        order = Order(
+            workspace_id=ws_id,
+            customer_id=customer.id,
+            order_number="ORD-2026-7788",
+            order_date=datetime.now(UTC),
+            status="shipped",
+            total_minor=8999,
+            currency="USD",
+            tracking_number="TRK-990011",
+            carrier="fedex",
+        )
+        order.id = sample_ticket.order_id
+        item = OrderItem(
+            order_id=order.id,
+            sku="SKU-CHAIR-ERG",
+            title="Ergonomic Desk Chair",
+            quantity=1,
+            unit_price_minor=8999,
+            return_eligible=True,
+        )
+        item.id = uuid.uuid4()
+        order.items = [item]
+
+        sample_ticket.customer = customer
+        sample_ticket.order = order
+
+        payload = {
+            "customer_id": str(sample_ticket.customer_id),
+            "order_id": str(sample_ticket.order_id),
+            "subject": "Armrest broken on arrival",
+            "category": "damaged_item",
+            "sla_deadline": (datetime.now(UTC) + timedelta(hours=3)).isoformat(),
+        }
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.create_ticket", new_callable=AsyncMock
+                ) as mock_create,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_create.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
+                assert res.status_code == status.HTTP_201_CREATED
+                data = res.json()
+                assert data["order"] is not None
+                assert data["order"]["order_number"] == "ORD-2026-7788"
+                assert data["order"]["status"] == "shipped"
+                assert data["order"]["tracking_number"] == "TRK-990011"
+                assert data["order"]["carrier"] == "fedex"
+                assert len(data["order"]["items"]) == 1
+                assert data["order"]["items"][0]["sku"] == "SKU-CHAIR-ERG"
+                assert data["order"]["items"][0]["quantity"] == 1
+                assert data["order"]["items"][0]["unit_price_minor"] == 8999
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_patch_ticket_returns_updated_customer_order_data(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """PATCH ticket returns updated customer and order data."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        customer = Customer(
+            workspace_id=ws_id,
+            full_name="Elena Rostova",
+            email="elena.r@example.com",
+            phone="+15559876543",
+        )
+        customer.id = sample_ticket.customer_id
+        order = Order(
+            workspace_id=ws_id,
+            customer_id=customer.id,
+            order_number="ORD-2026-4433",
+            order_date=datetime.now(UTC),
+            status="delivered",
+            total_minor=4500,
+            currency="USD",
+            tracking_number="TRK-4433",
+            carrier="ups",
+        )
+        order.id = uuid.uuid4()
+        order.items = []
+
+        sample_ticket.customer = customer
+        sample_ticket.order = order
+        sample_ticket.order_id = order.id
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_update.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"order_id": str(order.id)},
+                )
+                assert res.status_code == status.HTTP_200_OK
+                data = res.json()
+                assert data["customer"]["full_name"] == "Elena Rostova"
+                assert data["order"]["order_number"] == "ORD-2026-4433"
+                assert data["order"]["carrier"] == "ups"
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_patch_ticket_assignment_returns_agent_summary(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+        agent_user: User,
+    ) -> None:
+        """PATCH ticket assignment returns assigned agent summary."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        sample_ticket.assigned_agent = agent_user
+        sample_ticket.assigned_agent_id = agent_user.id
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_update.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"assigned_agent_id": str(agent_user.id)},
+                )
+                assert res.status_code == status.HTTP_200_OK
+                data = res.json()
+                assert data["assigned_agent"] is not None
+                assert data["assigned_agent"]["id"] == str(agent_user.id)
+                assert data["assigned_agent"]["full_name"] == agent_user.full_name
+                assert data["assigned_agent"]["email"] == agent_user.email
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_patch_ticket_clear_associations_returns_none(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """Explicitly clearing order_id and assigned_agent_id returns None for both summaries."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        customer = Customer(
+            workspace_id=ws_id,
+            full_name="Bob Miller",
+            email="bob@example.com",
+        )
+        customer.id = sample_ticket.customer_id
+        sample_ticket.customer = customer
+        sample_ticket.order = None
+        sample_ticket.order_id = None
+        sample_ticket.assigned_agent = None
+        sample_ticket.assigned_agent_id = None
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_update.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"order_id": None, "assigned_agent_id": None},
+                )
+                assert res.status_code == status.HTTP_200_OK
+                data = res.json()
+                assert data["customer"] is not None
+                assert data["customer"]["full_name"] == "Bob Miller"
+                assert data["order"] is None
+                assert data["assigned_agent"] is None
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_create_ticket_reloading_failure_rolls_back(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """If reloading the ticket fails after commit, transaction is rolled back and error returned."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        payload = {
+            "customer_id": str(sample_ticket.customer_id),
+            "subject": "Test Ticket",
+            "category": "damaged_item",
+            "sla_deadline": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.create_ticket", new_callable=AsyncMock
+                ) as mock_create,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_create.return_value = sample_ticket
+                mock_get.side_effect = TicketNotFoundError("Ticket missing on reload")
+
+                res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
+                assert res.status_code == status.HTTP_404_NOT_FOUND
+                assert mock_db.commit.call_count == 0
+                assert mock_db.rollback.call_count == 1
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_update_ticket_reloading_failure_rolls_back(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """If reloading the ticket fails before commit, transaction is rolled back without committing."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_update.return_value = sample_ticket
+                mock_get.side_effect = TicketNotFoundError("Ticket missing on reload")
+
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"status": "resolved"},
+                )
+                assert res.status_code == status.HTTP_404_NOT_FOUND
+                assert mock_db.commit.call_count == 0
+                assert mock_db.rollback.call_count == 1
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_create_ticket_order_reload_serialize_before_commit(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """Verify POST ticket executes create -> reload -> serialize -> commit strictly in order."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        call_order: list[str] = []
+
+        async def _mock_create(*args: Any, **kwargs: Any) -> Ticket:
+            call_order.append("create")
+            return sample_ticket
+
+        async def _mock_get(*args: Any, **kwargs: Any) -> Ticket:
+            call_order.append("reload")
+            return sample_ticket
+
+        async def _mock_commit(*args: Any, **kwargs: Any) -> None:
+            call_order.append("commit")
+
+        orig_validate = TicketResponse.model_validate
+
+        def _mock_validate(*args: Any, **kwargs: Any) -> TicketResponse:
+            call_order.append("serialize")
+            return orig_validate(*args, **kwargs)
+
+        mock_db.commit.side_effect = _mock_commit
+
+        payload = {
+            "customer_id": str(sample_ticket.customer_id),
+            "subject": "Execution Order Test",
+            "category": "damaged_item",
+            "sla_deadline": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+        }
+
+        try:
+            with (
+                patch("app.api.tickets.create_ticket", side_effect=_mock_create),
+                patch("app.api.tickets.get_ticket", side_effect=_mock_get),
+                patch.object(
+                    TicketResponse, "model_validate", side_effect=_mock_validate
+                ),
+            ):
+                res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
+                assert res.status_code == status.HTTP_201_CREATED
+                assert call_order == ["create", "reload", "serialize", "commit"]
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_update_ticket_order_reload_serialize_before_commit(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """Verify PATCH ticket executes update -> reload -> serialize -> commit strictly in order."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        call_order: list[str] = []
+
+        async def _mock_update(*args: Any, **kwargs: Any) -> Ticket:
+            call_order.append("update")
+            return sample_ticket
+
+        async def _mock_get(*args: Any, **kwargs: Any) -> Ticket:
+            call_order.append("reload")
+            return sample_ticket
+
+        async def _mock_commit(*args: Any, **kwargs: Any) -> None:
+            call_order.append("commit")
+
+        orig_validate = TicketResponse.model_validate
+
+        def _mock_validate(*args: Any, **kwargs: Any) -> TicketResponse:
+            call_order.append("serialize")
+            return orig_validate(*args, **kwargs)
+
+        mock_db.commit.side_effect = _mock_commit
+
+        try:
+            with (
+                patch("app.api.tickets.update_ticket", side_effect=_mock_update),
+                patch("app.api.tickets.get_ticket", side_effect=_mock_get),
+                patch.object(
+                    TicketResponse, "model_validate", side_effect=_mock_validate
+                ),
+            ):
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"status": "resolved"},
+                )
+                assert res.status_code == status.HTTP_200_OK
+                assert call_order == ["update", "reload", "serialize", "commit"]
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_create_ticket_serialization_failure_rolls_back_before_commit(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """If response serialization fails, transaction is rolled back and commit is never called."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        payload = {
+            "customer_id": str(sample_ticket.customer_id),
+            "subject": "Serialization Failure Test",
+            "category": "damaged_item",
+            "sla_deadline": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.create_ticket", new_callable=AsyncMock
+                ) as mock_create,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+                patch.object(
+                    TicketResponse,
+                    "model_validate",
+                    side_effect=ValueError("Corrupt serialization"),
+                ),
+            ):
+                mock_create.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
+                assert res.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+                assert mock_db.commit.call_count == 0
+                assert mock_db.rollback.call_count == 1
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_update_ticket_serialization_failure_rolls_back_before_commit(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """If response serialization fails on PATCH, transaction rolls back and commit is never called."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+                patch.object(
+                    TicketResponse,
+                    "model_validate",
+                    side_effect=ValueError("Corrupt serialization"),
+                ),
+            ):
+                mock_update.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"status": "resolved"},
+                )
+                assert res.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+                assert mock_db.commit.call_count == 0
+                assert mock_db.rollback.call_count == 1
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_create_ticket_commit_failure_rolls_back(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """If db.commit() fails, transaction is rolled back and conflict/error returned."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        mock_db.commit.side_effect = IntegrityError(
+            "Deferred unique violation", params=None, orig=Exception()
+        )
+
+        payload = {
+            "customer_id": str(sample_ticket.customer_id),
+            "subject": "Commit Failure Test",
+            "category": "damaged_item",
+            "sla_deadline": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.create_ticket", new_callable=AsyncMock
+                ) as mock_create,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_create.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.post(f"/api/v1/workspaces/{ws_id}/tickets", json=payload)
+                assert res.status_code == status.HTTP_409_CONFLICT
+                assert mock_db.commit.call_count == 1
+                assert mock_db.rollback.call_count == 1
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_update_ticket_commit_failure_rolls_back(
+        self,
+        agent_context: WorkspaceContext,
+        mock_db: AsyncMock,
+        sample_ticket: Ticket,
+    ) -> None:
+        """If db.commit() fails on update, transaction is rolled back and conflict/error returned."""
+        app.dependency_overrides[get_current_workspace_context] = lambda: agent_context
+        app.dependency_overrides[get_db_session] = lambda: mock_db
+        client = TestClient(app)
+        ws_id = agent_context.workspace.id
+
+        mock_db.commit.side_effect = IntegrityError(
+            "Commit constraint failed", params=None, orig=Exception()
+        )
+
+        try:
+            with (
+                patch(
+                    "app.api.tickets.update_ticket", new_callable=AsyncMock
+                ) as mock_update,
+                patch("app.api.tickets.get_ticket", new_callable=AsyncMock) as mock_get,
+            ):
+                mock_update.return_value = sample_ticket
+                mock_get.return_value = sample_ticket
+
+                res = client.patch(
+                    f"/api/v1/workspaces/{ws_id}/tickets/{sample_ticket.id}",
+                    json={"status": "resolved"},
+                )
+                assert res.status_code == status.HTTP_409_CONFLICT
+                assert mock_db.commit.call_count == 1
+                assert mock_db.rollback.call_count == 1
         finally:
             app.dependency_overrides.clear()
 

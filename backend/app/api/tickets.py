@@ -251,14 +251,19 @@ async def create_workspace_ticket(
 ) -> TicketResponse:
     """Create a new support ticket and commit the transaction."""
     try:
-        ticket = await create_ticket(
+        created = await create_ticket(
             db,
             workspace_id=context.workspace.id,
             request=payload,
         )
+        loaded = await get_ticket(
+            db,
+            workspace_id=context.workspace.id,
+            ticket_id=created.id,
+        )
+        response = TicketResponse.model_validate(loaded)
         await db.commit()
-        await db.refresh(ticket)
-        return TicketResponse.model_validate(ticket)
+        return response
     except Exception as exc:
         await db.rollback()
         raise _map_service_exception(exc) from exc
@@ -286,15 +291,20 @@ async def update_workspace_ticket(
 ) -> TicketResponse:
     """Update ticket fields and commit the transaction."""
     try:
-        ticket = await update_ticket(
+        updated = await update_ticket(
             db,
             workspace_id=context.workspace.id,
             ticket_id=ticket_id,
             request=payload,
         )
+        loaded = await get_ticket(
+            db,
+            workspace_id=context.workspace.id,
+            ticket_id=updated.id,
+        )
+        response = TicketResponse.model_validate(loaded)
         await db.commit()
-        await db.refresh(ticket)
-        return TicketResponse.model_validate(ticket)
+        return response
     except Exception as exc:
         await db.rollback()
         raise _map_service_exception(exc) from exc

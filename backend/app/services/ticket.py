@@ -208,10 +208,15 @@ async def list_tickets(
     effective_limit = max(1, min(limit, MAX_PAGE_LIMIT))
     effective_offset = max(0, offset)
 
-    # Fetch ordered records
+    # Fetch ordered records with eager-loaded contextual relations
     fetch_stmt = (
         select(Ticket)
         .where(*conditions)
+        .options(
+            selectinload(Ticket.customer),
+            selectinload(Ticket.order).selectinload(Order.items),
+            selectinload(Ticket.assigned_agent),
+        )
         .order_by(Ticket.created_at.desc(), Ticket.id.desc())
         .limit(effective_limit)
         .offset(effective_offset)
@@ -248,10 +253,18 @@ async def get_ticket(
     Raises:
         TicketNotFoundError: If the ticket is not found in the workspace or is soft-deleted.
     """
-    stmt = select(Ticket).where(
-        Ticket.id == ticket_id,
-        Ticket.workspace_id == workspace_id,
-        Ticket.deleted_at.is_(None),
+    stmt = (
+        select(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.workspace_id == workspace_id,
+            Ticket.deleted_at.is_(None),
+        )
+        .options(
+            selectinload(Ticket.customer),
+            selectinload(Ticket.order).selectinload(Order.items),
+            selectinload(Ticket.assigned_agent),
+        )
     )
 
     if load_messages:

@@ -14,8 +14,6 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from pydantic import ValidationError
-
 from app.models.ticket import (
     CommunicationChannel,
     MessageAuthorType,
@@ -29,15 +27,20 @@ from app.models.ticket import (
 from app.schemas.ticket import (
     MAX_MESSAGE_CONTENT_LENGTH,
     MAX_SUBJECT_LENGTH,
+    TicketAgentSummary,
     TicketCreateRequest,
+    TicketCustomerSummary,
     TicketDetailResponse,
     TicketListResponse,
     TicketMessageCreateRequest,
     TicketMessageListResponse,
     TicketMessageResponse,
+    TicketOrderItemSummary,
+    TicketOrderSummary,
     TicketResponse,
     TicketUpdateRequest,
 )
+from pydantic import ValidationError
 
 pytestmark = pytest.mark.unit
 
@@ -822,3 +825,174 @@ def test_ticket_message_list_response_pagination_bounds() -> None:
 
     with pytest.raises(ValidationError):
         TicketMessageListResponse(items=[], total=0, limit=101, offset=0)
+
+
+# ---------------------------------------------------------------------------
+# Enhanced Contextual Summary Schemas Tests
+# ---------------------------------------------------------------------------
+
+
+def test_ticket_summary_schemas_direct() -> None:
+    """Validate contextual summary sub-schemas directly."""
+    cust_id = uuid.uuid4()
+    cust_summary = TicketCustomerSummary(
+        id=cust_id,
+        full_name="Alex Taylor",
+        email="customer@example.com",
+        phone="+15551234567",
+    )
+    assert cust_summary.id == cust_id
+    assert cust_summary.email == "customer@example.com"
+    assert cust_summary.full_name == "Alex Taylor"
+    assert cust_summary.phone == "+15551234567"
+
+    item_id = uuid.uuid4()
+    item_summary = TicketOrderItemSummary(
+        id=item_id,
+        sku="KB-MECH-PRO",
+        title="Mechanical Pro Keyboard",
+        quantity=2,
+        unit_price_minor=12999,
+        return_eligible=True,
+    )
+    assert item_summary.sku == "KB-MECH-PRO"
+    assert item_summary.quantity == 2
+    assert item_summary.unit_price_minor == 12999
+
+    order_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    order_summary = TicketOrderSummary(
+        id=order_id,
+        order_number="ORD-2026-9901",
+        status="shipped",
+        order_date=now,
+        currency="USD",
+        total_minor=25998,
+        tracking_number="TRK-987654321",
+        carrier="FedEx",
+        items=[item_summary],
+    )
+    assert order_summary.order_number == "ORD-2026-9901"
+    assert order_summary.status == "shipped"
+    assert len(order_summary.items) == 1
+    assert order_summary.items[0].sku == "KB-MECH-PRO"
+
+    agent_id = uuid.uuid4()
+    agent_summary = TicketAgentSummary(
+        id=agent_id,
+        full_name="Agent Sarah",
+        email="agent@supportflow.ai",
+    )
+    assert agent_summary.id == agent_id
+    assert agent_summary.full_name == "Agent Sarah"
+    assert agent_summary.email == "agent@supportflow.ai"
+
+
+def test_ticket_response_with_summaries_from_dict() -> None:
+    """TicketResponse and TicketDetailResponse correctly serialize contextual summaries from dict."""
+    now = datetime.now(UTC)
+    ticket_id = uuid.uuid4()
+    cust_id = uuid.uuid4()
+    order_id = uuid.uuid4()
+    agent_id = uuid.uuid4()
+
+    payload = {
+        "id": ticket_id,
+        "display_id": "TKT-1050",
+        "customer_id": cust_id,
+        "order_id": order_id,
+        "assigned_user_id": agent_id,
+        "subject": "Exchange request for damaged item",
+        "status": TicketStatus.OPEN,
+        "priority": TicketPriority.HIGH,
+        "category": TicketCategory.DAMAGED_ITEM,
+        "channel": CommunicationChannel.EMAIL,
+        "sla_deadline": now,
+        "sla_remaining_minutes": 120,
+        "created_at": now,
+        "updated_at": now,
+        "customer": {
+            "id": cust_id,
+            "full_name": "Jordan Lee",
+            "email": "customer@example.com",
+            "phone": "+15559876543",
+        },
+        "order": {
+            "id": order_id,
+            "order_number": "ORD-2026-5544",
+            "status": "delivered",
+            "order_date": now,
+            "currency": "USD",
+            "total_minor": 8950,
+            "tracking_number": "TRK-5544",
+            "carrier": "UPS",
+            "items": [
+                {
+                    "id": uuid.uuid4(),
+                    "sku": "TEE-BLK-M",
+                    "title": "Premium Cotton Tee - Black M",
+                    "quantity": 1,
+                    "unit_price_minor": 8950,
+                    "return_eligible": True,
+                }
+            ],
+        },
+        "assigned_agent": {
+            "id": agent_id,
+            "full_name": "Marcus Support",
+            "email": "marcus@supportflow.ai",
+        },
+    }
+
+    resp = TicketResponse.model_validate(payload)
+    assert resp.customer is not None
+    assert resp.customer.full_name == "Jordan Lee"
+    assert resp.order is not None
+    assert resp.order.order_number == "ORD-2026-5544"
+    assert len(resp.order.items) == 1
+    assert resp.assigned_agent is not None
+    assert resp.assigned_agent.full_name == "Marcus Support"
+
+    # Detail response inherits the same summaries
+    detail_payload = {**payload, "messages": []}
+    detail_resp = TicketDetailResponse.model_validate(detail_payload)
+    assert detail_resp.customer is not None
+    assert detail_resp.customer.email == "customer@example.com"
+    assert detail_resp.order is not None
+    assert detail_resp.assigned_agent is not None
+
+
+def test_ticket_response_unloaded_relationships_fall_back_to_none() -> None:
+    """Unloaded SQLAlchemy relationships safely serialize as None."""
+    now = datetime.now(UTC)
+
+    # Use an actual SQLAlchemy ORM instance, not MagicMock.
+    ticket = Ticket(
+        workspace_id=uuid.uuid4(),
+        customer_id=uuid.uuid4(),
+        order_id=None,
+        assigned_agent_id=None,
+        display_id="TKT-2001",
+        subject="Unloaded test ticket",
+        status=TicketStatus.OPEN,
+        priority=TicketPriority.NORMAL,
+        category=TicketCategory.PRODUCT_INQUIRY,
+        channel=CommunicationChannel.EMAIL,
+        sla_deadline=now,
+    )
+
+    # Set required response fields explicitly.
+    ticket.id = uuid.uuid4()
+    ticket.created_at = now
+    ticket.updated_at = now
+
+    # Do not access or assign customer/order/assigned_agent.
+    # They must remain unloaded.
+    resp = TicketResponse.model_validate(
+        ticket,
+        from_attributes=True,
+    )
+
+    assert resp.customer is None
+    assert resp.order is None
+    assert resp.assigned_agent is None

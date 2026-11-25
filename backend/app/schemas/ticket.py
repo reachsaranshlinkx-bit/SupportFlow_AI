@@ -220,6 +220,81 @@ class TicketMessageCreateRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class TicketCustomerSummary(BaseModel):
+    """Customer profile summary for ticket listings and details."""
+
+    id: uuid.UUID = Field(..., description="Customer unique identifier")
+    full_name: str = Field(..., description="Customer full name")
+    email: str = Field(..., description="Customer email address")
+    tier: str = Field(default="standard", description="Customer membership tier")
+    lifetime_orders: int = Field(
+        default=0, ge=0, description="Customer total lifetime orders"
+    )
+    lifetime_spend_minor: int = Field(
+        default=0,
+        ge=0,
+        description="Customer total lifetime spend in integer minor units",
+    )
+    currency: str = Field(default="USD", description="Customer default currency")
+    phone: str | None = Field(default=None, description="Customer contact phone number")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TicketOrderItemSummary(BaseModel):
+    """Order item line summary for ticket context."""
+
+    id: uuid.UUID = Field(..., description="Order item unique identifier")
+    sku: str = Field(..., description="Product SKU code")
+    title: str = Field(..., description="Product title")
+    variant: str | None = Field(default=None, description="Product variant details")
+    quantity: int = Field(default=1, ge=1, description="Purchased item quantity")
+    unit_price_minor: int = Field(
+        default=0, ge=0, description="Item unit price in integer minor units"
+    )
+    return_eligible: bool = Field(
+        default=False, description="Whether this item is eligible for return"
+    )
+    image_url: str | None = Field(default=None, description="Product image preview URL")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TicketOrderSummary(BaseModel):
+    """Order summary for ticket listings and details."""
+
+    id: uuid.UUID = Field(..., description="Order unique identifier")
+    order_number: str = Field(..., description="Human-readable order tracking number")
+    status: str = Field(..., description="Order fulfillment status")
+    order_date: datetime = Field(..., description="Order placement timestamp")
+    delivered_date: datetime | None = Field(
+        default=None, description="Order delivery timestamp if delivered"
+    )
+    currency: str = Field(default="USD", description="Order currency")
+    total_minor: int = Field(
+        default=0, ge=0, description="Order total in integer minor units"
+    )
+    tracking_number: str | None = Field(
+        default=None, description="Shipment tracking number if dispatched"
+    )
+    carrier: str | None = Field(default=None, description="Logistics shipping carrier")
+    items: list[TicketOrderItemSummary] = Field(
+        default_factory=list, description="Associated order items"
+    )
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TicketAgentSummary(BaseModel):
+    """Assigned agent user summary for ticket listings and details."""
+
+    id: uuid.UUID = Field(..., description="Agent user unique identifier")
+    email: str = Field(..., description="Agent corporate email address")
+    full_name: str = Field(..., description="Agent full name")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class TicketResponse(BaseModel):
     """Public support ticket response schema."""
 
@@ -248,7 +323,52 @@ class TicketResponse(BaseModel):
     created_at: datetime = Field(..., description="Ticket creation timestamp")
     updated_at: datetime = Field(..., description="Last modification timestamp")
 
+    # Contextual relational summaries (backward-compatible; default to None when not loaded)
+    customer: TicketCustomerSummary | None = Field(
+        default=None, description="Associated customer profile summary if loaded"
+    )
+    order: TicketOrderSummary | None = Field(
+        default=None, description="Associated order summary if linked and loaded"
+    )
+    assigned_agent: TicketAgentSummary | None = Field(
+        default=None, description="Assigned staff agent summary if assigned and loaded"
+    )
+
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def handle_unloaded_relationships(cls, data: Any) -> Any:
+        """Safely handle SQLAlchemy models with lazy='raise' on relationships.
+
+        If relationships are loaded, they are read; if unloaded (e.g. in minimal mocks),
+        they resolve to None without raising InvalidRequestError.
+        """
+        if hasattr(data, "__table__"):
+            from sqlalchemy import inspect
+            from sqlalchemy.orm.base import NO_VALUE
+
+            insp = inspect(data)
+            if insp is not None and hasattr(insp, "attrs"):
+                unloaded: set[str] = set()
+                for rel in ("customer", "order", "assigned_agent"):
+                    attr = insp.attrs.get(rel)
+                    if attr is not None and attr.loaded_value is NO_VALUE:
+                        unloaded.add(rel)
+                if unloaded:
+
+                    class _LazySafeProxy:
+                        def __init__(self, target: Any, unloaded_fields: set[str]):
+                            self._target = target
+                            self._unloaded = unloaded_fields
+
+                        def __getattr__(self, name: str) -> Any:
+                            if name in self._unloaded:
+                                return None
+                            return getattr(self._target, name)
+
+                    return _LazySafeProxy(data, unloaded)
+        return data
 
 
 class TicketMessageResponse(BaseModel):
@@ -312,12 +432,16 @@ class TicketMessageListResponse(BaseModel):
 __all__ = [
     "MAX_MESSAGE_CONTENT_LENGTH",
     "MAX_SUBJECT_LENGTH",
+    "TicketAgentSummary",
     "TicketCreateRequest",
+    "TicketCustomerSummary",
     "TicketDetailResponse",
     "TicketListResponse",
     "TicketMessageCreateRequest",
     "TicketMessageListResponse",
     "TicketMessageResponse",
+    "TicketOrderItemSummary",
+    "TicketOrderSummary",
     "TicketResponse",
     "TicketUpdateRequest",
 ]
