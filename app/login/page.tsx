@@ -199,13 +199,18 @@ export function LoginForm() {
           type="submit"
           className="w-full"
           size="lg"
-          disabled={isSubmitting}
-          aria-busy={isSubmitting}
+          disabled={isSubmitting || isLoading}
+          aria-busy={isSubmitting || isLoading}
         >
           {isSubmitting ? (
             <>
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               Signing in...
+            </>
+          ) : isLoading ? (
+            <>
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              Checking session...
             </>
           ) : (
             <>

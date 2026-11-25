@@ -30,8 +30,15 @@ import {
   getSafeRedirectUrl,
   mapAuthError,
 } from '../lib/auth/login-utils';
-import { AuthContext, type AuthContextValue } from '../lib/auth/auth-context';
-import type { UserProfileResponse } from '../lib/types/auth';
+import {
+  AuthContext,
+  AuthProvider,
+  type AuthContextValue,
+} from '../lib/auth/auth-context';
+import { _resetRefreshMutexForTesting } from '../lib/api/client';
+import { CSRF_COOKIE_NAME } from '../lib/api/csrf';
+import { clearAccessToken } from '../lib/api/token';
+import type { AuthTokenResponse, UserProfileResponse } from '../lib/types/auth';
 
 // Next.js App Router context providers for client component testing in Node
 import AppRouterContextModule from 'next/dist/shared/lib/app-router-context.shared-runtime.js';
@@ -52,15 +59,97 @@ class MockElement {
   nodeType = 1;
   tagName = 'DIV';
   style: Record<string, string> = {};
-  childNodes: unknown[] = [];
+  childNodes: MockNode[] = [];
+  parentNode: MockElement | null = null;
   ownerDocument: unknown;
+  attributes: Record<string, string> = {};
+  value = '';
+  checked = false;
+  disabled = false;
+  type = '';
+  id = '';
   private listeners: Map<string, Set<(e: Event) => void>> = new Map();
 
-  setAttribute() {}
-  removeAttribute() {}
-  appendChild() {}
-  removeChild() {}
-  insertBefore() {}
+  get nodeName(): string {
+    return this.tagName;
+  }
+
+  get firstChild(): MockNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  get nextSibling(): MockNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    if (idx === -1 || idx + 1 >= this.parentNode.childNodes.length) return null;
+    return this.parentNode.childNodes[idx + 1];
+  }
+
+  get textContent(): string {
+    return this.childNodes
+      .map((child) => ('textContent' in child && child.textContent ? child.textContent : ''))
+      .join('');
+  }
+
+  set textContent(val: string) {
+    this.childNodes = val
+      ? [{ nodeType: 3, nodeValue: val, textContent: val, parentNode: this }]
+      : [];
+  }
+
+  setAttribute(name: string, val: string) {
+    const strVal = String(val);
+    this.attributes[name] = strVal;
+    if (name === 'id') this.id = strVal;
+    if (name === 'type') this.type = strVal;
+    if (name === 'disabled') this.disabled = true;
+    if (name === 'value') this.value = strVal;
+  }
+
+  getAttribute(name: string): string | null {
+    return name in this.attributes ? this.attributes[name] : null;
+  }
+
+  removeAttribute(name: string) {
+    delete this.attributes[name];
+    if (name === 'disabled') this.disabled = false;
+  }
+
+  appendChild(child: MockNode) {
+    if (child.parentNode) {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  removeChild(child: MockNode) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx !== -1) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  insertBefore(newChild: MockNode, refChild: MockNode | null) {
+    if (newChild.parentNode) {
+      newChild.parentNode.removeChild(newChild);
+    }
+    newChild.parentNode = this;
+    if (!refChild) {
+      this.childNodes.push(newChild);
+      return newChild;
+    }
+    const idx = this.childNodes.indexOf(refChild);
+    if (idx === -1) {
+      this.childNodes.push(newChild);
+    } else {
+      this.childNodes.splice(idx, 0, newChild);
+    }
+    return newChild;
+  }
 
   addEventListener(type: string, listener: (e: Event) => void) {
     if (!this.listeners.has(type)) {
@@ -74,15 +163,45 @@ class MockElement {
   }
 
   dispatchEvent(event: Event): boolean {
-    const set = this.listeners.get(event.type);
-    if (set) {
-      for (const l of set) {
-        l(event);
+    let propagationStopped = false;
+    const origStop = event.stopPropagation?.bind(event);
+    Object.defineProperty(event, 'target', { value: this, configurable: true });
+    Object.defineProperty(event, 'stopPropagation', {
+      value: () => {
+        propagationStopped = true;
+        origStop?.();
+      },
+      configurable: true,
+    });
+
+    const invokeOn = (node: MockElement) => {
+      Object.defineProperty(event, 'currentTarget', { value: node, configurable: true });
+      const set = node.listeners.get(event.type);
+      if (set) {
+        for (const l of set) {
+          l(event);
+        }
       }
+    };
+
+    invokeOn(this);
+    let ancestor = this.parentNode;
+    while (ancestor && event.bubbles && !propagationStopped) {
+      invokeOn(ancestor);
+      ancestor = ancestor.parentNode;
     }
-    return true;
+    return !event.defaultPrevented;
   }
 }
+
+interface MockTextNode {
+  nodeType: number;
+  nodeValue: string;
+  textContent: string;
+  parentNode: MockElement | null;
+}
+
+type MockNode = MockElement | MockTextNode;
 
 (globalThis as unknown as { Element: unknown }).Element = MockElement;
 (globalThis as unknown as { HTMLIFrameElement: unknown }).HTMLIFrameElement = class extends MockElement {};
@@ -110,8 +229,8 @@ class MockDocument {
     return this.createElement(tag);
   }
 
-  createTextNode(text: string) {
-    return { nodeType: 3, nodeValue: text, textContent: text };
+  createTextNode(text: string): MockTextNode {
+    return { nodeType: 3, nodeValue: text, textContent: text, parentNode: null };
   }
 
   addEventListener(type: string, listener: (e: Event) => void) {
@@ -136,10 +255,38 @@ class MockDocument {
   }
 }
 
+const mockWinListeners = new Map<string, Set<(e: Event) => void>>();
+const g = globalThis as unknown as {
+  document: unknown;
+  window: unknown;
+  self: unknown;
+  addEventListener: (type: string, listener: (e: Event) => void) => void;
+  removeEventListener: (type: string, listener: (e: Event) => void) => void;
+  dispatchEvent: (event: Event) => boolean;
+};
+
+g.addEventListener = (type: string, listener: (e: Event) => void) => {
+  if (!mockWinListeners.has(type)) {
+    mockWinListeners.set(type, new Set());
+  }
+  mockWinListeners.get(type)!.add(listener);
+};
+g.removeEventListener = (type: string, listener: (e: Event) => void) => {
+  mockWinListeners.get(type)?.delete(listener);
+};
+g.dispatchEvent = (event: Event) => {
+  const set = mockWinListeners.get(event.type);
+  if (set) {
+    for (const l of set) l(event);
+  }
+  return true;
+};
+
 const mockDoc = new MockDocument();
-(globalThis as unknown as { document: unknown }).document = mockDoc;
-(globalThis as unknown as { window: unknown }).window = globalThis;
-(globalThis as unknown as { self: unknown }).self = globalThis;
+mockDoc.defaultView = globalThis;
+g.document = mockDoc;
+g.window = globalThis;
+g.self = globalThis;
 (globalThis as unknown as { requestIdleCallback: unknown }).requestIdleCallback = (
   cb: (deadline: { didTimeout: boolean; timeRemaining: () => number }) => void
 ) => setTimeout(() => cb({ didTimeout: false, timeRemaining: () => 50 }), 0);
@@ -571,5 +718,283 @@ describe('5. Form Submission Workflow & In-Flight Concurrency', () => {
     routerMock.replace(hostileTarget);
 
     assert.equal(currentNav, '/dashboard');
+  });
+});
+
+function findMockElement(
+  root: MockNode,
+  predicate: (el: MockElement) => boolean
+): MockElement | null {
+  if (root instanceof MockElement) {
+    if (predicate(root)) return root;
+    for (const child of root.childNodes) {
+      const found = findMockElement(child, predicate);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function getReactProps(el: MockElement): Record<string, unknown> | undefined {
+  const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'));
+  return key ? (el as unknown as Record<string, Record<string, unknown>>)[key] : undefined;
+}
+
+describe('6. StrictMode + AuthProvider + LoginPage End-to-End Integration', () => {
+  const originalFetch = globalThis.fetch;
+  let activeRoot: Root | null = null;
+  let redirectedTo: string | null = null;
+
+  const mockRouter = {
+    bfcacheId: 'test-strict-login-bfcache-id',
+    push: (url: string) => {
+      redirectedTo = url;
+    },
+    replace: (url: string) => {
+      redirectedTo = url;
+    },
+    back: () => {},
+    forward: () => {},
+    refresh: () => {},
+    prefetch: () => {},
+  };
+
+  beforeEach(() => {
+    clearAccessToken();
+    _resetRefreshMutexForTesting();
+    mockDoc.cookie = '';
+    redirectedTo = null;
+  });
+
+  afterEach(() => {
+    if (activeRoot) {
+      act(() => {
+        activeRoot?.unmount();
+      });
+      activeRoot = null;
+    }
+    globalThis.fetch = originalFetch;
+    mockDoc.cookie = '';
+  });
+
+  test('StrictMode Incognito cold start finishes loading and dispatches POST /api/v1/auth/login on form submit', async () => {
+    const fetchRequests: Array<{ url: string; method?: string; credentials?: RequestCredentials; headers: Record<string, string>; body: unknown }> = [];
+
+    const mockUserProfile: UserProfileResponse = {
+      id: 'user-strict-1',
+      email: 'dev.owner@supportflow.ai',
+      full_name: 'Dev Owner',
+      is_active: true,
+      is_verified: true,
+      created_at: '2026-11-25T10:00:00Z',
+      workspaces: [
+        {
+          workspace_id: 'ws-dev-1',
+          workspace_name: 'SupportFlow Dev',
+          workspace_slug: 'supportflow-dev',
+          role: 'owner',
+          status: 'active',
+        },
+      ],
+    };
+
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const headersObj: Record<string, string> = {};
+      if (init?.headers instanceof Headers) {
+        init.headers.forEach((v, k) => {
+          headersObj[k.toLowerCase()] = v;
+        });
+      } else if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers)) {
+          headersObj[k.toLowerCase()] = String(v);
+        }
+      }
+
+      fetchRequests.push({
+        url: urlStr,
+        method: init?.method,
+        credentials: init?.credentials,
+        headers: headersObj,
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : init?.body,
+      });
+
+      if (urlStr.includes('/api/v1/auth/login')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'strict_login_jwt_token',
+            token_type: 'Bearer',
+            expires_in: 900,
+            refresh_token: null,
+            csrf_token: 'strict_login_csrf',
+            user: {
+              id: mockUserProfile.id,
+              email: mockUserProfile.email,
+              full_name: mockUserProfile.full_name,
+              is_active: true,
+              is_verified: true,
+              created_at: mockUserProfile.created_at,
+            },
+          } satisfies AuthTokenResponse),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (urlStr.includes('/api/v1/auth/me')) {
+        return new Response(JSON.stringify(mockUserProfile), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const container = mockDoc.createElement('div');
+    const root = createRoot(container as unknown as HTMLElement);
+    activeRoot = root;
+
+    act(() => {
+      root.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(
+            AppRouterContext.Provider,
+            { value: mockRouter },
+            React.createElement(
+              SearchParamsContext.Provider,
+              { value: new URLSearchParams('') },
+              React.createElement(
+                AuthProvider,
+                null,
+                React.createElement(LoginPage)
+              )
+            )
+          )
+        )
+      );
+    });
+
+    // Wait for StrictMode bootstrap to settle cleanly to unauthenticated
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    // Zero refresh requests should have been fired without CSRF cookie
+    assert.equal(fetchRequests.length, 0, 'Cold start without CSRF must not call fetch');
+
+    // Submit button must be enabled and ready for login (no longer stuck on "Checking session...")
+    const submitBtn = findMockElement(
+      container,
+      (el) => el.tagName === 'BUTTON' && el.type === 'submit'
+    );
+    assert.ok(submitBtn, 'Submit button must render');
+    assert.equal(submitBtn.disabled, false, 'Submit button must be enabled after bootstrap');
+    assert.match(submitBtn.textContent, /Sign in/);
+
+    // Populate email and password inputs via React onChange props
+    const emailInput = findMockElement(container, (el) => el.id === 'email');
+    const passwordInput = findMockElement(container, (el) => el.id === 'password');
+    const formEl = findMockElement(container, (el) => el.tagName === 'FORM');
+
+    assert.ok(emailInput && passwordInput && formEl, 'Form elements must exist');
+
+    await act(async () => {
+      const emailProps = getReactProps(emailInput) as { onChange?: (e: unknown) => void };
+      const passwordProps = getReactProps(passwordInput) as { onChange?: (e: unknown) => void };
+      emailProps?.onChange?.({ target: { value: 'dev.owner@supportflow.ai' } });
+      passwordProps?.onChange?.({ target: { value: 'MockStr0ng!Pass123' } });
+    });
+
+    // Submit form
+    await act(async () => {
+      const formProps = getReactProps(formEl) as { onSubmit?: (e: unknown) => Promise<void> | void };
+      await formProps?.onSubmit?.({ preventDefault: () => {} });
+    });
+
+    // Verify POST /api/v1/auth/login and GET /api/v1/auth/me were dispatched
+    const loginReq = fetchRequests.find((r) => r.url.includes('/api/v1/auth/login'));
+    assert.ok(loginReq, 'POST /api/v1/auth/login must be dispatched via fetch');
+    assert.equal(loginReq.method, 'POST');
+    assert.equal(loginReq.credentials, 'include');
+    assert.equal(loginReq.headers['content-type'], 'application/json');
+    assert.deepEqual(loginReq.body, {
+      email: 'dev.owner@supportflow.ai',
+      password: 'MockStr0ng!Pass123',
+      client_type: 'browser',
+    });
+
+    const meReq = fetchRequests.find((r) => r.url.includes('/api/v1/auth/me'));
+    assert.ok(meReq, 'GET /api/v1/auth/me must follow successful login');
+    assert.equal(meReq.headers['authorization'], 'Bearer strict_login_jwt_token');
+    assert.equal(redirectedTo, '/dashboard');
+  });
+
+  test('Sign in button shows "Checking session..." and is disabled while bootstrap is loading, then enables', async () => {
+    mockDoc.cookie = `${CSRF_COOKIE_NAME}=csrf_pending_session; path=/`;
+    let resolveRefresh!: (resp: Response) => void;
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      if (url.toString().includes('/api/v1/auth/refresh')) {
+        return await new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const container = mockDoc.createElement('div');
+    const root = createRoot(container as unknown as HTMLElement);
+    activeRoot = root;
+
+    act(() => {
+      root.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(
+            AppRouterContext.Provider,
+            { value: mockRouter },
+            React.createElement(
+              SearchParamsContext.Provider,
+              { value: new URLSearchParams('') },
+              React.createElement(
+                AuthProvider,
+                null,
+                React.createElement(LoginPage)
+              )
+            )
+          )
+        )
+      );
+    });
+
+    const submitBtnWhileLoading = findMockElement(
+      container,
+      (el) => el.tagName === 'BUTTON' && el.type === 'submit'
+    );
+    assert.ok(submitBtnWhileLoading);
+    assert.equal(submitBtnWhileLoading.disabled, true);
+    assert.match(submitBtnWhileLoading.textContent, /Checking session/);
+
+    // Complete bootstrap with 401 unauthenticated
+    await act(async () => {
+      resolveRefresh(
+        new Response(JSON.stringify({ error: { message: 'Expired' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const submitBtnAfterBootstrap = findMockElement(
+      container,
+      (el) => el.tagName === 'BUTTON' && el.type === 'submit'
+    );
+    assert.ok(submitBtnAfterBootstrap);
+    assert.equal(submitBtnAfterBootstrap.disabled, false);
+    assert.match(submitBtnAfterBootstrap.textContent, /Sign in/);
   });
 });

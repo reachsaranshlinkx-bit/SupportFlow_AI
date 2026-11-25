@@ -46,7 +46,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const isMountedRef = useRef<boolean>(true);
-  const bootstrapStartedRef = useRef<boolean>(false);
+  const authOperationIdRef = useRef<number>(0);
   const refreshTimerRef = useRef<NodeJS.Timeout | number | null>(null);
   const isRefreshingRef = useRef<boolean>(false);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
@@ -107,14 +107,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     isRefreshingRef.current = true;
+    const opId = ++authOperationIdRef.current;
 
     try {
       const refreshResponse = await refreshSession();
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || opId !== authOperationIdRef.current) return;
 
       scheduleProactiveRefresh(refreshResponse.expires_in);
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || opId !== authOperationIdRef.current) return;
 
       clearRefreshTimer();
       clearAccessToken();
@@ -169,15 +170,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback(
     async (email: string, password: string): Promise<void> => {
+      const opId = ++authOperationIdRef.current;
       clearRefreshTimer();
       setError(null);
 
       try {
         const loginResponse = await apiLogin({ email, password });
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || opId !== authOperationIdRef.current) return;
 
         const profile = await getMe();
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || opId !== authOperationIdRef.current) return;
 
         setUser(profile);
         setStatus('authenticated');
@@ -185,7 +187,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         scheduleProactiveRefresh(loginResponse.expires_in);
       } catch (err) {
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || opId !== authOperationIdRef.current) return;
 
         clearAccessToken();
         setUser(null);
@@ -201,6 +203,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async (): Promise<void> => {
+    authOperationIdRef.current += 1;
     clearRefreshTimer();
 
     // 1. Immediately clean up local authenticated UI state
@@ -229,20 +232,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [clearRefreshTimer]);
 
-  // Session bootstrap on mount
+  // Session bootstrap on mount (Strict-Mode-safe via effect cleanup + sharedRefreshPromise mutex)
   useEffect(() => {
-    if (bootstrapStartedRef.current) return;
-    bootstrapStartedRef.current = true;
-
+    const opId = ++authOperationIdRef.current;
     let isEffectActive = true;
 
     const bootstrap = async () => {
       try {
         const refreshResponse = await refreshSession();
-        if (!isEffectActive || !isMountedRef.current) return;
+        if (!isEffectActive || !isMountedRef.current || opId !== authOperationIdRef.current) {
+          return;
+        }
 
         const profile = await getMe();
-        if (!isEffectActive || !isMountedRef.current) return;
+        if (!isEffectActive || !isMountedRef.current || opId !== authOperationIdRef.current) {
+          return;
+        }
 
         setUser(profile);
         setStatus('authenticated');
@@ -250,7 +255,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         scheduleProactiveRefresh(refreshResponse.expires_in);
       } catch (err) {
-        if (!isEffectActive || !isMountedRef.current) return;
+        if (!isEffectActive || !isMountedRef.current || opId !== authOperationIdRef.current) {
+          return;
+        }
 
         clearRefreshTimer();
         clearAccessToken();
@@ -314,6 +321,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!isMountedRef.current) return;
 
         if (event.data?.type === 'LOGOUT') {
+          authOperationIdRef.current += 1;
           clearRefreshTimer();
           clearAccessToken();
           setUser(null);

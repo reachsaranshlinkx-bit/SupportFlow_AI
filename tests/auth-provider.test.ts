@@ -736,3 +736,196 @@ describe('3. AuthProvider Lifecycle & Session Management', () => {
     tab2.close();
   });
 });
+
+describe('4. React StrictMode Bootstrap & Concurrency', () => {
+  let activeRoot: Root | null = null;
+
+  beforeEach(() => {
+    clearAccessToken();
+    _resetRefreshMutexForTesting();
+    currentAuthValue = null;
+    mockDoc.cookie = '';
+    MockBroadcastChannel.channels.clear();
+  });
+
+  afterEach(() => {
+    if (activeRoot) {
+      act(() => {
+        activeRoot?.unmount();
+      });
+      activeRoot = null;
+    }
+    globalThis.fetch = originalFetch;
+    mockDoc.cookie = '';
+    MockBroadcastChannel.channels.clear();
+  });
+
+  function mountStrictAuthProvider(): { root: Root; container: MockElement } {
+    const container = mockDoc.createElement('div');
+    const root = createRoot(container as unknown as HTMLElement);
+    act(() => {
+      root.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(AuthProvider, null, React.createElement(TestConsumer))
+        )
+      );
+    });
+    return { root, container };
+  }
+
+  test('A. empty-cookie Incognito cold start under StrictMode settles to unauthenticated without network fetch', async () => {
+    mockDoc.cookie = '';
+    let fetchCount = 0;
+
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      return new Response('Unexpected fetch', { status: 500 });
+    }) as typeof fetch;
+
+    const { root } = mountStrictAuthProvider();
+    activeRoot = root;
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    assert.ok(currentAuthValue);
+    assert.equal(fetchCount, 0, 'Must not dispatch fetch when CSRF cookie is absent');
+    assert.equal(currentAuthValue.status, 'unauthenticated');
+    assert.equal(currentAuthValue.isLoading, false);
+    assert.equal(currentAuthValue.isAuthenticated, false);
+    assert.equal(currentAuthValue.user, null);
+    assert.equal(currentAuthValue.error, null);
+  });
+
+  test('B. valid session under StrictMode triggers exactly one refresh request and restores profile', async () => {
+    mockDoc.cookie = `${CSRF_COOKIE_NAME}=csrf_strict_valid; path=/`;
+    let refreshCount = 0;
+    let meCount = 0;
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const urlStr = url.toString();
+      if (urlStr.includes('/api/v1/auth/refresh')) {
+        refreshCount += 1;
+        return new Response(
+          JSON.stringify({
+            access_token: 'strict_mode_jwt',
+            token_type: 'Bearer',
+            expires_in: 900,
+            refresh_token: null,
+            csrf_token: 'csrf_strict_rotated',
+          } satisfies TokenRefreshResponse),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/api/v1/auth/me')) {
+        meCount += 1;
+        return new Response(JSON.stringify(mockUserProfile), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const { root } = mountStrictAuthProvider();
+    activeRoot = root;
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    assert.ok(currentAuthValue);
+    assert.equal(refreshCount, 1, 'Single-flight mutex must keep refresh request count at 1');
+    assert.equal(meCount, 1, 'Only active remounted effect may fetch profile');
+    assert.equal(currentAuthValue.status, 'authenticated');
+    assert.equal(currentAuthValue.isLoading, false);
+    assert.equal(currentAuthValue.isAuthenticated, true);
+    assert.equal(currentAuthValue.user?.email, mockUserProfile.email);
+    assert.equal(getAccessToken(), 'strict_mode_jwt');
+  });
+
+  test('C. invalid session (HTTP 401) under StrictMode settles to unauthenticated with isLoading=false', async () => {
+    mockDoc.cookie = `${CSRF_COOKIE_NAME}=csrf_strict_expired; path=/`;
+    let refreshCount = 0;
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const urlStr = url.toString();
+      if (urlStr.includes('/api/v1/auth/refresh')) {
+        refreshCount += 1;
+        return new Response(
+          JSON.stringify({ error: { message: 'Refresh token invalid' } }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const { root } = mountStrictAuthProvider();
+    activeRoot = root;
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    assert.ok(currentAuthValue);
+    assert.equal(refreshCount, 1);
+    assert.equal(currentAuthValue.status, 'unauthenticated');
+    assert.equal(currentAuthValue.isLoading, false);
+    assert.equal(currentAuthValue.isAuthenticated, false);
+    assert.equal(currentAuthValue.user, null);
+    assert.equal(currentAuthValue.error, null);
+  });
+
+  test('D. transient network failure under StrictMode preserves error state and supports retry', async () => {
+    mockDoc.cookie = `${CSRF_COOKIE_NAME}=csrf_strict_net; path=/`;
+    let shouldFail = true;
+    let refreshCount = 0;
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const urlStr = url.toString();
+      if (urlStr.includes('/api/v1/auth/refresh')) {
+        refreshCount += 1;
+        if (shouldFail) {
+          throw new Error('ECONNREFUSED backend offline');
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: 'recovered_jwt',
+            token_type: 'Bearer',
+            expires_in: 900,
+            refresh_token: null,
+            csrf_token: 'csrf_recovered',
+          } satisfies TokenRefreshResponse),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const { root } = mountStrictAuthProvider();
+    activeRoot = root;
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    assert.ok(currentAuthValue);
+    assert.equal(refreshCount, 1);
+    assert.equal(currentAuthValue.status, 'error');
+    assert.equal(currentAuthValue.isLoading, false);
+    assert.equal(currentAuthValue.isAuthenticated, false);
+    assert.match(currentAuthValue.error || '', /ECONNREFUSED/);
+
+    // Retry once backend recovers
+    shouldFail = false;
+    await act(async () => {
+      await currentAuthValue?.refresh();
+    });
+
+    assert.equal(refreshCount, 2);
+    assert.equal(getAccessToken(), 'recovered_jwt');
+  });
+});
