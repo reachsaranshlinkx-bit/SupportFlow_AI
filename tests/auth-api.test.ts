@@ -25,6 +25,7 @@ import {
 import {
   ApiError,
   apiClient,
+  getApiBaseUrl,
   _resetRefreshMutexForTesting,
 } from '../lib/api/client';
 import { getMe, login, logout, refreshSession } from '../lib/api/auth';
@@ -232,6 +233,25 @@ describe('3. API Client Headers & Credentials', () => {
 
     assert.ok(capturedHeaders);
     assert.equal(capturedHeaders.get('X-CSRF-Token'), 'csrf_header_test');
+  });
+
+  test('getApiBaseUrl() returns configured NEXT_PUBLIC_API_URL or defaults to port 8001', () => {
+    const originalEnv = process.env.NEXT_PUBLIC_API_URL;
+    try {
+      delete process.env.NEXT_PUBLIC_API_URL;
+      assert.equal(getApiBaseUrl(), 'http://localhost:8001');
+
+      process.env.NEXT_PUBLIC_API_URL = '   ';
+      assert.equal(getApiBaseUrl(), 'http://localhost:8001');
+
+      process.env.NEXT_PUBLIC_API_URL = 'http://localhost:8001/';
+      assert.equal(getApiBaseUrl(), 'http://localhost:8001');
+
+      process.env.NEXT_PUBLIC_API_URL = 'https://api.supportflow.ai///';
+      assert.equal(getApiBaseUrl(), 'https://api.supportflow.ai');
+    } finally {
+      process.env.NEXT_PUBLIC_API_URL = originalEnv;
+    }
   });
 });
 
