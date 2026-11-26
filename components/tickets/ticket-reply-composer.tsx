@@ -39,7 +39,7 @@ export function TicketReplyComposer({
 
   // Handle "Use AI Draft" interaction
   const handleApplyAiDraft = React.useCallback(() => {
-    const draft = ticket.aiInvestigation.suggestedDraftReply;
+    const draft = ticket.aiInvestigation?.suggestedDraftReply;
     if (draft) {
       setContent(draft);
       setMode('public');
@@ -50,7 +50,7 @@ export function TicketReplyComposer({
         setFeedbackMessage(null);
       }, 3000);
     }
-  }, [ticket.aiInvestigation.suggestedDraftReply]);
+  }, [ticket.aiInvestigation?.suggestedDraftReply]);
 
   // Handle send submission
   const handleSend = () => {
@@ -122,7 +122,7 @@ export function TicketReplyComposer({
         </div>
 
         {/* AI Draft Quick Button */}
-        {!isInternal && (
+        {!isInternal && !!ticket.aiInvestigation?.suggestedDraftReply && (
           <Button
             type="button"
             variant="outline"

@@ -62,7 +62,7 @@ export function TicketQueueItem({
   const customerName = isDetail ? ticket.customer.name : ticket.customerName;
   const customerAvatar = isDetail ? ticket.customer.avatar : ticket.customerAvatar;
   const requiresApproval = isDetail
-    ? ticket.aiInvestigation.proposedAction.requiresSupervisorApproval
+    ? ticket.aiInvestigation?.proposedAction.requiresSupervisorApproval ?? false
     : ticket.requiresApproval;
   const orderNumber = isDetail ? ticket.order?.orderNumber : ticket.orderNumber;
 

@@ -48,7 +48,7 @@ export function TicketQueuePanel({
       if (activeFilter === 'urgent' && ticket.priority !== 'urgent') return false;
       if (
         activeFilter === 'approval_required' &&
-        !ticket.aiInvestigation.proposedAction.requiresSupervisorApproval
+        !ticket.aiInvestigation?.proposedAction.requiresSupervisorApproval
       ) {
         return false;
       }

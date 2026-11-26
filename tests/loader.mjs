@@ -39,7 +39,11 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
-  if (url.endsWith('.tsx')) {
+  if (
+    (url.endsWith('.tsx') || url.endsWith('.ts')) &&
+    !url.endsWith('.d.ts') &&
+    !url.includes('node_modules')
+  ) {
     const filePath = fileURLToPath(url);
     const content = await readFile(filePath, 'utf-8');
     const transpiled = ts.transpileModule(content, {

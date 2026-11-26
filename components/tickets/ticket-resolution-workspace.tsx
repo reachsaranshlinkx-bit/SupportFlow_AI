@@ -337,7 +337,7 @@ export function TicketResolutionWorkspace({
                 // Update proposed action state to approved in local session
                 setTicketsState((prev) =>
                   prev.map((t) =>
-                    t.id === activeTicket.id
+                    t.id === activeTicket.id && t.aiInvestigation
                       ? {
                           ...t,
                           aiInvestigation: {

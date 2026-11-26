@@ -186,7 +186,7 @@ export function KnowledgeArticleDetail({
 
               <div className="space-y-2.5 pt-1">
                 {citingTickets.map((ticket) => {
-                  const citation = ticket.aiInvestigation.citations.find(
+                  const citation = ticket.aiInvestigation?.citations.find(
                     (c: PolicyCitation) => c.articleId.toLowerCase() === document.id.toLowerCase()
                   );
 
