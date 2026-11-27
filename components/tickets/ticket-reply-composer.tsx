@@ -9,6 +9,8 @@ import {
   Trash2,
   CheckCircle2,
   FileCheck,
+  AlertCircle,
+  Loader2,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -16,26 +18,31 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { SupportTicketDetail } from '@/lib/demo/types';
 
-interface TicketReplyComposerProps {
+export interface TicketReplyComposerProps {
   ticket: SupportTicketDetail;
-  onSendReply?: (content: string, visibility: 'public' | 'internal') => void;
+  onSendReply?: (content: string, visibility: 'public' | 'internal') => Promise<void> | void;
+  isSending?: boolean;
   className?: string;
 }
 
 export function TicketReplyComposer({
   ticket,
   onSendReply,
+  isSending = false,
   className,
 }: TicketReplyComposerProps) {
   const [mode, setMode] = React.useState<'public' | 'internal'>('public');
   const [content, setContent] = React.useState('');
   const [aiDraftApplied, setAiDraftApplied] = React.useState(false);
   const [feedbackMessage, setFeedbackMessage] = React.useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = React.useState(false);
+  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
 
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
 
   const MAX_CHAR_COUNT = 2000;
   const isInternal = mode === 'internal';
+  const isSendingActive = isSubmitting || isSending;
 
   // Handle "Use AI Draft" interaction
   const handleApplyAiDraft = React.useCallback(() => {
@@ -52,25 +59,37 @@ export function TicketReplyComposer({
     }
   }, [ticket.aiInvestigation?.suggestedDraftReply]);
 
-  // Handle send submission
-  const handleSend = () => {
-    if (!content.trim()) return;
+  // Handle send submission with draft preservation on error
+  const handleSend = async () => {
+    const trimmed = content.trim();
+    if (!trimmed || isSendingActive) return;
 
-    if (onSendReply) {
-      onSendReply(content.trim(), mode);
+    setIsSubmitting(true);
+    setErrorMessage(null);
+
+    try {
+      if (onSendReply) {
+        await onSendReply(trimmed, mode);
+      }
+
+      setFeedbackMessage(
+        isInternal
+          ? 'Internal staff note recorded.'
+          : 'Customer reply recorded.'
+      );
+      setContent('');
+      setAiDraftApplied(false);
+
+      setTimeout(() => {
+        setFeedbackMessage(null);
+      }, 4000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send message. Please try again.';
+      setErrorMessage(msg);
+      // NOTE: User's draft is preserved in `content`!
+    } finally {
+      setIsSubmitting(false);
     }
-
-    setFeedbackMessage(
-      isInternal
-        ? 'Internal note recorded in demo session.'
-        : 'Customer reply recorded in demo session.'
-    );
-    setContent('');
-    setAiDraftApplied(false);
-
-    setTimeout(() => {
-      setFeedbackMessage(null);
-    }, 4000);
   };
 
   // Keyboard shortcut: Ctrl/Cmd + Enter to send
@@ -160,6 +179,23 @@ export function TicketReplyComposer({
         </div>
       )}
 
+      {/* Error feedback banner preserving draft */}
+      {errorMessage && (
+        <div className="flex items-center justify-between px-3.5 py-1.5 bg-destructive/10 border-b border-destructive/20 text-[11px] text-destructive">
+          <div className="flex items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>{errorMessage} (your draft has been preserved)</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="text-destructive font-semibold hover:underline text-[10px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Composer Textarea */}
       <div className="p-3">
         <Textarea
@@ -239,7 +275,7 @@ export function TicketReplyComposer({
           <Button
             type="button"
             size="sm"
-            disabled={!content.trim()}
+            disabled={!content.trim() || isSendingActive}
             onClick={handleSend}
             className={cn(
               'h-8 px-3 text-xs gap-1.5 font-medium',
@@ -248,8 +284,17 @@ export function TicketReplyComposer({
                 : 'bg-primary text-primary-foreground hover:bg-primary/90'
             )}
           >
-            <Send className="h-3 w-3" />
-            {isInternal ? 'Save Internal Note' : 'Send Reply (Demo)'}
+            {isSendingActive ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{isInternal ? 'Saving Note...' : 'Sending Reply...'}</span>
+              </>
+            ) : (
+              <>
+                <Send className="h-3 w-3" />
+                <span>{isInternal ? 'Save Internal Note' : 'Send Customer Reply'}</span>
+              </>
+            )}
           </Button>
         </div>
       </div>
