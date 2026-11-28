@@ -6,6 +6,7 @@ import {
   PanelRightClose,
   Inbox,
   Sparkles,
+  AlertCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -13,6 +14,7 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { SupportTicketDetail, TicketStatus, TicketPriority } from '@/lib/demo/types';
 import { DEMO_TICKETS } from '@/lib/demo/ecommerce-fixtures';
+import { useAuth } from '@/lib/auth';
 import { useTickets } from '@/hooks/use-tickets';
 import { TicketQueuePanel } from './ticket-queue-panel';
 import { ConversationTimelinePanel } from './conversation-timeline-panel';
@@ -129,6 +131,7 @@ function TicketResolutionWorkspaceLive({
     isUpdating,
     isSendingMessage,
     error,
+    detailErrorStatus,
     refetch,
     selectTicket,
     updateStatus,
@@ -169,7 +172,7 @@ function TicketResolutionWorkspaceLive({
 
   // Handle ticket selection with mobile tab switch and URL sync
   const handleSelectTicket = React.useCallback(
-    (id: string) => {
+    (id: string, skipHistory = false) => {
       let targetUuid = id;
       if (!UUID_REGEX.test(id)) {
         const found = tickets.find(
@@ -185,9 +188,9 @@ function TicketResolutionWorkspaceLive({
 
       if (onTicketSelect) {
         onTicketSelect(targetUuid);
-      } else if (typeof window !== 'undefined') {
-        const targetPath = `/tickets?ticket=${targetUuid}`;
-        if (window.location.pathname + window.location.search !== targetPath) {
+      } else if (!skipHistory && typeof window !== 'undefined') {
+        const targetPath = `/tickets/${targetUuid}`;
+        if (window.location.pathname !== targetPath) {
           window.history.pushState({ ticketId: targetUuid }, '', targetPath);
         }
       }
@@ -200,21 +203,52 @@ function TicketResolutionWorkspaceLive({
     const handlePopState = (event: PopStateEvent) => {
       if (typeof window === 'undefined') return;
 
+      // If state contains ticketId, use it (skip history push)
       if (event.state && typeof event.state.ticketId === 'string') {
-        void handleSelectTicket(event.state.ticketId);
+        void handleSelectTicket(event.state.ticketId, true);
         return;
       }
 
+      // Parse pathname for canonical /tickets/<uuid>
+      const pathParts = window.location.pathname.split('/').filter(Boolean);
+      const ticketsIdx = pathParts.indexOf('tickets');
+      if (ticketsIdx !== -1 && pathParts[ticketsIdx + 1]) {
+        const possibleUuid = pathParts[ticketsIdx + 1];
+        if (UUID_REGEX.test(possibleUuid)) {
+          void handleSelectTicket(possibleUuid, true);
+          return;
+        }
+      }
+
+      // Fallback to query param
       const urlParams = new URLSearchParams(window.location.search);
       const queryTicket = urlParams.get('ticket');
       if (queryTicket) {
-        void handleSelectTicket(queryTicket);
+        void handleSelectTicket(queryTicket, true);
+        return;
       }
+
+      // No ticket in URL – clear selection
+      void selectTicket(null);
+      setMobileTab('queue');
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [handleSelectTicket]);
+  }, [handleSelectTicket, selectTicket]);
+
+  // Reset URL on workspace change
+  const { activeWorkspace } = useAuth();
+  const prevWorkspaceRef = React.useRef(activeWorkspace?.workspace_id ?? null);
+  React.useEffect(() => {
+    const currentId = activeWorkspace?.workspace_id ?? null;
+    if (prevWorkspaceRef.current !== currentId) {
+      prevWorkspaceRef.current = currentId;
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/tickets');
+      }
+    }
+  }, [activeWorkspace?.workspace_id]);
 
   // Keyboard navigation shortcuts: J/K for queue, [/] for panels
   React.useEffect(() => {
@@ -273,7 +307,6 @@ function TicketResolutionWorkspaceLive({
             Connected to workspace queue
           </span>
         </div>
-
         {/* Desktop Panel Toggles & Shortcut Hints */}
         <div className="hidden lg:flex items-center gap-3 text-[11px] text-muted-foreground">
           <span className="font-mono text-[10px]">
@@ -383,6 +416,31 @@ function TicketResolutionWorkspaceLive({
               isSendingMessage={isSendingMessage}
               isUpdating={isUpdating}
             />
+          ) : error && (detailErrorStatus === 403 || detailErrorStatus === 404) ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-muted-foreground">
+              <AlertCircle className="h-12 w-12 mb-4 text-muted-foreground/60" />
+              <p className="text-lg font-medium mb-2">
+                {detailErrorStatus === 404 ? 'Ticket not found or no longer available.' : 'Access denied to this ticket.'}
+              </p>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  void selectTicket(null);
+                  setMobileTab('queue');
+
+                  if (typeof window !== 'undefined') {
+                    window.history.replaceState({}, '', '/tickets');
+                  }
+                }}
+              >
+                Return to inbox
+              </Button>
+              {detailErrorStatus === 404 && (
+                <Button className="ml-2" onClick={() => refetch()}>
+                  Retry
+                </Button>
+              )}
+            </div>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-muted-foreground">
               <Inbox className="h-10 w-10 text-muted-foreground/40 mb-3" />
@@ -541,10 +599,10 @@ function TicketResolutionWorkspaceDemo({
       prev.map((t) =>
         t.id === activeTicket.id
           ? {
-              ...t,
-              messages: [...t.messages, newMessage],
-              updatedAt: new Date().toISOString(),
-            }
+            ...t,
+            messages: [...t.messages, newMessage],
+            updatedAt: new Date().toISOString(),
+          }
           : t
       )
     );
@@ -734,15 +792,15 @@ function TicketResolutionWorkspaceDemo({
                   prev.map((t) =>
                     t.id === activeTicket.id && t.aiInvestigation
                       ? {
-                          ...t,
-                          aiInvestigation: {
-                            ...t.aiInvestigation,
-                            proposedAction: {
-                              ...t.aiInvestigation.proposedAction,
-                              status: 'approved',
-                            },
+                        ...t,
+                        aiInvestigation: {
+                          ...t.aiInvestigation,
+                          proposedAction: {
+                            ...t.aiInvestigation.proposedAction,
+                            status: 'approved',
                           },
-                        }
+                        },
+                      }
                       : t
                   )
                 );

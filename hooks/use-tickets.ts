@@ -11,12 +11,14 @@ import { ApiError } from '../lib/api/client';
 import {
   createTicketMessage,
   getTicket,
+  getTicketMessages,
   listTickets,
   updateTicket,
 } from '../lib/api/tickets';
 import { useAuth } from '../lib/auth/use-auth';
 import type {
   SupportTicketDetail,
+  TicketMessage,
   TicketPriority,
   TicketStatus,
 } from '../lib/demo/types';
@@ -48,6 +50,8 @@ export interface UseTicketsState {
   isSendingMessage: boolean;
   /** Error message describing the most recent operation failure, or null */
   error: string | null;
+  /** HTTP status code for detail fetch errors (e.g., 403, 404) */
+  detailErrorStatus: number | null;
   /** Re-fetches the ticket queue and the currently selected ticket detail */
   refetch: () => Promise<void>;
   /** Selects a ticket by its UUID and loads its full conversation thread */
@@ -58,6 +62,7 @@ export interface UseTicketsState {
   updatePriority: (priority: TicketPriority) => Promise<void>;
   /** Submits a public customer reply or internal staff note to the selected ticket */
   sendReply: (content: string, visibility: 'public' | 'internal') => Promise<void>;
+
 }
 
 /**
@@ -90,6 +95,7 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
   const [isUpdating, setIsUpdating] = useState<boolean>(false);
   const [isSendingMessage, setIsSendingMessage] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [detailErrorStatus, setDetailErrorStatus] = useState<number | null>(null);
 
   // Lifecycle & concurrency request counters
   const isMountedRef = useRef<boolean>(true);
@@ -121,8 +127,8 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
   const isLoading = isAuthLoading
     ? true
     : !isAuthenticated || !activeWorkspaceId
-    ? false
-    : isQueueLoading;
+      ? false
+      : isQueueLoading;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -148,6 +154,50 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
   /**
    * Fetches ticket detail by UUID for the given workspace.
    */
+  // Helper to fetch all messages for a ticket with pagination, respecting request guards
+  const fetchAllMessages = useCallback(
+    async (
+      wsId: string,
+      ticketId: string,
+      requestId: number
+    ): Promise<TicketMessage[]> => {
+      const limit = 100;
+      let offset = 0;
+      const seen = new Map<string, TicketMessage>(); // deduplicate by message id
+      while (true) {
+        const resp = await getTicketMessages(wsId, ticketId, { limit, offset });
+        if (
+          !isMountedRef.current ||
+          requestId !== detailRequestIdRef.current ||
+          wsId !== activeWorkspaceIdRef.current
+        ) {
+          return [];
+        }
+        if (!resp.items || resp.items.length === 0) {
+          break;
+        }
+        for (const rawMsg of resp.items) {
+          const id = rawMsg.id;
+          if (!seen.has(id)) {
+            seen.set(id, adaptTicketMessageResponse(rawMsg));
+          }
+        }
+        const fetchedCount = offset + resp.items.length;
+        if (resp.total != null && fetchedCount >= resp.total) {
+          break;
+        }
+        if (resp.items.length < limit) {
+          break;
+        }
+        offset += resp.items.length;
+      }
+      return Array.from(seen.values()).sort(
+        (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+      );
+    },
+    []
+  );
+
   const fetchDetail = useCallback(
     async (
       wsId: string,
@@ -157,12 +207,15 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
       const requestId = specificReqId ?? ++detailRequestIdRef.current;
       setIsLoadingDetail(true);
       setError(null);
+      setDetailErrorStatus(null);
 
       // Clear previous detail to prevent displaying stale ticket data
       setSelectedTicket(null);
 
       try {
         const detail = await getTicket(wsId, ticketId);
+        // After fetching ticket detail, also fetch all its messages (paginated)
+        const allMessages = await fetchAllMessages(wsId, ticketId, requestId);
 
         if (
           !isMountedRef.current ||
@@ -173,6 +226,7 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
         }
 
         const adapted = adaptTicketDetailResponse(detail);
+        adapted.messages = allMessages;
         setSelectedTicket(adapted);
         setIsLoadingDetail(false);
       } catch (err: unknown) {
@@ -188,15 +242,17 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           err instanceof ApiError
             ? err.message
             : err instanceof Error
-            ? err.message
-            : 'Failed to fetch ticket detail';
+              ? err.message
+              : 'Failed to fetch ticket detail';
 
         setSelectedTicket(null);
+        const status = err instanceof ApiError ? err.status : null;
+        setDetailErrorStatus(status);
         setError(message);
         setIsLoadingDetail(false);
       }
     },
-    []
+    [fetchAllMessages]
   );
 
   /**
@@ -251,8 +307,8 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           err instanceof ApiError
             ? err.message
             : err instanceof Error
-            ? err.message
-            : 'Failed to fetch tickets';
+              ? err.message
+              : 'Failed to fetch tickets';
 
         setTickets([]);
         setError(message);
@@ -261,7 +317,6 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
     },
     [fetchDetail]
   );
-
   /**
    * Selects a ticket by its UUID.
    * Invalidates any in-flight detail requests immediately.
@@ -274,6 +329,7 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
       setSelectedTicketId(ticketId);
       setSelectedTicket(null);
       setError(null);
+      setDetailErrorStatus(null);
 
       if (!ticketId || !activeWorkspaceIdRef.current) {
         setIsLoadingDetail(false);
@@ -363,10 +419,10 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           prev.map((t) =>
             t.id === targetTicketId
               ? {
-                  ...adaptedTicket,
-                  messages: t.messages,
-                  aiInvestigation: t.aiInvestigation,
-                }
+                ...adaptedTicket,
+                messages: t.messages,
+                aiInvestigation: t.aiInvestigation,
+              }
               : t
           )
         );
@@ -379,10 +435,10 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           prev.map((t) =>
             t.id === targetTicketId
               ? {
-                  ...t,
-                  status: previousStatus,
-                  updatedAt: previousUpdatedAt ?? t.updatedAt,
-                }
+                ...t,
+                status: previousStatus,
+                updatedAt: previousUpdatedAt ?? t.updatedAt,
+              }
               : t
           )
         );
@@ -400,8 +456,8 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           err instanceof ApiError
             ? err.message
             : err instanceof Error
-            ? err.message
-            : 'Failed to update ticket status';
+              ? err.message
+              : 'Failed to update ticket status';
 
         setError(message);
         throw err;
@@ -493,10 +549,10 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           prev.map((t) =>
             t.id === targetTicketId
               ? {
-                  ...adaptedTicket,
-                  messages: t.messages,
-                  aiInvestigation: t.aiInvestigation,
-                }
+                ...adaptedTicket,
+                messages: t.messages,
+                aiInvestigation: t.aiInvestigation,
+              }
               : t
           )
         );
@@ -509,10 +565,10 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           prev.map((t) =>
             t.id === targetTicketId
               ? {
-                  ...t,
-                  priority: previousPriority,
-                  updatedAt: previousUpdatedAt ?? t.updatedAt,
-                }
+                ...t,
+                priority: previousPriority,
+                updatedAt: previousUpdatedAt ?? t.updatedAt,
+              }
               : t
           )
         );
@@ -530,8 +586,8 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           err instanceof ApiError
             ? err.message
             : err instanceof Error
-            ? err.message
-            : 'Failed to update ticket priority';
+              ? err.message
+              : 'Failed to update ticket priority';
 
         setError(message);
         throw err;
@@ -623,8 +679,8 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           err instanceof ApiError
             ? err.message
             : err instanceof Error
-            ? err.message
-            : 'Failed to send message';
+              ? err.message
+              : 'Failed to send message';
 
         setError(message);
         throw err;
@@ -709,8 +765,8 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
           err instanceof ApiError
             ? err.message
             : err instanceof Error
-            ? err.message
-            : 'Failed to fetch tickets';
+              ? err.message
+              : 'Failed to fetch tickets';
 
         setTickets([]);
         setError(message);
@@ -740,6 +796,7 @@ export function useTickets(options?: UseTicketsOptions): UseTicketsState {
     isUpdating,
     isSendingMessage,
     error,
+    detailErrorStatus,
     refetch,
     selectTicket,
     updateStatus,

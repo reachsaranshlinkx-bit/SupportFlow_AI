@@ -129,11 +129,11 @@ export class MockElement {
   hasPointerCapture(): boolean {
     return false;
   }
-  setPointerCapture(): void {}
-  releasePointerCapture(): void {}
-  scrollIntoView(): void {}
-  focus(): void {}
-  blur(): void {}
+  setPointerCapture(): void { }
+  releasePointerCapture(): void { }
+  scrollIntoView(): void { }
+  focus(): void { }
+  blur(): void { }
 
   click(): void {
     this.dispatchEvent(new Event('click', { bubbles: true }));
@@ -357,8 +357,8 @@ export class MockDocument {
 
   createRange() {
     return {
-      setStart(): void {},
-      setEnd(): void {},
+      setStart(): void { },
+      setEnd(): void { },
       commonAncestorContainer: this.body,
       getBoundingClientRect() {
         return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };
@@ -371,8 +371,8 @@ export class MockDocument {
 
   getSelection() {
     return {
-      removeAllRanges(): void {},
-      addRange(): void {},
+      removeAllRanges(): void { },
+      addRange(): void { },
     };
   }
 
@@ -403,9 +403,9 @@ export const mockDoc = new MockDocument();
 (globalThis as unknown as { Element: unknown }).Element = MockElement;
 (globalThis as unknown as { HTMLElement: unknown }).HTMLElement = MockElement;
 (globalThis as unknown as { Node: unknown }).Node = MockElement;
-(globalThis as unknown as { HTMLIFrameElement: unknown }).HTMLIFrameElement = class extends MockElement {};
-(globalThis as unknown as { HTMLTextAreaElement: unknown }).HTMLTextAreaElement = class extends MockElement {};
-(globalThis as unknown as { HTMLInputElement: unknown }).HTMLInputElement = class extends MockElement {};
+(globalThis as unknown as { HTMLIFrameElement: unknown }).HTMLIFrameElement = class extends MockElement { };
+(globalThis as unknown as { HTMLTextAreaElement: unknown }).HTMLTextAreaElement = class extends MockElement { };
+(globalThis as unknown as { HTMLInputElement: unknown }).HTMLInputElement = class extends MockElement { };
 (globalThis as unknown as { PointerEvent: unknown }).PointerEvent = class PointerEvent extends Event {
   button = 0;
   ctrlKey = false;
@@ -419,22 +419,34 @@ export const mockDoc = new MockDocument();
   clearTimeout(id as NodeJS.Timeout);
 
 (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
+  observe(): void { }
+  unobserve(): void { }
+  disconnect(): void { }
 };
 
 (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = class {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
+  observe(): void { }
+  unobserve(): void { }
+  disconnect(): void { }
 };
 
 const mockWinListeners = new Map<string, Set<(e: Event) => void>>();
+const mockHistory = {
+  state: null as unknown,
+
+  pushState(data: unknown): void {
+    this.state = data;
+  },
+
+  replaceState(data: unknown): void {
+    this.state = data;
+  },
+};
 const g = globalThis as unknown as {
   document: unknown;
   window: unknown;
   self: unknown;
+  history: unknown;
   getComputedStyle: (el: MockElement) => MockCSSStyleDeclaration;
   addEventListener: (type: string, listener: (e: Event) => void) => void;
   removeEventListener: (type: string, listener: (e: Event) => void) => void;
@@ -461,6 +473,7 @@ g.dispatchEvent = (event: Event) => {
 g.document = mockDoc;
 g.window = globalThis;
 g.self = globalThis;
+g.history = mockHistory;
 g.getComputedStyle = (el: MockElement) => el.style;
 
 /**

@@ -23,6 +23,9 @@
  * 17. Internal note submission.
  * 18. Failed message submission.
  * 19. Live ticket AI investigation remains strictly null.
+ * 20. Multi-page message pagination across 3 pages (205 messages).
+ * 21. Failure on later message pagination page.
+ * 22. Ticket switch during message pagination.
  */
 
 import { test, describe, beforeEach, afterEach } from 'node:test';
@@ -307,6 +310,26 @@ function createMockAuth(overrides?: Partial<AuthContextValue>): AuthContextValue
 }
 
 // ---------------------------------------------------------------------------
+// Deferred Promise Helper
+// ---------------------------------------------------------------------------
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+// ---------------------------------------------------------------------------
 // Test Consumer Harness
 // ---------------------------------------------------------------------------
 
@@ -423,6 +446,28 @@ describe('SupportFlow AI — useTickets Hook Suite', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
+      }
+
+      if (url.includes('/messages') && method === 'GET') {
+        const urlObj = new URL(url, 'http://localhost');
+        const limitParam = urlObj.searchParams.get('limit');
+        const limit = limitParam !== null && !isNaN(Number(limitParam)) ? Number(limitParam) : 50;
+        const offsetParam = urlObj.searchParams.get('offset');
+        const offset = offsetParam !== null && !isNaN(Number(offsetParam)) ? Number(offsetParam) : 0;
+        const allMessages = url.includes(TICKET_1_ID) ? sampleTicketDetail1.messages : [];
+        const items = allMessages.slice(offset, offset + limit);
+        return new Response(
+          JSON.stringify({
+            items,
+            total: allMessages.length,
+            limit,
+            offset,
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
 
       if (url.includes(`/tickets/${TICKET_1_ID}`) && method === 'PATCH') {
@@ -1061,27 +1106,367 @@ describe('SupportFlow AI — useTickets Hook Suite', () => {
 
     unmount();
   });
+
+  // 20. Successful 205-message pagination across 3 pages
+  test('20. successfully paginates complete conversation across multiple pages (205 messages)', async () => {
+    const totalMessages = 205;
+    const baseTime = new Date('2026-11-20T10:00:00Z').getTime();
+    const fakeMessages: TicketMessageResponse[] = Array.from({ length: totalMessages }, (_, i) => ({
+      id: `msg-paginated-${String(i).padStart(4, '0')}`,
+      ticket_id: TICKET_1_ID,
+      author_type: (i % 2 === 0 ? 'customer' : 'agent') as 'customer' | 'agent',
+      author_name: i % 2 === 0 ? 'Jane Doe' : 'Alex Rivera',
+      author_avatar: null,
+      visibility: 'public' as const,
+      content: `Message body ${i + 1}`,
+      created_at: new Date(baseTime + i * 60_000).toISOString(),
+    }));
+
+    const messageGetCalls: Array<{ url: string; limit: number; offset: number }> = [];
+
+    customFetchHandler = (url, init) => {
+      const method = init?.method ?? 'GET';
+
+      if (url.includes('/messages') && method === 'GET') {
+        const urlObj = new URL(url, 'http://localhost');
+        const limit = Number(urlObj.searchParams.get('limit')) || 100;
+        const offset = Number(urlObj.searchParams.get('offset')) || 0;
+        messageGetCalls.push({ url, limit, offset });
+
+        const items = fakeMessages.slice(offset, offset + limit);
+        return new Response(
+          JSON.stringify({
+            items,
+            total: totalMessages,
+            limit,
+            offset,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes(`/tickets/${TICKET_1_ID}`) && method === 'GET') {
+        return new Response(JSON.stringify(sampleTicketDetail1), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.includes('/tickets') && method === 'GET') {
+        return new Response(
+          JSON.stringify({ items: [sampleTicket1, sampleTicket2], total: 2, limit: 50, offset: 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+    };
+
+    const auth = createMockAuth();
+    const { unmount } = mountHook(auth);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    await act(async () => {
+      await latestState!.selectTicket(TICKET_1_ID);
+    });
+
+    assert.ok(latestState);
+    assert.equal(latestState.selectedTicketId, TICKET_1_ID);
+    assert.ok(latestState.selectedTicket);
+
+    // Exactly three GET message requests
+    assert.equal(messageGetCalls.length, 3);
+
+    // limit=100 and offsets are 0, 100, 200
+    assert.equal(messageGetCalls[0].limit, 100);
+    assert.equal(messageGetCalls[0].offset, 0);
+    assert.equal(messageGetCalls[1].limit, 100);
+    assert.equal(messageGetCalls[1].offset, 100);
+    assert.equal(messageGetCalls[2].limit, 100);
+    assert.equal(messageGetCalls[2].offset, 200);
+
+    // Final selected ticket has 205 messages
+    assert.equal(latestState.selectedTicket.messages.length, 205);
+
+    // IDs are unique
+    const messageIds = latestState.selectedTicket.messages.map((m) => m.id);
+    const uniqueIds = new Set(messageIds);
+    assert.equal(uniqueIds.size, 205);
+
+    // Messages remain oldest-to-newest
+    for (let i = 0; i < latestState.selectedTicket.messages.length - 1; i++) {
+      const currentTs = new Date(latestState.selectedTicket.messages[i].timestamp).getTime();
+      const nextTs = new Date(latestState.selectedTicket.messages[i + 1].timestamp).getTime();
+      assert.ok(
+        currentTs <= nextTs,
+        `Message ${i} (${currentTs}) should be older than or equal to message ${i + 1} (${nextTs})`
+      );
+    }
+    assert.equal(latestState.selectedTicket.messages[0].id, fakeMessages[0].id);
+    assert.equal(latestState.selectedTicket.messages[204].id, fakeMessages[204].id);
+
+    unmount();
+  });
+
+  // 21. Failure on a later page
+  test('21. handles pagination failure on later page by exposing error and avoiding partial conversation', async () => {
+    const fakeMessages: TicketMessageResponse[] = Array.from({ length: 205 }, (_, i) => ({
+      id: `msg-fail-${String(i).padStart(4, '0')}`,
+      ticket_id: TICKET_1_ID,
+      author_type: 'customer',
+      author_name: 'Jane Doe',
+      author_avatar: null,
+      visibility: 'public',
+      content: `Message ${i + 1}`,
+      created_at: new Date(Date.now() + i * 1000).toISOString(),
+    }));
+
+    const messageGetCalls: Array<{ url: string; limit: number; offset: number }> = [];
+
+    customFetchHandler = (url, init) => {
+      const method = init?.method ?? 'GET';
+
+      if (url.includes('/messages') && method === 'GET') {
+        const urlObj = new URL(url, 'http://localhost');
+        const limit = Number(urlObj.searchParams.get('limit')) || 100;
+        const offset = Number(urlObj.searchParams.get('offset')) || 0;
+        messageGetCalls.push({ url, limit, offset });
+
+        if (offset === 0) {
+          // Page 1 succeeds with 100 messages
+          return new Response(
+            JSON.stringify({
+              items: fakeMessages.slice(0, 100),
+              total: 205,
+              limit: 100,
+              offset: 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        // Page 2 fails with an HTTP 500 error
+        return new Response(
+          JSON.stringify({ detail: 'Failed to retrieve conversation messages on page 2' }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes(`/tickets/${TICKET_1_ID}`) && method === 'GET') {
+        return new Response(JSON.stringify(sampleTicketDetail1), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.includes('/tickets') && method === 'GET') {
+        return new Response(
+          JSON.stringify({ items: [sampleTicket1, sampleTicket2], total: 2, limit: 50, offset: 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+    };
+
+    const auth = createMockAuth();
+    const { unmount } = mountHook(auth);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    await act(async () => {
+      await latestState!.selectTicket(TICKET_1_ID);
+    });
+
+    assert.ok(latestState);
+    assert.equal(latestState.selectedTicketId, TICKET_1_ID);
+
+    // Did not continue requesting page 3 (offset=200)
+    assert.equal(messageGetCalls.length, 2);
+    assert.equal(messageGetCalls[0].offset, 0);
+    assert.equal(messageGetCalls[1].offset, 100);
+
+    // Follows existing error-handling contract:
+    // Exposes appropriate error message and status code
+    assert.equal(latestState.error, 'Failed to retrieve conversation messages on page 2');
+    assert.equal(latestState.detailErrorStatus, 500);
+    assert.equal(latestState.isLoadingDetail, false);
+
+    // Does NOT silently report a complete (or partial) conversation
+    assert.equal(latestState.selectedTicket, null);
+
+    unmount();
+  });
+
+  // 22. Ticket switch during pagination
+  test('22. switching tickets during pagination prevents delayed pages from overwriting new ticket conversation', async () => {
+    const page2Deferred = createDeferred<Response>();
+
+    const ticketBMessages: TicketMessageResponse[] = [
+      {
+        id: 'msg-b-001',
+        ticket_id: TICKET_2_ID,
+        author_type: 'customer',
+        author_name: 'Jane Doe',
+        author_avatar: null,
+        visibility: 'public',
+        content: 'Question about my bill',
+        created_at: '2026-11-26T10:05:00Z',
+      },
+      {
+        id: 'msg-b-002',
+        ticket_id: TICKET_2_ID,
+        author_type: 'agent',
+        author_name: 'Support Agent',
+        author_avatar: null,
+        visibility: 'public',
+        content: 'Checking on that for you',
+        created_at: '2026-11-26T10:10:00Z',
+      },
+    ];
+
+    const fakeAMessages: TicketMessageResponse[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `msg-a-${String(i).padStart(4, '0')}`,
+      ticket_id: TICKET_1_ID,
+      author_type: 'customer',
+      author_name: 'Jane Doe',
+      author_avatar: null,
+      visibility: 'public',
+      content: `Ticket A message ${i + 1}`,
+      created_at: new Date(Date.now() + i * 1000).toISOString(),
+    }));
+
+    customFetchHandler = (url, init) => {
+      const method = init?.method ?? 'GET';
+
+      if (url.includes(`/tickets/${TICKET_1_ID}/messages`) && method === 'GET') {
+        const urlObj = new URL(url, 'http://localhost');
+        const offset = Number(urlObj.searchParams.get('offset')) || 0;
+        if (offset === 0) {
+          return new Response(
+            JSON.stringify({
+              items: fakeAMessages.slice(0, 100),
+              total: 200,
+              limit: 100,
+              offset: 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (offset === 100) {
+          return page2Deferred.promise;
+        }
+      }
+
+      if (url.includes(`/tickets/${TICKET_2_ID}/messages`) && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            items: ticketBMessages,
+            total: ticketBMessages.length,
+            limit: 100,
+            offset: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes(`/tickets/${TICKET_1_ID}`) && method === 'GET') {
+        return new Response(JSON.stringify(sampleTicketDetail1), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.includes(`/tickets/${TICKET_2_ID}`) && method === 'GET') {
+        return new Response(
+          JSON.stringify({ ...sampleTicket2, messages: ticketBMessages }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+
+      if (url.includes('/tickets') && method === 'GET') {
+        return new Response(
+          JSON.stringify({ items: [sampleTicket1, sampleTicket2], total: 2, limit: 50, offset: 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+    };
+
+    const auth = createMockAuth();
+    const { unmount } = mountHook(auth);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 1. Select Ticket A (resolves page 1, pauses on page 2)
+    let pSelectA!: Promise<void>;
+    act(() => {
+      pSelectA = latestState!.selectTicket(TICKET_1_ID);
+    });
+
+    // Give time for Ticket A detail + page 1 to process and pause on page 2
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 2. User switches to Ticket B
+    await act(async () => {
+      await latestState!.selectTicket(TICKET_2_ID);
+    });
+
+    // Verify Ticket B is selected and populated with B's messages
+    assert.equal(latestState?.selectedTicketId, TICKET_2_ID);
+    assert.equal(latestState?.selectedTicket?.id, TICKET_2_ID);
+    assert.equal(latestState?.selectedTicket?.messages.length, 2);
+    assert.equal(latestState?.selectedTicket?.messages[0].id, ticketBMessages[0].id);
+
+    // 3. Resolve Ticket A's delayed page 2
+    page2Deferred.resolve(
+      new Response(
+        JSON.stringify({
+          items: fakeAMessages.slice(100, 200),
+          total: 200,
+          limit: 100,
+          offset: 100,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await act(async () => {
+      try {
+        await pSelectA;
+      } catch {}
+    });
+
+    // Assert Ticket B remains selected and no A messages overwrite B's conversation
+    assert.equal(latestState?.selectedTicketId, TICKET_2_ID);
+    assert.equal(latestState?.selectedTicket?.id, TICKET_2_ID);
+    assert.equal(latestState?.selectedTicket?.messages.length, 2);
+    assert.equal(latestState?.selectedTicket?.messages[0].id, ticketBMessages[0].id);
+    assert.equal(latestState?.selectedTicket?.messages[1].id, ticketBMessages[1].id);
+    for (const msg of latestState!.selectedTicket!.messages) {
+      assert.equal(msg.ticketId, TICKET_2_ID);
+    }
+
+    unmount();
+  });
 });
 
 // ---------------------------------------------------------------------------
 // Concurrency & Workspace Isolation Test Suite (Step 3.1)
 // ---------------------------------------------------------------------------
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T | PromiseLike<T>) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 describe('2. Concurrency & Workspace Isolation Suite (Step 3.1)', () => {
   let fetchCalls: Array<{ url: string; method: string; body?: unknown }> = [];
@@ -1138,6 +1523,28 @@ describe('2. Concurrency & Workspace Isolation Suite (Step 3.1)', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
+      }
+
+      if (url.includes('/messages') && method === 'GET') {
+        const urlObj = new URL(url, 'http://localhost');
+        const limitParam = urlObj.searchParams.get('limit');
+        const limit = limitParam !== null && !isNaN(Number(limitParam)) ? Number(limitParam) : 50;
+        const offsetParam = urlObj.searchParams.get('offset');
+        const offset = offsetParam !== null && !isNaN(Number(offsetParam)) ? Number(offsetParam) : 0;
+        const allMessages = url.includes(TICKET_1_ID) ? sampleTicketDetail1.messages : [];
+        const items = allMessages.slice(offset, offset + limit);
+        return new Response(
+          JSON.stringify({
+            items,
+            total: allMessages.length,
+            limit,
+            offset,
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
 
       if (url.includes(`/tickets/${TICKET_1_ID}`) && method === 'PATCH') {
