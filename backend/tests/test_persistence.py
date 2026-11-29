@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -8,7 +8,7 @@ from sqlalchemy import String
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.config import Settings, settings
+from app.core.config import Settings
 from app.db.base import Base
 from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 from app.db.session import async_session_factory, engine, get_db_session
@@ -51,8 +51,8 @@ def test_timestamp_mixin_defaults():
 
     assert isinstance(instance.created_at, datetime)
     assert isinstance(instance.updated_at, datetime)
-    assert instance.created_at.tzinfo == timezone.utc
-    assert instance.updated_at.tzinfo == timezone.utc
+    assert instance.created_at.tzinfo == UTC
+    assert instance.updated_at.tzinfo == UTC
 
 
 def test_soft_delete_mixin():
@@ -62,7 +62,7 @@ def test_soft_delete_mixin():
     assert instance.deleted_at is None
     assert instance.is_deleted is False
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     instance.deleted_at = now
     assert instance.is_deleted is True
     assert instance.deleted_at == now
@@ -131,7 +131,8 @@ async def test_get_db_session_lifecycle_rollback_on_exception():
 
 def test_safe_database_url_construction():
     """Verify default database URL generation and parameters."""
-    url = settings.get_database_url()
+    dev_settings = Settings(_env_file=None)
+    url = dev_settings.get_database_url()
 
     assert url.drivername == "postgresql+asyncpg"
     assert url.host == "localhost"
@@ -142,27 +143,27 @@ def test_safe_database_url_construction():
     assert not url.query
 
     # Confirm accepted by asyncpg dialect
-    cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert cparams["host"] == "localhost"
     assert cparams["port"] == 5433
 
 
 def test_safe_database_url_with_ssl():
     """Verify SSL mode parameter is included when enabled."""
-    ssl_settings = Settings(POSTGRES_SSL_MODE="require")
+    ssl_settings = Settings(_env_file=None, POSTGRES_SSL_MODE="require")
     url = ssl_settings.get_database_url()
 
     assert url.query.get("ssl") == "require"
 
     # Confirm dialect passes ssl='require'
-    cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert cparams["ssl"] == "require"
 
 
 def test_safe_database_url_with_special_characters():
     """Verify passwords containing special characters are escaped safely and masked."""
     special_pass = "p@ss:w/ord%123#&"
-    custom_settings = Settings(POSTGRES_PASSWORD=special_pass)
+    custom_settings = Settings(_env_file=None, POSTGRES_PASSWORD=special_pass)
     url = custom_settings.get_database_url()
 
     assert url.password == special_pass
@@ -173,7 +174,7 @@ def test_safe_database_url_with_special_characters():
     assert special_pass not in safe_str
 
     # Confirm accepted by asyncpg dialect with unescaped password in connect parameters
-    cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert cparams["password"] == special_pass
 
 
@@ -190,7 +191,7 @@ def test_database_url_direct_without_ssl():
     assert "ssl" not in url.query
     assert "sslmode" not in url.query
 
-    cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert "ssl" not in cparams
     assert "sslmode" not in cparams
 
@@ -206,7 +207,7 @@ def test_database_url_direct_translates_sslmode_require():
     assert url.query["ssl"] == "require"
 
     # Verify dialect produces 'ssl': 'require' and NOT 'sslmode'
-    cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert cparams.get("ssl") == "require"
     assert "sslmode" not in cparams
 
@@ -233,7 +234,7 @@ def test_database_url_direct_preserves_other_query_parameters():
     assert url.query["prepared_statement_cache_size"] == "0"
     assert "sslmode" not in url.query
 
-    cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert cparams.get("ssl") == "require"
     assert cparams.get("server_settings", {}).get("application_name") == "supportflow_api" or cparams.get("application_name") == "supportflow_api"
 
@@ -301,6 +302,7 @@ def test_production_rejects_insecure_or_placeholder_passwords(placeholder_passwo
     """Verify production environment strictly rejects default and placeholder passwords."""
     with pytest.raises(ValidationError) as exc_info:
         Settings(
+            _env_file=None,
             ENVIRONMENT="production",
             POSTGRES_SERVER="db.prod.internal",
             POSTGRES_PORT=5432,
@@ -326,6 +328,7 @@ def test_production_rejects_development_and_system_databases(disallowed_db: str)
     """Verify production environment strictly rejects development and system databases."""
     with pytest.raises(ValidationError) as exc_info:
         Settings(
+            _env_file=None,
             ENVIRONMENT="production",
             POSTGRES_SERVER="db.prod.internal",
             POSTGRES_PORT=5432,
@@ -486,6 +489,7 @@ def test_production_accepts_explicitly_configured_username():
 def test_production_accepts_valid_discrete_credentials():
     """Verify production successfully constructs database URL when given valid credentials and host."""
     prod_settings = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
         POSTGRES_SERVER="db.prod.internal",
         POSTGRES_PORT=5432,
@@ -579,3 +583,259 @@ def test_development_environment_preserves_local_defaults():
     url_local = dev_settings_local.get_database_url()
     assert url_local.drivername == "postgresql+asyncpg"
     assert url_local.database == "supportflow_dev"
+
+
+# ---------------------------------------------------------------------------
+# Standalone Alembic Migration URL Tests (MIGRATION_DATABASE_URL)
+# ---------------------------------------------------------------------------
+
+
+def test_migration_database_url_normalizes_driver_scheme():
+    """Verify postgresql:// and postgres:// schemes normalize to postgresql+asyncpg://."""
+    for scheme in ("postgresql", "postgres"):
+        custom_settings = Settings(
+            MIGRATION_DATABASE_URL=f"{scheme}://migrator_user:migrator_pass@db.example.com:5432/custom_db"
+        )
+        url = custom_settings.get_migration_database_url()
+        assert url.drivername == "postgresql+asyncpg"
+        assert url.host == "db.example.com"
+        assert url.database == "custom_db"
+        assert url.username == "migrator_user"
+        assert url.password == "migrator_pass"
+
+
+def test_migration_database_url_translates_sslmode_require():
+    """Verify sslmode=require translates to asyncpg's ssl=require and removes sslmode."""
+    custom_settings = Settings(
+        MIGRATION_DATABASE_URL="postgresql://migrator:pass@db.internal:5432/supportflow_dev?sslmode=require"
+    )
+    url = custom_settings.get_migration_database_url()
+
+    assert url.drivername == "postgresql+asyncpg"
+    assert "sslmode" not in url.query
+    assert url.query["ssl"] == "require"
+
+    _cargs, cparams = asyncpg_dialect.create_connect_args(url)
+    assert cparams.get("ssl") == "require"
+    assert "sslmode" not in cparams
+
+
+def test_migration_database_url_conflicting_ssl_parameters_raises_error():
+    """Verify conflicting sslmode and ssl query parameters raise ValueError without leaking credentials."""
+    conflicting_url = "postgresql://migrator_user:sensitive_migration_pass@db.internal:5432/db?sslmode=require&ssl=disable"
+    custom_settings = Settings(MIGRATION_DATABASE_URL=conflicting_url)
+
+    with pytest.raises(ValueError) as exc_info:
+        custom_settings.get_migration_database_url()
+
+    error_msg = str(exc_info.value)
+    assert "Conflicting SSL parameters in database URL" in error_msg
+    assert "sensitive_migration_pass" not in error_msg
+    assert "migrator_user" not in error_msg
+
+
+def test_migration_database_url_preserves_query_parameters():
+    """Verify query parameters like application_name and prepared_statement_cache_size are preserved."""
+    migration_url = (
+        "postgresql://migrator:migrator_pass@db.internal:5432/db?"
+        "sslmode=require&application_name=supportflow_migrator&prepared_statement_cache_size=0"
+    )
+    custom_settings = Settings(MIGRATION_DATABASE_URL=migration_url)
+    url = custom_settings.get_migration_database_url()
+
+    assert url.query["ssl"] == "require"
+    assert url.query["application_name"] == "supportflow_migrator"
+    assert url.query["prepared_statement_cache_size"] == "0"
+    assert "sslmode" not in url.query
+
+
+def test_safe_migration_database_url_masks_password():
+    """Verify safe_migration_database_url masks password and handles special characters."""
+    encoded_pass = "m%21gr%40t0r%3Ap%2540ss%23123"
+    custom_settings = Settings(
+        MIGRATION_DATABASE_URL=f"postgresql://migrator_admin:{encoded_pass}@db.internal:5432/supportflow_dev"
+    )
+    url = custom_settings.get_migration_database_url()
+    assert url.password == "m!gr@t0r:p%40ss#123"
+
+    safe_str = custom_settings.safe_migration_database_url
+    assert "***" in safe_str
+    assert "m!gr" not in safe_str
+    assert "migrator_admin" in safe_str
+
+
+@pytest.mark.parametrize("empty_val", [None, "", "   "])
+def test_migration_database_url_rejects_missing_or_empty(empty_val: str | None):
+    """Verify get_migration_database_url raises ValueError when MIGRATION_DATABASE_URL is missing or empty."""
+    custom_settings = Settings(MIGRATION_DATABASE_URL=empty_val)
+
+    with pytest.raises(ValueError) as exc_info:
+        custom_settings.get_migration_database_url()
+
+    assert "MIGRATION_DATABASE_URL must be explicitly configured" in str(exc_info.value)
+
+
+def test_migration_database_url_does_not_fallback_to_database_url():
+    """Verify get_migration_database_url strictly does NOT fall back to DATABASE_URL or POSTGRES_USER."""
+    custom_settings = Settings(
+        DATABASE_URL="postgresql://app_user:app_pass@localhost:5433/supportflow_dev",
+        MIGRATION_DATABASE_URL=None,
+    )
+    # Application runtime URL succeeds
+    app_url = custom_settings.get_database_url()
+    assert app_url.username == "app_user"
+
+    # Migration URL fails immediately
+    with pytest.raises(ValueError) as exc_info:
+        custom_settings.get_migration_database_url()
+
+    assert "MIGRATION_DATABASE_URL must be explicitly configured" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "invalid_scheme",
+    [
+        "sqlite:///test.db",
+        "mysql://user:pass@localhost:3306/db",
+        "http://localhost:5432/db",
+    ],
+)
+def test_migration_database_url_rejects_non_postgresql_scheme(invalid_scheme: str):
+    """Verify non-PostgreSQL driver schemes are rejected with a clear ValueError."""
+    custom_settings = Settings(MIGRATION_DATABASE_URL=invalid_scheme)
+
+    with pytest.raises(ValueError) as exc_info:
+        custom_settings.get_migration_database_url()
+
+    assert "MIGRATION_DATABASE_URL must use a PostgreSQL driver" in str(exc_info.value)
+
+
+def test_migration_database_url_rejects_unparseable_url():
+    """Verify invalid or unparseable URLs raise ValueError without exposing secrets."""
+    custom_settings = Settings(MIGRATION_DATABASE_URL=":::not-a-valid-url:::")
+
+    with pytest.raises(ValueError) as exc_info:
+        custom_settings.get_migration_database_url()
+
+    assert "Failed to parse MIGRATION_DATABASE_URL" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("missing_field_url", "expected_err"),
+    [
+        (
+            "postgresql+asyncpg://migrator:pass@/supportflow_dev",
+            "MIGRATION_DATABASE_URL must include a non-empty database host",
+        ),
+        (
+            "postgresql+asyncpg://migrator:pass@localhost:5432/",
+            "MIGRATION_DATABASE_URL must specify a target database",
+        ),
+        (
+            "postgresql+asyncpg://:pass@localhost:5432/supportflow_dev",
+            "MIGRATION_DATABASE_URL must include a username",
+        ),
+        (
+            "postgresql+asyncpg://migrator@localhost:5432/supportflow_dev",
+            "MIGRATION_DATABASE_URL must include a non-empty password",
+        ),
+    ],
+)
+def test_migration_database_url_rejects_missing_components(
+    missing_field_url: str, expected_err: str
+):
+    """Verify missing host, database, username, or password raises clear ValueError."""
+    custom_settings = Settings(MIGRATION_DATABASE_URL=missing_field_url)
+
+    with pytest.raises(ValueError) as exc_info:
+        custom_settings.get_migration_database_url()
+
+    assert expected_err in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "disallowed_db",
+    [
+        "supportflow_dev",
+        "supportflow_test",
+        "supportflow_migration_test",
+        "postgres",
+        "template1",
+    ],
+)
+def test_migration_database_url_production_rejects_disallowed_databases(disallowed_db: str):
+    """Verify production environment strictly rejects development and system databases for migrations."""
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        DATABASE_URL="postgresql+asyncpg://app_user:secure_prod_password_xyz987!@db.prod.internal:5432/supportflow_prod",
+        MIGRATION_DATABASE_URL=f"postgresql+asyncpg://migrator_user:secure_migrator_pass123!@db.prod.internal:5432/{disallowed_db}",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        prod_settings.get_migration_database_url()
+
+    assert "Development/system database" in str(exc_info.value)
+    assert "cannot be targeted in production" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "insecure_pass",
+    [
+        "postgres",
+        "password",
+        "admin",
+        "root",
+        "change-this",
+        "placeholder",
+        "local-development-only-change-this",
+    ],
+)
+def test_migration_database_url_production_rejects_insecure_passwords(insecure_pass: str):
+    """Verify production environment strictly rejects insecure or placeholder passwords for migrations."""
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        DATABASE_URL="postgresql+asyncpg://app_user:secure_prod_password_xyz987!@db.prod.internal:5432/supportflow_prod",
+        MIGRATION_DATABASE_URL=f"postgresql+asyncpg://migrator_user:{insecure_pass}@db.prod.internal:5432/supportflow_prod",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        prod_settings.get_migration_database_url()
+
+    assert (
+        "Insecure or placeholder password detected in MIGRATION_DATABASE_URL" in str(exc_info.value)
+    )
+
+
+def test_migration_database_url_production_accepts_valid_credentials():
+    """Verify production environment accepts secure, valid migration database URL."""
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        DATABASE_URL="postgresql+asyncpg://app_user:secure_app_pass_xyz123!@db.prod.internal:5432/supportflow_prod?ssl=require",
+        MIGRATION_DATABASE_URL="postgresql+asyncpg://migrator_admin:secure_migrator_pass_987!@db.prod.internal:5432/supportflow_prod?ssl=require",
+    )
+    url = prod_settings.get_migration_database_url()
+
+    assert url.drivername == "postgresql+asyncpg"
+    assert url.username == "migrator_admin"
+    assert url.password == "secure_migrator_pass_987!"
+    assert url.database == "supportflow_prod"
+    assert url.host == "db.prod.internal"
+
+
+def test_fastapi_startup_does_not_depend_on_migration_database_url():
+    """Verify FastAPI application startup and runtime database URL succeed without MIGRATION_DATABASE_URL."""
+    prod_settings = Settings(
+        ENVIRONMENT="production",
+        DATABASE_URL="postgresql+asyncpg://supportflow_app:secure_prod_app_pass_xyz987!@db.prod.internal:5432/supportflow_prod?ssl=require",
+        MIGRATION_DATABASE_URL=None,
+    )
+
+    # Runtime database connection is fully functional
+    app_url = prod_settings.get_database_url()
+    assert app_url.username == "supportflow_app"
+    assert app_url.database == "supportflow_prod"
+
+    # Migration URL raises ValueError on demand, but did not block Settings creation or get_database_url()
+    with pytest.raises(ValueError) as exc_info:
+        prod_settings.get_migration_database_url()
+    assert "MIGRATION_DATABASE_URL must be explicitly configured" in str(exc_info.value)

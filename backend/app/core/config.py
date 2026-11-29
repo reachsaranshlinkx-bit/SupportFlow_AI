@@ -1,6 +1,7 @@
-from functools import lru_cache
 import ipaddress
+from functools import lru_cache
 from typing import Any, Final
+
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
@@ -69,6 +70,7 @@ class Settings(BaseSettings):
     POSTGRES_DB: str = "supportflow_dev"
     POSTGRES_SSL_MODE: str = "disable"
     DATABASE_URL: str | None = None
+    MIGRATION_DATABASE_URL: str | None = None
 
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 5
@@ -254,7 +256,7 @@ class Settings(BaseSettings):
         if self.DATABASE_URL and self.DATABASE_URL.strip():
             try:
                 url = make_url(self.DATABASE_URL.strip())
-            except Exception:
+            except Exception:  # noqa: BLE001
                 raise ValueError(
                     "Production configuration error: Failed to parse DATABASE_URL as a valid SQLAlchemy database URL."
                 ) from None
@@ -449,6 +451,66 @@ class Settings(BaseSettings):
     def safe_database_url(self) -> str:
         """Return masked async database URL safe for logging."""
         return self.get_database_url().render_as_string(hide_password=True)
+
+    def get_migration_database_url(self) -> URL:
+        """Construct safe SQLAlchemy URL object for standalone Alembic migrations.
+
+        Strictly requires explicit MIGRATION_DATABASE_URL without falling back
+        to runtime DATABASE_URL or discrete credentials.
+        """
+        if not self.MIGRATION_DATABASE_URL or not self.MIGRATION_DATABASE_URL.strip():
+            raise ValueError(
+                "MIGRATION_DATABASE_URL must be explicitly configured for database migrations."
+            )
+
+        raw_url = self.MIGRATION_DATABASE_URL.strip()
+        try:
+            url = self._normalize_database_url(raw_url)
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001
+            raise ValueError(
+                "Failed to parse MIGRATION_DATABASE_URL as a valid SQLAlchemy database URL."
+            ) from None
+
+        if url.drivername != "postgresql+asyncpg":
+            raise ValueError(
+                f"MIGRATION_DATABASE_URL must use a PostgreSQL driver, got '{url.drivername}'."
+            )
+
+        if not url.host or not url.host.strip():
+            raise ValueError("MIGRATION_DATABASE_URL must include a non-empty database host.")
+
+        if not url.database or not url.database.strip():
+            raise ValueError("MIGRATION_DATABASE_URL must specify a target database.")
+
+        if not url.username or not url.username.strip():
+            raise ValueError("MIGRATION_DATABASE_URL must include a username.")
+
+        if not url.password or not url.password.strip():
+            raise ValueError("MIGRATION_DATABASE_URL must include a non-empty password.")
+
+        if self.is_production:
+            clean_db = url.database.strip().lower()
+            if clean_db in DISALLOWED_PRODUCTION_DATABASES:
+                raise ValueError(
+                    f"Production configuration error: Development/system database '{url.database}' "
+                    "cannot be targeted in production. Explicitly configure a production database."
+                )
+
+            clean_pass = url.password.strip().lower()
+            if clean_pass in INSECURE_OR_PLACEHOLDER_PASSWORDS:
+                raise ValueError(
+                    "Production configuration error: Insecure or placeholder password detected in "
+                    "MIGRATION_DATABASE_URL. A secure production credential is required."
+                )
+
+        return url
+
+    @property
+    def safe_migration_database_url(self) -> str:
+        """Return masked migration database URL safe for logging."""
+        return self.get_migration_database_url().render_as_string(hide_password=True)
 
     model_config = SettingsConfigDict(
         env_file=".env",

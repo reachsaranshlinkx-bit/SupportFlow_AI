@@ -4,19 +4,17 @@ Tests offline functionality, claim verification, algorithm pinning, token expiry
 tamper detection, and configuration enforcement.
 """
 
-from datetime import datetime, timedelta, timezone
 import hashlib
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import jwt
-from pydantic import ValidationError
 import pytest
 
 from app.core.config import Settings
 from app.core.token import (
     RESERVED_CLAIMS,
     TokenConfigurationError,
-    TokenError,
     TokenExpiredError,
     TokenInvalidError,
     create_access_token,
@@ -37,6 +35,7 @@ pytestmark = pytest.mark.unit
 def test_production_rejects_missing_jwt_secret():
     """In production, omitting JWT_SECRET_KEY must raise ValueError in validate_jwt_security."""
     s = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
         POSTGRES_SERVER="prod-db.internal",
         POSTGRES_PORT=5432,
@@ -53,6 +52,7 @@ def test_production_rejects_missing_jwt_secret():
 def test_production_rejects_empty_jwt_secret():
     """In production, an empty or whitespace JWT_SECRET_KEY must be rejected."""
     s = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
         JWT_SECRET_KEY="   ",
         POSTGRES_SERVER="prod-db.internal",
@@ -70,6 +70,7 @@ def test_production_rejects_empty_jwt_secret():
 def test_production_rejects_short_jwt_secret():
     """In production, a secret key shorter than 32 characters must be rejected."""
     s = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
         JWT_SECRET_KEY="too-short-secret-key-12345",
         POSTGRES_SERVER="prod-db.internal",
@@ -103,6 +104,7 @@ def test_production_rejects_short_jwt_secret():
 def test_production_rejects_insecure_placeholder_jwt_secrets(placeholder_secret: str):
     """In production, known placeholder/insecure secret keys must be rejected."""
     s = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
         JWT_SECRET_KEY=placeholder_secret,
         POSTGRES_SERVER="prod-db.internal",
@@ -121,6 +123,7 @@ def test_production_accepts_valid_jwt_secret():
     """In production, a secure 32+ char key with valid DB config must succeed."""
     valid_key = "a" * 64
     s = Settings(
+        _env_file=None,
         ENVIRONMENT="production",
         JWT_SECRET_KEY=valid_key,
         POSTGRES_SERVER="prod-db.internal",
@@ -136,7 +139,7 @@ def test_production_accepts_valid_jwt_secret():
 
 def test_development_accepts_default_jwt_secret():
     """In development, default settings succeed without explicit JWT_SECRET_KEY."""
-    s = Settings(ENVIRONMENT="development")
+    s = Settings(_env_file=None, ENVIRONMENT="development")
     s.validate_jwt_security()
     assert s.JWT_SECRET_KEY == "local-development-jwt-secret-key-change-this-in-production-min32chars"
     assert s.is_production is False
@@ -145,7 +148,7 @@ def test_development_accepts_default_jwt_secret():
 @pytest.mark.parametrize("invalid_alg", ["none", "RS256", "ES256", "DES", "MD5"])
 def test_settings_rejects_unsupported_algorithm(invalid_alg: str):
     """Settings must reject non-HMAC or unsafe algorithms."""
-    s = Settings(JWT_ALGORITHM=invalid_alg)
+    s = Settings(_env_file=None, JWT_ALGORITHM=invalid_alg)
     with pytest.raises(ValueError) as exc_info:
         s.validate_jwt_security()
     assert "Invalid JWT_ALGORITHM" in str(exc_info.value)
@@ -154,7 +157,7 @@ def test_settings_rejects_unsupported_algorithm(invalid_alg: str):
 @pytest.mark.parametrize("invalid_min", [0, -1, -60])
 def test_settings_rejects_non_positive_access_expiry(invalid_min: int):
     """ACCESS_TOKEN_EXPIRE_MINUTES must be strictly positive."""
-    s = Settings(ACCESS_TOKEN_EXPIRE_MINUTES=invalid_min)
+    s = Settings(_env_file=None, ACCESS_TOKEN_EXPIRE_MINUTES=invalid_min)
     with pytest.raises(ValueError) as exc_info:
         s.validate_jwt_security()
     assert "ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer" in str(exc_info.value)
@@ -163,7 +166,7 @@ def test_settings_rejects_non_positive_access_expiry(invalid_min: int):
 @pytest.mark.parametrize("invalid_days", [0, -1, -30])
 def test_settings_rejects_non_positive_refresh_expiry(invalid_days: int):
     """REFRESH_TOKEN_EXPIRE_DAYS must be strictly positive."""
-    s = Settings(REFRESH_TOKEN_EXPIRE_DAYS=invalid_days)
+    s = Settings(_env_file=None, REFRESH_TOKEN_EXPIRE_DAYS=invalid_days)
     with pytest.raises(ValueError) as exc_info:
         s.validate_jwt_security()
     assert "REFRESH_TOKEN_EXPIRE_DAYS must be a positive integer" in str(exc_info.value)
@@ -172,12 +175,12 @@ def test_settings_rejects_non_positive_refresh_expiry(invalid_days: int):
 @pytest.mark.parametrize("empty_val", ["", "   "])
 def test_settings_rejects_empty_issuer_or_audience(empty_val: str):
     """JWT_ISSUER and JWT_AUDIENCE cannot be empty."""
-    s1 = Settings(JWT_ISSUER=empty_val)
+    s1 = Settings(_env_file=None, JWT_ISSUER=empty_val)
     with pytest.raises(ValueError) as exc1:
         s1.validate_jwt_security()
     assert "JWT_ISSUER must be a non-empty string" in str(exc1.value)
 
-    s2 = Settings(JWT_AUDIENCE=empty_val)
+    s2 = Settings(_env_file=None, JWT_AUDIENCE=empty_val)
     with pytest.raises(ValueError) as exc2:
         s2.validate_jwt_security()
     assert "JWT_AUDIENCE must be a non-empty string" in str(exc2.value)
@@ -274,7 +277,7 @@ def test_verify_access_token_detects_expired_token():
     custom_cfg = Settings(ACCESS_TOKEN_EXPIRE_MINUTES=1)
 
     # Issue token that expired 10 seconds ago
-    past = datetime.now(timezone.utc) - timedelta(seconds=10)
+    past = datetime.now(UTC) - timedelta(seconds=10)
     payload = {
         "sub": str(user_id),
         "jti": str(uuid.uuid4()),
@@ -298,7 +301,7 @@ def test_verify_access_token_detects_tampered_payload():
     token = create_access_token(user_id)
 
     # Split token and tamper with the payload part
-    header_b64, payload_b64, signature_b64 = token.split(".")
+    header_b64, _payload_b64, signature_b64 = token.split(".")
     tampered_token = f"{header_b64}.eyJzdWIiOiAibWFsY2lvdXMifQ.{signature_b64}"
 
     with pytest.raises(TokenInvalidError) as exc_info:
@@ -343,7 +346,7 @@ def test_verify_access_token_rejects_non_access_type():
     """Verify token with type != 'access' is rejected."""
     user_id = uuid.uuid4()
     cfg = Settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": str(user_id),
         "jti": str(uuid.uuid4()),
@@ -363,7 +366,7 @@ def test_verify_access_token_rejects_non_access_type():
 def test_verify_access_token_rejects_non_uuid_subject():
     """Verify token whose subject is not a valid UUID is rejected."""
     cfg = Settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": "not-a-valid-uuid-12345",
         "jti": str(uuid.uuid4()),
@@ -392,7 +395,7 @@ def test_verify_access_token_rejects_algorithm_none():
     """Verify token signed with 'none' algorithm is rejected."""
     user_id = uuid.uuid4()
     cfg = Settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": str(user_id),
         "jti": str(uuid.uuid4()),

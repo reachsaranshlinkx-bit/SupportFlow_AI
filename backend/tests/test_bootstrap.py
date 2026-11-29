@@ -15,6 +15,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql import Update
+
 from app.cli.bootstrap import (
     ALLOWED_DEV_DATABASE,
     BootstrapError,
@@ -32,8 +35,6 @@ from app.models.membership import MembershipStatus, WorkspaceMembership, Workspa
 from app.models.token import RefreshToken
 from app.models.user import User
 from app.models.workspace import Workspace
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.sql import Update
 
 pytestmark = pytest.mark.unit
 
@@ -173,6 +174,7 @@ class FakeAsyncSession:
 def _make_dev_settings(**overrides: Any) -> Settings:
     """Create a development Settings instance strictly targeting supportflow_dev."""
     defaults = {
+        "_env_file": None,
         "ENVIRONMENT": "development",
         "POSTGRES_DB": "supportflow_dev",
         "DATABASE_URL": None,
@@ -212,6 +214,7 @@ class TestBootstrapSecurityGuards:
     def test_production_environment_rejected(self) -> None:
         """1. Production environment rejection (is_production=True)."""
         prod_settings = Settings(
+            _env_file=None,
             ENVIRONMENT="production",
             POSTGRES_SERVER="db.internal.supportflow.io",
             POSTGRES_PORT=5432,
@@ -244,6 +247,7 @@ class TestBootstrapSecurityGuards:
     def test_staging_environment_rejected(self) -> None:
         """2b. Staging environment is rejected by production/environment guard."""
         staging_settings = Settings(
+            _env_file=None,
             ENVIRONMENT="staging",
             POSTGRES_SERVER="db.staging.supportflow.io",
             POSTGRES_PORT=5432,

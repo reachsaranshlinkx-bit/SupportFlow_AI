@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+
 from app.cli.seed_tickets import (
     ALLOWED_DEV_DATABASE,
     SeedError,
@@ -225,12 +226,14 @@ class FakeSessionFactory:
 def _make_dev_settings(**overrides: Any) -> Settings:
     """Construct valid development Settings with selective test overrides."""
     kwargs: dict[str, Any] = {
+        "_env_file": None,
         "ENVIRONMENT": "development",
         "POSTGRES_SERVER": "localhost",
         "POSTGRES_PORT": 5433,
         "POSTGRES_USER": "postgres",
         "POSTGRES_PASSWORD": "postgres",
         "POSTGRES_DB": "supportflow_dev",
+        "DATABASE_URL": None,
         "JWT_SECRET_KEY": "x" * 64,
         "REDIS_URL": "redis://127.0.0.1:6379/0",
     }
@@ -288,6 +291,7 @@ class TestSeedSecurityGuards:
 
     def test_production_environment_rejected(self) -> None:
         prod_settings = Settings(
+            _env_file=None,
             ENVIRONMENT="production",
             POSTGRES_SERVER="db.internal.supportflow.io",
             POSTGRES_PORT=5432,
@@ -317,6 +321,7 @@ class TestSeedSecurityGuards:
 
     def test_staging_environment_rejected(self) -> None:
         staging_settings = Settings(
+            _env_file=None,
             ENVIRONMENT="staging",
             POSTGRES_SERVER="db.staging.supportflow.io",
             POSTGRES_PORT=5432,
@@ -330,9 +335,17 @@ class TestSeedSecurityGuards:
             validate_development_settings(staging_settings)
 
     def test_wrong_configured_database_rejected(self) -> None:
+        # Discrete database name override rejected
         cfg = _make_dev_settings(POSTGRES_DB="supportflow_prod_test")
         with pytest.raises(SeedError, match="not permitted"):
             validate_development_settings(cfg)
+
+        # Direct DATABASE_URL override rejected
+        cfg_url = _make_dev_settings(
+            DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5433/supportflow_prod_test"
+        )
+        with pytest.raises(SeedError, match="not permitted"):
+            validate_development_settings(cfg_url)
 
 
 # ---------------------------------------------------------------------------

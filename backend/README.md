@@ -5,7 +5,7 @@ FastAPI backend for SupportFlow AI.
 ## Requirements
 - Python 3.12+
 - uv
-- Docker & Docker Compose (for local PostgreSQL)
+- Docker & Docker Compose (for local database services)
 
 ## Environment Setup
 
@@ -24,37 +24,45 @@ When running in production (`ENVIRONMENT=production` or `ENVIRONMENT=staging`), 
 - **No Development Databases:** Development/test databases (`supportflow_dev`, `supportflow_test`, `supportflow_migration_test`) are rejected.
 - **Explicit Configuration:** Provide explicit production credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_SERVER`, `POSTGRES_PORT`) or a normalized `DATABASE_URL`.
 
-## Database Setup (Docker Compose)
+## Database Infrastructure Architecture
 
-SupportFlow uses PostgreSQL 16. Development and testing use separate databases:
-- **`supportflow_dev`**: Primary local development database.
-- **`supportflow_test`**: Isolated automated test database.
+SupportFlow AI orchestrates two PostgreSQL container services in `docker-compose.yml`:
 
-### 1. Start PostgreSQL
-Run from the repository root:
+1. **`postgres-vector` (Host port 5435 - Active Working Database):**
+   - Service: `postgres-vector`, container: `supportflow-postgres-pgvector`.
+   - Built on `pgvector/pgvector:0.8.7-pg16-bookworm`.
+   - On the verified development environment, hosts `supportflow_dev`, `supportflow_test`, and `supportflow_migration_test`.
+   - Uses external volume `supportflow_pgvector_data`.
+   - Enforces role separation: `supportflow_app` (FastAPI runtime DML only) and `supportflow_migrator` (Alembic migration DDL/DML).
+
+2. **`postgres` (Host port 5433 - Preserved Legacy Database):**
+   - Service: `postgres`, container: `supportflow-postgres`.
+   - Preserved original PostgreSQL 16 Alpine container with internal volume `supportflow_postgres_data`.
+   - Configured via `docker/postgres.env`.
+
+> [!NOTE]
+> For complete infrastructure architecture, role separation specifications, backup/restore procedures, and fresh-clone provisioning status, refer to the [Local Development Setup Guide](../docs/local-development-setup.md).
+
+### Starting Services (Configured Workstation)
 ```bash
-docker compose --env-file backend/.env up -d postgres
+# Run from repository root:
+docker compose up -d postgres-vector redis
 ```
 
-### 2. Database Initialization
-When initializing a fresh data volume, `./docker/init-test-db.sql` automatically runs via `/docker-entrypoint-initdb.d/` to create `supportflow_test` alongside `supportflow_dev`.
-
-> **Note on Existing Volumes:** PostgreSQL entrypoint scripts only execute when the data directory is initially empty. If you are reusing a pre-existing volume that does not yet contain `supportflow_test`, create it manually:
-> ```bash
-> docker compose exec postgres psql -U postgres -c "CREATE DATABASE supportflow_test;"
-> ```
-
-### 3. Stop PostgreSQL
+### Running Tests & Development Server
 ```bash
-docker compose down
-```
+# Run offline unit tests:
+uv run pytest -v -m "not integration"
 
-## Running Tests & Development Server
+# Run PostgreSQL integration tests (connects strictly to supportflow_test on port 5435):
+uv run pytest tests/integration -v
 
-```bash
-# Run tests
-uv run pytest -v
+# Run full test suite (1,052 tests):
+uv run pytest -q
 
-# Start development server
+# Apply migrations:
+uv run alembic upgrade head
+
+# Start development server:
 uv run uvicorn app.main:app --reload
 ```

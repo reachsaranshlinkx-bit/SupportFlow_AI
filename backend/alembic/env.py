@@ -11,10 +11,10 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import app.models  # noqa: F401 - Registers Workspace, User, etc. into Base.metadata
 from alembic import context
 from app.core.config import settings
 from app.db.base import Base
-import app.models  # Registers Workspace, User, WorkspaceMembership into Base.metadata
 
 # Alembic Config object
 config = context.config
@@ -26,16 +26,14 @@ if config.config_file_name is not None:
 # Model metadata for autogenerate support
 target_metadata = Base.metadata
 
-# Retrieve database URL from application settings
-database_url = settings.get_database_url()
-
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
     Generates SQL scripts without connecting to an active database engine.
     """
-    url_str = database_url.render_as_string(hide_password=False)
+    migration_url = settings.get_migration_database_url()
+    url_str = migration_url.render_as_string(hide_password=False)
     context.configure(
         url=url_str,
         target_metadata=target_metadata,
@@ -65,7 +63,7 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Run migrations in 'online' mode using an AsyncEngine with NullPool."""
     connectable = create_async_engine(
-        database_url,
+        settings.get_migration_database_url(),
         poolclass=pool.NullPool,
         echo=settings.DB_ECHO,
     )
@@ -81,7 +79,8 @@ def run_migrations_online() -> None:
 
     If an explicit synchronous connection is provided in config.attributes['connection']
     (e.g., during programmatic test execution), run migrations directly within that
-    connection context. Otherwise, create an AsyncEngine using application settings.
+    connection context without resolving migration database URLs or creating an engine.
+    Otherwise, create an AsyncEngine using migration credentials.
     """
     provided_connection = config.attributes.get("connection", None)
     if provided_connection is not None:
