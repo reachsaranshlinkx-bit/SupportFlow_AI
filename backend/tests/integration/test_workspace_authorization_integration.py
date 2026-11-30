@@ -6,16 +6,15 @@ the real FastAPI application, ASGITransport, and PostgreSQL (supportflow_test).
 
 Strictly verifies:
 - Connection safety: current_database() == 'supportflow_test'
-- Head revision b4f81c9d23e5 preservation
 - Clean database teardown with zero persistent domain records
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
 import uuid
+from collections.abc import AsyncGenerator
+from datetime import datetime
 
 import pytest
 import pytest_asyncio
@@ -28,6 +27,7 @@ from app.core.security import get_password_hash
 from app.core.token import create_access_token
 from app.db.session import get_db_session
 from app.main import app
+from app.models.knowledge import KnowledgeBase
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
 from app.models.token import RefreshToken
 from app.models.user import User
@@ -56,6 +56,7 @@ async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[No
 
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
+        await conn.execute(text("DELETE FROM knowledge_bases;"))
         await conn.execute(text("DELETE FROM workspaces;"))
         await conn.execute(text("DELETE FROM users;"))
 
@@ -70,6 +71,7 @@ async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[No
 
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
+        await conn.execute(text("DELETE FROM knowledge_bases;"))
         await conn.execute(text("DELETE FROM workspaces;"))
         await conn.execute(text("DELETE FROM users;"))
 
@@ -197,19 +199,38 @@ async def test_workspace_creation_atomic_owner_assignment(
     async with integration_sessionmaker() as db:
         ws_stmt = select(Workspace).where(Workspace.id == workspace_id)
         ws = (await db.execute(ws_stmt)).scalar_one_or_none()
+
         assert ws is not None
         assert ws.name == "Acme Support"
         assert ws.slug == "acme-support"
         assert ws.deleted_at is None
         assert ws.is_deleted is False
 
-        mem_stmt = select(WorkspaceMembership).where(WorkspaceMembership.workspace_id == workspace_id)
+        mem_stmt = select(WorkspaceMembership).where(
+            WorkspaceMembership.workspace_id == workspace_id
+        )
         memberships = (await db.execute(mem_stmt)).scalars().all()
+
         assert len(memberships) == 1
+
         membership = memberships[0]
         assert membership.user_id == owner.id
         assert membership.role == WorkspaceRole.OWNER
         assert membership.status == MembershipStatus.ACTIVE
+
+        # Verify default Knowledge Base was created atomically
+        kb_stmt = select(KnowledgeBase).where(
+            KnowledgeBase.workspace_id == workspace_id,
+            KnowledgeBase.is_default.is_(True),
+            KnowledgeBase.deleted_at.is_(None),
+        )
+
+        knowledge_base = (await db.execute(kb_stmt)).scalar_one()
+
+        assert knowledge_base.name == "Default Knowledge Base"
+        assert knowledge_base.slug == "default"
+        assert knowledge_base.description == "Primary workspace knowledge base."
+        assert knowledge_base.is_default is True
 
 
 @pytest.mark.asyncio
@@ -254,12 +275,22 @@ async def test_slug_collision_and_rollback(
     )
     assert resp_invalid.status_code == 422
 
-    # Verify no orphan workspace or membership exists in DB
+    # Verify no orphan workspace, membership or Knowledge Base exists
     async with integration_sessionmaker() as db:
-        ws_count = (await db.execute(select(func.count(Workspace.id)))).scalar_one()
+        ws_count = (
+            await db.execute(select(func.count(Workspace.id)))
+        ).scalar_one()
         assert ws_count == 1
-        mem_count = (await db.execute(select(func.count(WorkspaceMembership.id)))).scalar_one()
+
+        mem_count = (
+            await db.execute(
+                select(func.count(WorkspaceMembership.id))
+            )
+        ).scalar_one()
         assert mem_count == 1
+
+        kb_count = (await db.execute(select(func.count(KnowledgeBase.id)))).scalar_one()
+        assert kb_count == 1, f"Expected 1 Knowledge Base, found {kb_count}"
 
     # Slug collision on PATCH also returns 409
     resp_other = await client.post(
@@ -277,8 +308,6 @@ async def test_slug_collision_and_rollback(
     )
     assert resp_patch.status_code == 409
     assert _extract_error_detail(resp_patch) == "Workspace slug already taken"
-
-
 @pytest.mark.asyncio
 async def test_unverified_user_rejection_and_m4_me_compatibility(
     client: AsyncClient,
@@ -1205,3 +1234,11 @@ async def test_database_cleanup_all_tables_zero(
         assert ws_count == 0, f"Expected 0 workspaces, found {ws_count}"
         assert mem_count == 0, f"Expected 0 memberships, found {mem_count}"
         assert token_count == 0, f"Expected 0 refresh tokens, found {token_count}"
+        kb_count = (
+            await db.execute(
+                select(func.count(KnowledgeBase.id))
+            )
+        ).scalar_one()
+        assert kb_count == 0, (
+            f"Expected 0 Knowledge Bases, found {kb_count}"
+        )

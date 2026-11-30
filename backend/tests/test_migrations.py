@@ -39,14 +39,19 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1, f"Expected 1 head revision, got {heads}"
-    assert heads[0] == "cf7bc0af346c"
+    assert heads[0] == "07c81d0d70ba"
 
     head_rev = script_dir.get_revision(heads[0])
     assert head_rev is not None
-    assert head_rev.down_revision == "b4f81c9d23e5"
-    assert "add customer order and ticket domain" in head_rev.doc
+    assert head_rev.down_revision == "cf7bc0af346c"
+    assert "add knowledge base models" in head_rev.doc
 
-    auth_rev = script_dir.get_revision(head_rev.down_revision)
+    domain_rev = script_dir.get_revision(head_rev.down_revision)
+    assert domain_rev is not None
+    assert domain_rev.down_revision == "b4f81c9d23e5"
+    assert "add customer order and ticket domain" in domain_rev.doc
+
+    auth_rev = script_dir.get_revision(domain_rev.down_revision)
     assert auth_rev is not None
     assert auth_rev.down_revision == "a6a859a6737c"
     assert "add_auth_and_refresh_tokens" in auth_rev.doc
@@ -58,7 +63,7 @@ def test_migration_revision_metadata_is_valid():
 
 
 def test_model_metadata_registers_all_tables():
-    """Verify Base.metadata has registered all ten domain model tables."""
+    """Verify Base.metadata registers all fourteen application model tables."""
     import app.models  # noqa: F401 Ensure models are loaded
 
     expected_tables = {
@@ -70,12 +75,16 @@ def test_model_metadata_registers_all_tables():
         "orders",
         "order_items",
         "tickets",
+        "knowledge_bases",
+        "knowledge_documents",
+        "knowledge_document_versions",
+        "document_chunks",
         "ticket_messages",
         "ticket_attachments",
     }
     table_names = set(Base.metadata.tables.keys())
     assert expected_tables.issubset(table_names)
-    assert len(expected_tables) == 10
+    assert len(expected_tables) == 14
 
 
 def test_alembic_ini_does_not_expose_credentials():

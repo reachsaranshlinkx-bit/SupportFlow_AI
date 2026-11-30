@@ -3,6 +3,7 @@
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "cf7bc0af346c"
+EXPECTED_HEAD_REVISION: Final[str] = "07c81d0d70ba"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
 
@@ -35,6 +36,11 @@ EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "tickets",
         "ticket_messages",
         "ticket_attachments",
+        # Phase 6 Knowledge Base tables
+        "knowledge_bases",
+        "knowledge_documents",
+        "knowledge_document_versions",
+        "document_chunks",
     }
 )
 
@@ -83,6 +89,23 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
         "ix_ticket_attachments_workspace_id",
         "ix_ticket_attachments_ticket_message_id",
         "uq_ticket_attachments_storage_key",
+        # Phase 6 Knowledge Base indexes
+        "ix_knowledge_bases_workspace_id",
+        "uq_knowledge_bases_single_default",
+        "uq_knowledge_bases_workspace_id_lower_slug",
+        "ix_knowledge_documents_created_by_user_id",
+        "ix_knowledge_documents_knowledge_base_id",
+        "ix_knowledge_documents_workspace_id",
+        "ix_knowledge_documents_workspace_id_category",
+        "ix_knowledge_documents_workspace_id_status",
+        "uq_knowledge_documents_workspace_id_lower_slug",
+        "ix_knowledge_document_versions_author_user_id",
+        "ix_knowledge_document_versions_document_id",
+        "ix_knowledge_document_versions_workspace_id",
+        "ix_knowledge_document_versions_workspace_id_status",
+        "ix_document_chunks_document_id",
+        "ix_document_chunks_version_id",
+        "ix_document_chunks_workspace_id",
     }
 )
 
@@ -171,6 +194,55 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "uq_tickets_workspace_id_id",
         "uq_ticket_messages_workspace_id_id",
         "uq_ticket_attachments_storage_key",
+        # Phase 6 Knowledge Base primary keys
+        "pk_knowledge_bases",
+        "pk_knowledge_documents",
+        "pk_knowledge_document_versions",
+        "pk_document_chunks",
+        # Phase 6 Knowledge Base check constraints
+        "ck_knowledge_bases_slug_format",
+        "ck_knowledge_bases_name_not_empty",
+        "ck_knowledge_documents_slug_format",
+        "ck_knowledge_documents_status_valid",
+        "ck_knowledge_documents_category_not_empty",
+        "ck_knowledge_documents_display_id_not_empty",
+        "ck_knowledge_documents_title_not_empty",
+        "ck_knowledge_document_versions_indexed_status_requires_text",
+        "ck_knowledge_document_versions_upload_source_fields_required",
+        "ck_knowledge_document_versions_text_source_fields_required",
+        "ck_knowledge_document_versions_extracted_text_sha256_format",
+        "ck_knowledge_document_versions_processing_status_valid",
+        "ck_knowledge_document_versions_source_file_sha256_format",
+        "ck_knowledge_document_versions_source_type_valid",
+        "ck_knowledge_document_versions_chunk_count_non_negative",
+        "ck_knowledge_document_versions_version_label_not_empty",
+        "ck_knowledge_document_versions_token_count_non_negative",
+        "ck_knowledge_document_versions_version_number_positive",
+        "ck_document_chunks_char_length_matches_content",
+        "ck_document_chunks_char_length_positive",
+        "ck_document_chunks_chunk_index_non_negative",
+        "ck_document_chunks_content_not_empty",
+        "ck_document_chunks_token_count_positive",
+        # Phase 6 Knowledge Base foreign keys
+        "fk_knowledge_bases_workspace_id_workspaces",
+        "fk_knowledge_documents_created_by_user_id_users",
+        "fk_kdocs_workspace_kb",
+        "fk_knowledge_documents_workspace_id_workspaces",
+        "fk_knowledge_documents_current_version",
+        "fk_knowledge_document_versions_author_user_id_users",
+        "fk_kdoc_versions_ws_doc",
+        "fk_knowledge_document_versions_workspace_id_workspaces",
+        "fk_dchunks_ws_doc_version",
+        "fk_document_chunks_workspace_id_workspaces",
+        # Phase 6 Knowledge Base unique constraints
+        "uq_knowledge_bases_workspace_id_id",
+        "uq_knowledge_documents_workspace_id_display_id",
+        "uq_knowledge_documents_workspace_id_id",
+        "uq_kdoc_versions_ws_doc_id",
+        "uq_kdoc_versions_doc_version",
+        "uq_knowledge_document_versions_workspace_id_id",
+        "uq_document_chunks_workspace_id_id",
+        "uq_document_chunks_version_index",
     }
 )
 
@@ -282,12 +354,12 @@ async def migration_engine() -> AsyncGenerator[AsyncEngine, None]:
     try:
         yield engine
     finally:
-        # Failure recovery: restore supportflow_migration_test to head
+        # Always restore supportflow_migration_test to head.
+        # Propagate recovery failures so pytest reports an unsafe DB state.
         try:
             await run_alembic_command(engine, "upgrade", "head")
-        except Exception:  # noqa: BLE001, S110
-            pass
-        await engine.dispose()
+        finally:
+            await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -334,6 +406,15 @@ async def test_migration_downgrade_to_base(migration_engine: AsyncEngine):
         for expected_con in EXPECTED_CONSTRAINTS:
             assert expected_con not in constraints
 
+        # Verify Phase 6 Knowledge Base tables are removed.
+        knowledge_base_tables = {
+            "knowledge_bases",
+            "knowledge_documents",
+            "knowledge_document_versions",
+            "document_chunks",
+        }
+        assert knowledge_base_tables.isdisjoint(tables)
+
 
 @pytest.mark.asyncio
 async def test_migration_upgrade_from_base_to_head(migration_engine: AsyncEngine):
@@ -366,6 +447,121 @@ async def test_migration_upgrade_from_base_to_head(migration_engine: AsyncEngine
         # Verify all constraints exist (PK, FK, unique, check constraints)
         constraints = await get_public_constraints(conn)
         assert EXPECTED_CONSTRAINTS.issubset(constraints)
+
+
+@pytest.mark.asyncio
+async def test_knowledge_base_migration_backfills_existing_workspaces(
+    migration_engine: AsyncEngine,
+) -> None:
+    """Verify Phase 6 migration creates a default KB for pre-existing workspaces."""
+
+    previous_revision = "cf7bc0af346c"
+    workspace_id = None
+    workspace_slug = f"phase6-backfill-{uuid4().hex[:12]}"
+
+    # 1. Return to the revision immediately before Phase 6.
+    await run_alembic_command(
+        migration_engine,
+        "downgrade",
+        previous_revision,
+    )
+
+    try:
+        # 2. Create a workspace using the pre-Phase-6 schema.
+        async with migration_engine.begin() as conn:
+            await assert_migration_database(conn)
+
+            assert await get_current_revision(conn) == previous_revision
+
+            result = await conn.execute(
+                text(
+                    """
+                    INSERT INTO workspaces (name, slug)
+                    VALUES (:name, :slug)
+                    RETURNING id
+                    """
+                ),
+                {
+                    "name": "Phase 6 Backfill Test",
+                    "slug": workspace_slug,
+                },
+            )
+
+            workspace_id = result.scalar_one()
+
+        # 3. Upgrade to the new Knowledge Base revision.
+        await run_alembic_command(
+            migration_engine,
+            "upgrade",
+            EXPECTED_HEAD_REVISION,
+        )
+
+        # 4. Verify the existing workspace received its default KB.
+        async with migration_engine.connect() as conn:
+            await assert_migration_database(conn)
+
+            assert await get_current_revision(conn) == EXPECTED_HEAD_REVISION
+
+            result = await conn.execute(
+                text(
+                    """
+                    SELECT
+                        name,
+                        slug,
+                        description,
+                        is_default,
+                        deleted_at
+                    FROM knowledge_bases
+                    WHERE workspace_id = :workspace_id
+                      AND is_default = TRUE
+                      AND deleted_at IS NULL
+                    """
+                ),
+                {"workspace_id": workspace_id},
+            )
+
+            knowledge_base = result.mappings().one()
+
+            assert knowledge_base["name"] == "Default Knowledge Base"
+            assert knowledge_base["slug"] == "default"
+            assert knowledge_base["description"] == "Primary workspace knowledge base."
+            assert knowledge_base["is_default"] is True
+            assert knowledge_base["deleted_at"] is None
+
+            # 5. Verify exactly one active default exists.
+            count_result = await conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*)
+                    FROM knowledge_bases
+                    WHERE workspace_id = :workspace_id
+                      AND is_default = TRUE
+                      AND deleted_at IS NULL
+                    """
+                ),
+                {"workspace_id": workspace_id},
+            )
+
+            assert count_result.scalar_one() == 1
+
+    finally:
+        # 6. Always restore the migration-test database to head.
+        try:
+            await run_alembic_command(
+                migration_engine,
+                "upgrade",
+                EXPECTED_HEAD_REVISION,
+            )
+        finally:
+            # Remove the test workspace and its cascaded Knowledge Base.
+            if workspace_id is not None:
+                async with migration_engine.begin() as conn:
+                    await assert_migration_database(conn)
+
+                    await conn.execute(
+                        text("DELETE FROM workspaces WHERE id = :workspace_id"),
+                        {"workspace_id": workspace_id},
+                    )
 
 
 @pytest.mark.asyncio
@@ -462,50 +658,62 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
 async def test_migration_upgrade_with_existing_users_backfill(
     migration_engine: AsyncEngine,
 ):
-    """Test 5: Verify that upgrading to b4f81c9d23e5 safely backfills pre-existing user records."""
+    """Verify auth migration safely backfills pre-existing user records."""
+    legacy_email = f"legacy-{uuid4().hex}@example.com"
+    legacy_full_name = "Legacy Pre-Auth User"
+
     async with migration_engine.connect() as conn:
         await assert_migration_database(conn)
 
-    # 1. Downgrade to base revision a6a859a6737c (pre-auth schema)
+    # 1. Downgrade to the pre-auth schema.
     await run_alembic_command(migration_engine, "downgrade", "a6a859a6737c")
 
     try:
-        async with migration_engine.connect() as conn:
+        async with migration_engine.begin() as conn:
             await assert_migration_database(conn)
-            rev = await get_current_revision(conn)
-            assert rev == "a6a859a6737c"
 
-            # Clean any old test records
-            await conn.execute(text("DELETE FROM workspace_memberships;"))
-            await conn.execute(text("DELETE FROM users;"))
-            await conn.commit()
+            assert await get_current_revision(conn) == "a6a859a6737c"
 
-            # Insert pre-existing user using only Phase 2 columns
+            # Insert only the test's own legacy user.
             await conn.execute(
                 text(
-                    "INSERT INTO users (email, full_name) VALUES ('legacy.user@example.com', 'Legacy Pre-Auth User');"
-                )
+                    """
+                    INSERT INTO users (email, full_name)
+                    VALUES (:email, :full_name)
+                    """
+                ),
+                {
+                    "email": legacy_email,
+                    "full_name": legacy_full_name,
+                },
             )
-            await conn.commit()
 
-        # 2. Upgrade to auth revision b4f81c9d23e5
+        # 2. Upgrade to the auth revision.
         await run_alembic_command(migration_engine, "upgrade", AUTH_REVISION)
 
-        # 3. Verify user record still exists and was backfilled with unusable password hash
+        # 3. Verify the existing user was safely backfilled.
         async with migration_engine.connect() as conn:
             await assert_migration_database(conn)
-            rev = await get_current_revision(conn)
-            assert rev == AUTH_REVISION
 
-            res = await conn.execute(
+            assert await get_current_revision(conn) == AUTH_REVISION
+
+            result = await conn.execute(
                 text(
-                    "SELECT email, full_name, hashed_password, is_verified, last_login_at FROM users WHERE email = 'legacy.user@example.com';"
-                )
+                    """
+                    SELECT email, full_name, hashed_password,
+                           is_verified, last_login_at
+                    FROM users
+                    WHERE email = :email
+                    """
+                ),
+                {"email": legacy_email},
             )
-            row = res.fetchone()
+
+            row = result.fetchone()
+
             assert row is not None
-            assert row[0] == "legacy.user@example.com"
-            assert row[1] == "Legacy Pre-Auth User"
+            assert row[0] == legacy_email
+            assert row[1] == legacy_full_name
             assert (
                 row[2]
                 == "$argon2id$v=19$m=65536,t=3,p=1$unusable_password_hash_placeholder"
@@ -513,32 +721,47 @@ async def test_migration_upgrade_with_existing_users_backfill(
             assert row[3] is False
             assert row[4] is None
 
-        # 4. Verify downgrade to a6a859a6737c drops the column while preserving the user row
-        await run_alembic_command(migration_engine, "downgrade", "a6a859a6737c")
+        # 4. Downgrade and verify the original user record is preserved.
+        await run_alembic_command(
+            migration_engine,
+            "downgrade",
+            "a6a859a6737c",
+        )
 
         async with migration_engine.connect() as conn:
             await assert_migration_database(conn)
-            res = await conn.execute(
-                text(
-                    "SELECT email, full_name FROM users WHERE email = 'legacy.user@example.com';"
-                )
-            )
-            row = res.fetchone()
-            assert row is not None
-            assert row[0] == "legacy.user@example.com"
 
-            # Clean up inserted record
-            await conn.execute(
-                text("DELETE FROM users WHERE email = 'legacy.user@example.com';")
+            result = await conn.execute(
+                text(
+                    """
+                    SELECT email, full_name
+                    FROM users
+                    WHERE email = :email
+                    """
+                ),
+                {"email": legacy_email},
             )
-            await conn.commit()
+
+            row = result.fetchone()
+
+            assert row is not None
+            assert row[0] == legacy_email
+            assert row[1] == legacy_full_name
 
     finally:
-        # Always restore head revision
-        await run_alembic_command(migration_engine, "upgrade", EXPECTED_HEAD_REVISION)
-        async with migration_engine.connect() as conn:
-            await assert_migration_database(conn)
-            # Ensure zero domain rows remain
-            await conn.execute(text("DELETE FROM workspace_memberships;"))
-            await conn.execute(text("DELETE FROM users;"))
-            await conn.commit()
+        # Always attempt to restore the migration-test database to head.
+        try:
+            await run_alembic_command(
+                migration_engine,
+                "upgrade",
+                EXPECTED_HEAD_REVISION,
+            )
+        finally:
+            # Remove only the user created by this test.
+            async with migration_engine.begin() as conn:
+                await assert_migration_database(conn)
+
+                await conn.execute(
+                    text("DELETE FROM users WHERE email = :email"),
+                    {"email": legacy_email},
+                )

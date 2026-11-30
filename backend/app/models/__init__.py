@@ -1,6 +1,15 @@
 """SupportFlow Domain Models."""
 
 from app.models.customer import Customer, CustomerTier
+from app.models.knowledge import (
+    DocumentChunk,
+    KnowledgeBase,
+    KnowledgeDocument,
+    KnowledgeDocumentStatus,
+    KnowledgeDocumentVersion,
+    KnowledgeProcessingStatus,
+    KnowledgeSourceType,
+)
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
 from app.models.order import (
     Order,
@@ -27,6 +36,13 @@ __all__ = [
     "CommunicationChannel",
     "Customer",
     "CustomerTier",
+    "DocumentChunk",
+    "KnowledgeBase",
+    "KnowledgeDocument",
+    "KnowledgeDocumentStatus",
+    "KnowledgeDocumentVersion",
+    "KnowledgeProcessingStatus",
+    "KnowledgeSourceType",
     "MembershipStatus",
     "MessageAuthorType",
     "MessageVisibility",
