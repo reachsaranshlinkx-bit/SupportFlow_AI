@@ -7,3 +7,6 @@ __pycache__/
 .coverage
 htmlcov/
 .env
+
+# Private customer document uploads - never commit stored files
+var/private-documents/

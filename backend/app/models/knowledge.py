@@ -611,6 +611,11 @@ class KnowledgeDocumentVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "processing_status",
         ),
         Index("ix_knowledge_document_versions_author_user_id", "author_user_id"),
+        Index(
+            "ix_kdoc_versions_storage_key",
+            "storage_key",
+            postgresql_where=text("storage_key IS NOT NULL"),
+        ),
         CheckConstraint(
             "processing_status IN ('pending', 'extracting', 'chunking', 'indexed', 'failed')",
             name="processing_status_valid",

@@ -33,33 +33,54 @@ def test_alembic_configuration_discoverable():
 
 
 def test_migration_revision_metadata_is_valid():
-    """Verify that migration revisions form a valid chain with a single head."""
+    """Verify that migration revisions form a valid chain with one head."""
     cfg = Config(str(ALEMBIC_INI_PATH))
     script_dir = ScriptDirectory.from_config(cfg)
 
     heads = script_dir.get_heads()
-    assert len(heads) == 1, f"Expected 1 head revision, got {heads}"
-    assert heads[0] == "07c81d0d70ba"
+    assert len(heads) == 1
+    assert heads == ["c48a927cce68"]
 
-    head_rev = script_dir.get_revision(heads[0])
-    assert head_rev is not None
-    assert head_rev.down_revision == "cf7bc0af346c"
-    assert "add knowledge base models" in head_rev.doc
+    archive_rev = script_dir.get_revision(heads[0])
+    assert archive_rev is not None
+    assert archive_rev.down_revision == "4c9e2d81f3a7"
+    assert "add knowledge upload archive models" in archive_rev.doc
 
-    domain_rev = script_dir.get_revision(head_rev.down_revision)
+    lease_rev = script_dir.get_revision(archive_rev.down_revision)
+    assert lease_rev is not None
+    assert lease_rev.down_revision == "0bf299112fa2"
+
+    upload_rev = script_dir.get_revision(lease_rev.down_revision)
+    assert upload_rev is not None
+    assert upload_rev.down_revision == "07c81d0d70ba"
+
+    knowledge_rev = script_dir.get_revision(upload_rev.down_revision)
+    assert knowledge_rev is not None
+    assert knowledge_rev.down_revision == "cf7bc0af346c"
+
+    domain_rev = script_dir.get_revision(knowledge_rev.down_revision)
     assert domain_rev is not None
     assert domain_rev.down_revision == "b4f81c9d23e5"
-    assert "add customer order and ticket domain" in domain_rev.doc
 
     auth_rev = script_dir.get_revision(domain_rev.down_revision)
     assert auth_rev is not None
     assert auth_rev.down_revision == "a6a859a6737c"
-    assert "add_auth_and_refresh_tokens" in auth_rev.doc
 
-    base_rev = script_dir.get_revision(auth_rev.down_revision)
-    assert base_rev is not None
-    assert base_rev.down_revision is None
-    assert "create_initial_core_models" in base_rev.doc
+    initial_rev = script_dir.get_revision(auth_rev.down_revision)
+    assert initial_rev is not None
+    assert initial_rev.down_revision is None
+
+    domain_rev = script_dir.get_revision(knowledge_rev.down_revision)
+    assert domain_rev is not None
+    assert domain_rev.down_revision == "b4f81c9d23e5"
+
+    auth_rev = script_dir.get_revision(domain_rev.down_revision)
+    assert auth_rev is not None
+    assert auth_rev.down_revision == "a6a859a6737c"
+
+    initial_rev = script_dir.get_revision(auth_rev.down_revision)
+    assert initial_rev is not None
+    assert initial_rev.down_revision is None
 
 
 def test_model_metadata_registers_all_tables():

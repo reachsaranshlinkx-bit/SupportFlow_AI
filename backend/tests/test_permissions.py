@@ -1,7 +1,7 @@
 """Unit tests for RBAC Core Policy Engine (Milestone 5 Step 1).
 
 Covers:
-- All 44 role-permission combinations
+- All 48 role-permission combinations
 - Specific role capabilities and restrictions (Owner, Admin, Agent, Viewer)
 - Role inheritance and hierarchy invariants
 - Invalid role and permission error handling
@@ -19,9 +19,9 @@ from app.core.permissions import (
 )
 from app.models.membership import WorkspaceRole
 
-# Expected permission matrix for all 44 combinations (4 roles x 11 permissions)
+# Expected permission matrix for all 48 combinations (4 roles x 12 permissions)
 EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
-    # Owner (all 11 permissions)
+    # Owner (all 12 permissions)
     (WorkspaceRole.OWNER, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.OWNER, WorkspacePermission.WORKSPACE_UPDATE): True,
     (WorkspaceRole.OWNER, WorkspacePermission.WORKSPACE_DELETE): True,
@@ -33,7 +33,8 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.OWNER, WorkspacePermission.TICKET_CREATE): True,
     (WorkspaceRole.OWNER, WorkspacePermission.TICKET_UPDATE): True,
     (WorkspaceRole.OWNER, WorkspacePermission.TICKET_DELETE): True,
-    # Admin (10 permissions, no WORKSPACE_DELETE)
+    (WorkspaceRole.OWNER, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): True,
+    # Admin (11 permissions, no WORKSPACE_DELETE)
     (WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_UPDATE): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_DELETE): False,
@@ -45,6 +46,7 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.ADMIN, WorkspacePermission.TICKET_CREATE): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.TICKET_UPDATE): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.TICKET_DELETE): True,
+    (WorkspaceRole.ADMIN, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): True,
     # Agent (5 permissions)
     (WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_UPDATE): False,
@@ -57,6 +59,7 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.AGENT, WorkspacePermission.TICKET_CREATE): True,
     (WorkspaceRole.AGENT, WorkspacePermission.TICKET_UPDATE): True,
     (WorkspaceRole.AGENT, WorkspacePermission.TICKET_DELETE): False,
+    (WorkspaceRole.AGENT, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): False,
     # Viewer (3 permissions)
     (WorkspaceRole.VIEWER, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.VIEWER, WorkspacePermission.WORKSPACE_UPDATE): False,
@@ -69,11 +72,11 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.VIEWER, WorkspacePermission.TICKET_CREATE): False,
     (WorkspaceRole.VIEWER, WorkspacePermission.TICKET_UPDATE): False,
     (WorkspaceRole.VIEWER, WorkspacePermission.TICKET_DELETE): False,
+    (WorkspaceRole.VIEWER, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): False,
 }
 
 MATRIX_PARAMS = [
-    (role, perm, expected)
-    for (role, perm), expected in EXPECTED_PERMISSIONS.items()
+    (role, perm, expected) for (role, perm), expected in EXPECTED_PERMISSIONS.items()
 ]
 
 
@@ -82,7 +85,7 @@ MATRIX_PARAMS = [
     MATRIX_PARAMS,
     ids=[f"{r.value}_{p.value}" for (r, p), _ in EXPECTED_PERMISSIONS.items()],
 )
-def test_all_44_role_permission_combinations(
+def test_all_48_role_permission_combinations(
     role: WorkspaceRole,
     permission: WorkspacePermission,
     expected: bool,
@@ -92,45 +95,93 @@ def test_all_44_role_permission_combinations(
 
 
 def test_matrix_covers_all_combinations() -> None:
-    """Ensure the matrix param list strictly contains all 44 combinations."""
+    """Ensure the matrix param list strictly contains all 48 combinations."""
     all_roles = list(WorkspaceRole)
     all_perms = list(WorkspacePermission)
     assert len(all_roles) == 4
-    assert len(all_perms) == 11
-    assert len(EXPECTED_PERMISSIONS) == 44
+    assert len(all_perms) == 12
+    assert len(EXPECTED_PERMISSIONS) == 48
 
 
-def test_owner_has_all_11_permissions() -> None:
-    """Owner must possess all 11 defined workspace permissions."""
+def test_owner_has_all_permissions() -> None:
+    """Owner must possess all 12 defined workspace permissions."""
     owner_perms = ROLE_PERMISSIONS[WorkspaceRole.OWNER]
-    assert len(owner_perms) == 11
+    assert len(owner_perms) == 12
     assert owner_perms == frozenset(WorkspacePermission)
     for perm in WorkspacePermission:
         assert has_workspace_permission(WorkspaceRole.OWNER, perm) is True
 
 
 def test_admin_does_not_have_workspace_delete() -> None:
-    """Admin must possess 10 permissions, strictly excluding workspace:delete."""
+    """Admin must possess 11 permissions, strictly excluding workspace:delete."""
     admin_perms = ROLE_PERMISSIONS[WorkspaceRole.ADMIN]
-    assert len(admin_perms) == 10
+    assert len(admin_perms) == 11
     assert WorkspacePermission.WORKSPACE_DELETE not in admin_perms
-    assert has_workspace_permission(WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_DELETE) is False
-    assert has_workspace_permission(WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_UPDATE) is True
+    assert (
+        has_workspace_permission(
+            WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_DELETE
+        )
+        is False
+    )
+    assert (
+        has_workspace_permission(
+            WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_UPDATE
+        )
+        is True
+    )
 
 
 def test_agent_cannot_invite_members_or_update_roles() -> None:
     """Agent cannot invite, update, or remove members, or delete workspaces."""
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_INVITE) is False
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_UPDATE_ROLE) is False
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_REMOVE) is False
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_UPDATE) is False
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_DELETE) is False
+    assert (
+        has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_INVITE)
+        is False
+    )
+    assert (
+        has_workspace_permission(
+            WorkspaceRole.AGENT, WorkspacePermission.MEMBER_UPDATE_ROLE
+        )
+        is False
+    )
+    assert (
+        has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_REMOVE)
+        is False
+    )
+    assert (
+        has_workspace_permission(
+            WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_UPDATE
+        )
+        is False
+    )
+    assert (
+        has_workspace_permission(
+            WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_DELETE
+        )
+        is False
+    )
     # Allowed agent operations
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_READ) is True
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_READ) is True
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.TICKET_READ) is True
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.TICKET_CREATE) is True
-    assert has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.TICKET_UPDATE) is True
+    assert (
+        has_workspace_permission(
+            WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_READ
+        )
+        is True
+    )
+    assert (
+        has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.MEMBER_READ)
+        is True
+    )
+    assert (
+        has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.TICKET_READ)
+        is True
+    )
+    assert (
+        has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.TICKET_CREATE)
+        is True
+    )
+    assert (
+        has_workspace_permission(WorkspaceRole.AGENT, WorkspacePermission.TICKET_UPDATE)
+        is True
+    )
 
 
 def test_viewer_has_only_three_read_permissions() -> None:
@@ -233,39 +284,47 @@ def test_string_and_enum_interoperability() -> None:
     )
     # Str + Enum
     assert (
-        has_workspace_permission(
-            "owner", WorkspacePermission.WORKSPACE_DELETE
-        )
-        is True
+        has_workspace_permission("owner", WorkspacePermission.WORKSPACE_DELETE) is True
     )
     # Enum + Str
-    assert (
-        has_workspace_permission(
-            WorkspaceRole.OWNER, "workspace:delete"
-        )
-        is True
-    )
+    assert has_workspace_permission(WorkspaceRole.OWNER, "workspace:delete") is True
     # Str + Str
-    assert (
-        has_workspace_permission(
-            "owner", "workspace:delete"
-        )
-        is True
-    )
+    assert has_workspace_permission("owner", "workspace:delete") is True
 
     # Denied permission: Str + Str
-    assert (
-        has_workspace_permission(
-            "admin", "workspace:delete"
-        )
-        is False
-    )
+    assert has_workspace_permission("admin", "workspace:delete") is False
     # Denied permission: Str + Enum
+    assert has_workspace_permission("agent", WorkspacePermission.MEMBER_INVITE) is False
+
+
+def test_knowledge_document_create_permission_role_outcomes() -> None:
+    """KNOWLEDGE_DOCUMENT_CREATE must be granted to Owner and Admin only."""
+    perm = WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE
+    # Granted
+    assert has_workspace_permission(WorkspaceRole.OWNER, perm) is True
+    assert has_workspace_permission(WorkspaceRole.ADMIN, perm) is True
+    # Denied
+    assert has_workspace_permission(WorkspaceRole.AGENT, perm) is False
+    assert has_workspace_permission(WorkspaceRole.VIEWER, perm) is False
+
+
+@pytest.mark.parametrize(
+    "role,expected",
+    [
+        (WorkspaceRole.OWNER, True),
+        (WorkspaceRole.ADMIN, True),
+        (WorkspaceRole.AGENT, False),
+        (WorkspaceRole.VIEWER, False),
+    ],
+    ids=["owner", "admin", "agent", "viewer"],
+)
+def test_knowledge_document_create_all_roles(
+    role: WorkspaceRole, expected: bool
+) -> None:
+    """Parametrized check for all 4 roles against KNOWLEDGE_DOCUMENT_CREATE."""
     assert (
-        has_workspace_permission(
-            "agent", WorkspacePermission.MEMBER_INVITE
-        )
-        is False
+        has_workspace_permission(role, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE)
+        is expected
     )
 
 

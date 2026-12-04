@@ -1,54 +1,65 @@
 import ipaddress
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Final
 
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 
-DISALLOWED_PRODUCTION_DATABASES: Final[frozenset[str]] = frozenset({
-    "supportflow_dev",
-    "supportflow_test",
-    "supportflow_migration_test",
-    "postgres",
-    "template0",
-    "template1",
-})
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
-INSECURE_OR_PLACEHOLDER_PASSWORDS: Final[frozenset[str]] = frozenset({
-    "postgres",
-    "local-development-only-change-this",
-    "change-this",
-    "password",
-    "admin",
-    "root",
-    "your-password-here",
-    "placeholder",
-    "123456",
-    "secret",
-})
+DISALLOWED_PRODUCTION_DATABASES: Final[frozenset[str]] = frozenset(
+    {
+        "supportflow_dev",
+        "supportflow_test",
+        "supportflow_migration_test",
+        "postgres",
+        "template0",
+        "template1",
+    }
+)
 
-INSECURE_OR_PLACEHOLDER_SECRETS: Final[frozenset[str]] = frozenset({
-    "local-development-jwt-secret-key-change-this-in-production-min32chars",
-    "secret",
-    "changeme",
-    "change-this",
-    "jwt-secret",
-    "password",
-    "admin",
-    "placeholder",
-    "your-jwt-secret-here",
-    "12345678901234567890123456789012",
-    "test-secret-key-change-in-production",
-    "your-secret-key",
-    "default-secret-key",
-})
+INSECURE_OR_PLACEHOLDER_PASSWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "postgres",
+        "local-development-only-change-this",
+        "change-this",
+        "password",
+        "admin",
+        "root",
+        "your-password-here",
+        "placeholder",
+        "123456",
+        "secret",
+    }
+)
 
-ALLOWED_JWT_ALGORITHMS: Final[frozenset[str]] = frozenset({
-    "HS256",
-    "HS384",
-    "HS512",
-})
+INSECURE_OR_PLACEHOLDER_SECRETS: Final[frozenset[str]] = frozenset(
+    {
+        "local-development-jwt-secret-key-change-this-in-production-min32chars",
+        "secret",
+        "changeme",
+        "change-this",
+        "jwt-secret",
+        "password",
+        "admin",
+        "placeholder",
+        "your-jwt-secret-here",
+        "12345678901234567890123456789012",
+        "test-secret-key-change-in-production",
+        "your-secret-key",
+        "default-secret-key",
+    }
+)
+
+ALLOWED_JWT_ALGORITHMS: Final[frozenset[str]] = frozenset(
+    {
+        "HS256",
+        "HS384",
+        "HS512",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -78,7 +89,9 @@ class Settings(BaseSettings):
     DB_ECHO: bool = False
 
     # JWT & Session Authentication Settings
-    JWT_SECRET_KEY: str = "local-development-jwt-secret-key-change-this-in-production-min32chars"
+    JWT_SECRET_KEY: str = (
+        "local-development-jwt-secret-key-change-this-in-production-min32chars"
+    )
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -92,6 +105,25 @@ class Settings(BaseSettings):
 
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_FAIL_OPEN: bool = True
+
+    # Document Storage Settings
+    DOCUMENT_STORAGE_BACKEND: str = "local"
+
+    DOCUMENT_STORAGE_ROOT: Path = BACKEND_ROOT / "var" / "private-documents"
+
+    DOCUMENT_STORAGE_MAX_FILE_BYTES: int = 25 * 1024 * 1024
+
+    # Upload Lease & Recovery Worker Settings
+    UPLOAD_LEASE_SECONDS: int = 120
+    UPLOAD_HEARTBEAT_INTERVAL_SECONDS: int = 30
+    UPLOAD_RECOVERY_BATCH_SIZE: int = 50
+    UPLOAD_RECOVERY_LEASE_SECONDS: int = 120
+    UPLOAD_RECOVERY_HEARTBEAT_INTERVAL_SECONDS: int = 30
+    UPLOAD_RECOVERY_PREPARED_GRACE_SECONDS: int = 300
+    UPLOAD_RECOVERY_STORED_GRACE_SECONDS: int = 300
+    UPLOAD_RECOVERY_MAX_ATTEMPTS: int = 5
+    UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS: int = 30
+    UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS: int = 1800
 
     # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
     # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
@@ -107,6 +139,151 @@ class Settings(BaseSettings):
     RATE_LIMIT_REGISTER_IP: tuple[int, int] = (5, 60)
     RATE_LIMIT_REFRESH_IP: tuple[int, int] = (30, 60)
     RATE_LIMIT_DEFAULT_IP: tuple[int, int] = (100, 60)
+
+    @field_validator("DOCUMENT_STORAGE_BACKEND")
+    @classmethod
+    def validate_document_storage_backend(cls, value: str) -> str:
+        """Allow only implemented storage providers."""
+        if not isinstance(value, str):
+            raise ValueError(  # noqa: TRY004
+                "DOCUMENT_STORAGE_BACKEND must be a string."
+            )
+
+        normalized = value.strip().lower()
+
+        if normalized != "local":
+            raise ValueError(
+                "Only the local document storage backend is currently supported."
+            )
+
+        return normalized
+
+    @field_validator("DOCUMENT_STORAGE_ROOT", mode="before")
+    @classmethod
+    def validate_document_storage_root(cls, value: Any) -> Path:
+        """Normalize document storage root to an absolute backend path."""
+        if not isinstance(value, (str, Path)):
+            raise ValueError(  # noqa: TRY004
+                "DOCUMENT_STORAGE_ROOT must be a valid filesystem path."
+            )
+
+        raw_path = str(value).strip()
+
+        if not raw_path:
+            raise ValueError("DOCUMENT_STORAGE_ROOT must not be empty.")
+
+        path = Path(raw_path).expanduser()
+
+        if not path.is_absolute():
+            path = BACKEND_ROOT / path
+
+        return path
+
+    @field_validator("DOCUMENT_STORAGE_MAX_FILE_BYTES", mode="before")
+    @classmethod
+    def validate_document_storage_max_file_bytes(cls, value: Any) -> int:
+        """Require a positive integer upload limit."""
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                "DOCUMENT_STORAGE_MAX_FILE_BYTES must be a positive integer."
+            )
+
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, str) and value.strip().isdecimal():
+            parsed = int(value.strip())
+        else:
+            raise ValueError(
+                "DOCUMENT_STORAGE_MAX_FILE_BYTES must be a positive integer."
+            )
+
+        if parsed <= 0:
+            raise ValueError(
+                "DOCUMENT_STORAGE_MAX_FILE_BYTES must be greater than zero."
+            )
+
+        return parsed
+
+        return parsed
+
+    @field_validator(
+        "UPLOAD_LEASE_SECONDS",
+        "UPLOAD_HEARTBEAT_INTERVAL_SECONDS",
+        "UPLOAD_RECOVERY_BATCH_SIZE",
+        "UPLOAD_RECOVERY_LEASE_SECONDS",
+        "UPLOAD_RECOVERY_HEARTBEAT_INTERVAL_SECONDS",
+        "UPLOAD_RECOVERY_MAX_ATTEMPTS",
+        "UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS",
+        "UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def validate_positive_recovery_int(cls, v: Any, info: ValidationInfo) -> int:
+        if isinstance(v, bool):
+            raise ValueError(  # noqa: TRY004
+                f"{info.field_name} must be a positive integer, got {v}."
+            )
+        if isinstance(v, int):
+            parsed = v
+        elif isinstance(v, str) and v.strip().isdecimal():
+            parsed = int(v.strip())
+        else:
+            raise ValueError(f"{info.field_name} must be a positive integer, got {v}.")
+        if parsed <= 0:
+            raise ValueError(
+                f"{info.field_name} must be a positive integer, got {parsed}."
+            )
+        return parsed
+
+    @field_validator(
+        "UPLOAD_RECOVERY_PREPARED_GRACE_SECONDS",
+        "UPLOAD_RECOVERY_STORED_GRACE_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def validate_non_negative_recovery_int(cls, v: Any, info: ValidationInfo) -> int:
+        if isinstance(v, bool):
+            raise ValueError(  # noqa: TRY004
+                f"{info.field_name} must be a non-negative integer, got {v}."
+            )
+        if isinstance(v, int):
+            parsed = v
+        elif isinstance(v, str) and v.strip().isdecimal():
+            parsed = int(v.strip())
+        else:
+            raise ValueError(
+                f"{info.field_name} must be a non-negative integer, got {v}."
+            )
+        if parsed < 0:
+            raise ValueError(
+                f"{info.field_name} must be a non-negative integer, got {parsed}."
+            )
+        return parsed
+
+    @model_validator(mode="after")
+    def validate_recovery_backoff_bounds(self) -> "Settings":
+        if self.UPLOAD_HEARTBEAT_INTERVAL_SECONDS >= self.UPLOAD_LEASE_SECONDS:
+            raise ValueError(
+                "UPLOAD_HEARTBEAT_INTERVAL_SECONDS must be strictly less than "
+                "UPLOAD_LEASE_SECONDS."
+            )
+        if (
+            self.UPLOAD_RECOVERY_HEARTBEAT_INTERVAL_SECONDS
+            >= self.UPLOAD_RECOVERY_LEASE_SECONDS
+        ):
+            raise ValueError(
+                "UPLOAD_RECOVERY_HEARTBEAT_INTERVAL_SECONDS must be strictly less than "
+                "UPLOAD_RECOVERY_LEASE_SECONDS."
+            )
+        if (
+            self.UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS
+            < self.UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS
+        ):
+            raise ValueError(
+                "UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS must be greater than or equal to "
+                "UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS."
+            )
+        return self
 
     @field_validator("REDIS_URL")
     @classmethod
@@ -143,7 +320,9 @@ class Settings(BaseSettings):
         validated: list[str] = []
         for entry in v:
             if not isinstance(entry, str) or not entry.strip():
-                raise ValueError("RATE_LIMIT_TRUSTED_PROXIES contains invalid or empty entry.")
+                raise ValueError(
+                    "RATE_LIMIT_TRUSTED_PROXIES contains invalid or empty entry."
+                )
             clean_entry = entry.strip()
             try:
                 net = ipaddress.ip_network(clean_entry, strict=False)
@@ -185,14 +364,22 @@ class Settings(BaseSettings):
         "RATE_LIMIT_DEFAULT_IP",
     )
     @classmethod
-    def validate_rate_limit_values(cls, v: tuple[int, int], info: ValidationInfo) -> tuple[int, int]:
+    def validate_rate_limit_values(
+        cls, v: tuple[int, int], info: ValidationInfo
+    ) -> tuple[int, int]:
         if not isinstance(v, tuple) or len(v) != 2:
-            raise ValueError(f"{info.field_name} must be a pair of (max_requests, window_seconds).")
+            raise ValueError(
+                f"{info.field_name} must be a pair of (max_requests, window_seconds)."
+            )
         limit, window = v
         if not isinstance(limit, int) or limit <= 0:
-            raise ValueError(f"{info.field_name} max_requests must be a positive integer, got {limit}.")
+            raise ValueError(
+                f"{info.field_name} max_requests must be a positive integer, got {limit}."
+            )
         if not isinstance(window, int) or window <= 0:
-            raise ValueError(f"{info.field_name} window_seconds must be a positive integer, got {window}.")
+            raise ValueError(
+                f"{info.field_name} window_seconds must be a positive integer, got {window}."
+            )
         return (limit, window)
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
@@ -320,7 +507,9 @@ class Settings(BaseSettings):
                 "Production configuration error: POSTGRES_PORT must be explicitly configured "
                 "in production when DATABASE_URL is not set."
             )
-        if not isinstance(self.POSTGRES_PORT, int) or not (1 <= self.POSTGRES_PORT <= 65535):
+        if not isinstance(self.POSTGRES_PORT, int) or not (
+            1 <= self.POSTGRES_PORT <= 65535
+        ):
             raise ValueError(
                 f"Production configuration error: POSTGRES_PORT must be a valid TCP port between 1 and 65535, "
                 f"got {self.POSTGRES_PORT}."
@@ -378,12 +567,18 @@ class Settings(BaseSettings):
                 f"Supported algorithms are: {', '.join(sorted(ALLOWED_JWT_ALGORITHMS))}."
             )
 
-        if not isinstance(self.ACCESS_TOKEN_EXPIRE_MINUTES, int) or self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+        if (
+            not isinstance(self.ACCESS_TOKEN_EXPIRE_MINUTES, int)
+            or self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0
+        ):
             raise ValueError(
                 f"ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer, got {self.ACCESS_TOKEN_EXPIRE_MINUTES}."
             )
 
-        if not isinstance(self.REFRESH_TOKEN_EXPIRE_DAYS, int) or self.REFRESH_TOKEN_EXPIRE_DAYS <= 0:
+        if (
+            not isinstance(self.REFRESH_TOKEN_EXPIRE_DAYS, int)
+            or self.REFRESH_TOKEN_EXPIRE_DAYS <= 0
+        ):
             raise ValueError(
                 f"REFRESH_TOKEN_EXPIRE_DAYS must be a positive integer, got {self.REFRESH_TOKEN_EXPIRE_DAYS}."
             )
@@ -479,7 +674,9 @@ class Settings(BaseSettings):
             )
 
         if not url.host or not url.host.strip():
-            raise ValueError("MIGRATION_DATABASE_URL must include a non-empty database host.")
+            raise ValueError(
+                "MIGRATION_DATABASE_URL must include a non-empty database host."
+            )
 
         if not url.database or not url.database.strip():
             raise ValueError("MIGRATION_DATABASE_URL must specify a target database.")
@@ -488,7 +685,9 @@ class Settings(BaseSettings):
             raise ValueError("MIGRATION_DATABASE_URL must include a username.")
 
         if not url.password or not url.password.strip():
-            raise ValueError("MIGRATION_DATABASE_URL must include a non-empty password.")
+            raise ValueError(
+                "MIGRATION_DATABASE_URL must include a non-empty password."
+            )
 
         if self.is_production:
             clean_db = url.database.strip().lower()

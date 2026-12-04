@@ -10,6 +10,15 @@ from app.models.knowledge import (
     KnowledgeProcessingStatus,
     KnowledgeSourceType,
 )
+from app.models.knowledge_upload import (
+    KnowledgeDocumentUploadOperation,
+    KnowledgeDocumentUploadOperationStatus,
+)
+from app.models.knowledge_upload_archive import (
+    KnowledgeDocumentUploadArchiveBatch,
+    KnowledgeDocumentUploadArchiveEvent,
+    KnowledgeDocumentUploadArchiveItem,
+)
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
 from app.models.order import (
     Order,
@@ -40,6 +49,11 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeDocument",
     "KnowledgeDocumentStatus",
+    "KnowledgeDocumentUploadArchiveBatch",
+    "KnowledgeDocumentUploadArchiveEvent",
+    "KnowledgeDocumentUploadArchiveItem",
+    "KnowledgeDocumentUploadOperation",
+    "KnowledgeDocumentUploadOperationStatus",
     "KnowledgeDocumentVersion",
     "KnowledgeProcessingStatus",
     "KnowledgeSourceType",

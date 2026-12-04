@@ -28,7 +28,12 @@ from app.core.token import create_access_token
 from app.db.session import get_db_session
 from app.main import app
 from app.models.knowledge import KnowledgeBase
-from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
+from app.models.knowledge_upload import KnowledgeDocumentUploadOperation
+from app.models.membership import (
+    MembershipStatus,
+    WorkspaceMembership,
+    WorkspaceRole,
+)
 from app.models.token import RefreshToken
 from app.models.user import User
 from app.models.workspace import Workspace
@@ -42,7 +47,9 @@ pytestmark = pytest.mark.integration
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[None, None]:
+async def cleanup_database_tables(
+    test_engine: AsyncEngine,
+) -> AsyncGenerator[None, None]:
     """Ensure database tables are completely clean before and after every integration test.
 
     Strictly validates current_database() == 'supportflow_test' before executing any statements.
@@ -56,10 +63,14 @@ async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[No
 
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
+
+        # Upload operations have RESTRICT foreign keys to knowledge bases
+        # and workspaces, so remove them before their parent records.
+        await conn.execute(text("DELETE FROM knowledge_document_upload_operations;"))
+
         await conn.execute(text("DELETE FROM knowledge_bases;"))
         await conn.execute(text("DELETE FROM workspaces;"))
         await conn.execute(text("DELETE FROM users;"))
-
     yield
 
     async with test_engine.begin() as conn:
@@ -71,13 +82,20 @@ async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[No
 
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
+
+        # Upload operations have RESTRICT foreign keys to knowledge bases
+        # and workspaces, so remove them before their parent records.
+        await conn.execute(text("DELETE FROM knowledge_document_upload_operations;"))
+
         await conn.execute(text("DELETE FROM knowledge_bases;"))
         await conn.execute(text("DELETE FROM workspaces;"))
         await conn.execute(text("DELETE FROM users;"))
 
 
 @pytest_asyncio.fixture
-async def integration_sessionmaker(test_engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+async def integration_sessionmaker(
+    test_engine: AsyncEngine,
+) -> async_sessionmaker[AsyncSession]:
     """Provide an async session factory bound strictly to supportflow_test."""
     return async_sessionmaker(
         bind=test_engine,
@@ -156,7 +174,11 @@ def _extract_error_detail(resp) -> str:
     """Extract human-readable error detail from FastAPI standard or custom error responses."""
     data = resp.json()
     if isinstance(data, dict):
-        if "error" in data and isinstance(data["error"], dict) and "message" in data["error"]:
+        if (
+            "error" in data
+            and isinstance(data["error"], dict)
+            and "message" in data["error"]
+        ):
             return data["error"]["message"]
         if "detail" in data:
             return data["detail"]
@@ -277,15 +299,11 @@ async def test_slug_collision_and_rollback(
 
     # Verify no orphan workspace, membership or Knowledge Base exists
     async with integration_sessionmaker() as db:
-        ws_count = (
-            await db.execute(select(func.count(Workspace.id)))
-        ).scalar_one()
+        ws_count = (await db.execute(select(func.count(Workspace.id)))).scalar_one()
         assert ws_count == 1
 
         mem_count = (
-            await db.execute(
-                select(func.count(WorkspaceMembership.id))
-            )
+            await db.execute(select(func.count(WorkspaceMembership.id)))
         ).scalar_one()
         assert mem_count == 1
 
@@ -308,6 +326,8 @@ async def test_slug_collision_and_rollback(
     )
     assert resp_patch.status_code == 409
     assert _extract_error_detail(resp_patch) == "Workspace slug already taken"
+
+
 @pytest.mark.asyncio
 async def test_unverified_user_rejection_and_m4_me_compatibility(
     client: AsyncClient,
@@ -361,8 +381,12 @@ async def test_anti_idor_404_for_foreign_missing_and_soft_deleted_workspaces(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """4. Anti-IDOR 404 for foreign, missing, and soft-deleted workspaces."""
-    user_a = await _create_user(integration_sessionmaker, email="user_a_idor@supportflow.io")
-    user_b = await _create_user(integration_sessionmaker, email="user_b_idor@supportflow.io")
+    user_a = await _create_user(
+        integration_sessionmaker, email="user_a_idor@supportflow.io"
+    )
+    user_b = await _create_user(
+        integration_sessionmaker, email="user_b_idor@supportflow.io"
+    )
 
     # User A creates Workspace A
     res_a = await client.post(
@@ -454,7 +478,9 @@ async def test_role_permission_hierarchy(
         await db.commit()
 
     # A. Owner has full permissions
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(owner))).status_code == 200
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(owner))
+    ).status_code == 200
     assert (
         await client.patch(
             f"/api/v1/workspaces/{ws_id}",
@@ -462,7 +488,11 @@ async def test_role_permission_hierarchy(
             headers=_auth_headers(owner),
         )
     ).status_code == 200
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}/members", headers=_auth_headers(owner))).status_code == 200
+    assert (
+        await client.get(
+            f"/api/v1/workspaces/{ws_id}/members", headers=_auth_headers(owner)
+        )
+    ).status_code == 200
 
     # B. Admin can update workspace name, but CANNOT delete workspace
     assert (
@@ -472,13 +502,21 @@ async def test_role_permission_hierarchy(
             headers=_auth_headers(admin),
         )
     ).status_code == 200
-    del_admin = await client.delete(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(admin))
+    del_admin = await client.delete(
+        f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(admin)
+    )
     assert del_admin.status_code == 403
     assert _extract_error_detail(del_admin) == "Insufficient workspace permissions"
 
     # C. Agent can read, but CANNOT update workspace, CANNOT delete workspace, CANNOT invite
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(agent))).status_code == 200
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}/members", headers=_auth_headers(agent))).status_code == 200
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(agent))
+    ).status_code == 200
+    assert (
+        await client.get(
+            f"/api/v1/workspaces/{ws_id}/members", headers=_auth_headers(agent)
+        )
+    ).status_code == 200
     patch_agent = await client.patch(
         f"/api/v1/workspaces/{ws_id}",
         json={"name": "Agent Hack"},
@@ -493,8 +531,14 @@ async def test_role_permission_hierarchy(
     assert invite_agent.status_code == 403
 
     # D. Viewer can read, but CANNOT update, invite, or modify roles
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(viewer))).status_code == 200
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}/members", headers=_auth_headers(viewer))).status_code == 200
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws_id}", headers=_auth_headers(viewer))
+    ).status_code == 200
+    assert (
+        await client.get(
+            f"/api/v1/workspaces/{ws_id}/members", headers=_auth_headers(viewer)
+        )
+    ).status_code == 200
     patch_viewer = await client.patch(
         f"/api/v1/workspaces/{ws_id}",
         json={"name": "Viewer Hack"},
@@ -517,10 +561,16 @@ async def test_admin_invitation_and_role_escalation_restrictions(
     """6. Admin invitation and role-escalation restrictions."""
     owner = await _create_user(integration_sessionmaker, email="owner_esc@sf.io")
     admin = await _create_user(integration_sessionmaker, email="admin_esc@sf.io")
-    other_admin = await _create_user(integration_sessionmaker, email="other_admin_esc@sf.io")
+    other_admin = await _create_user(
+        integration_sessionmaker, email="other_admin_esc@sf.io"
+    )
     agent = await _create_user(integration_sessionmaker, email="agent_esc@sf.io")
-    candidate_agent = await _create_user(integration_sessionmaker, email="cand_agent@sf.io")
-    candidate_admin = await _create_user(integration_sessionmaker, email="cand_admin@sf.io")
+    candidate_agent = await _create_user(
+        integration_sessionmaker, email="cand_agent@sf.io"
+    )
+    candidate_admin = await _create_user(
+        integration_sessionmaker, email="cand_admin@sf.io"
+    )
 
     # Create workspace with owner
     res_ws = await client.post(
@@ -532,26 +582,28 @@ async def test_admin_invitation_and_role_escalation_restrictions(
 
     # Add admin and agent
     async with integration_sessionmaker() as db:
-        db.add_all([
-            WorkspaceMembership(
-                workspace_id=uuid.UUID(ws_id),
-                user_id=admin.id,
-                role=WorkspaceRole.ADMIN,
-                status=MembershipStatus.ACTIVE,
-            ),
-            WorkspaceMembership(
-                workspace_id=uuid.UUID(ws_id),
-                user_id=other_admin.id,
-                role=WorkspaceRole.ADMIN,
-                status=MembershipStatus.ACTIVE,
-            ),
-            WorkspaceMembership(
-                workspace_id=uuid.UUID(ws_id),
-                user_id=agent.id,
-                role=WorkspaceRole.AGENT,
-                status=MembershipStatus.ACTIVE,
-            ),
-        ])
+        db.add_all(
+            [
+                WorkspaceMembership(
+                    workspace_id=uuid.UUID(ws_id),
+                    user_id=admin.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=uuid.UUID(ws_id),
+                    user_id=other_admin.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=uuid.UUID(ws_id),
+                    user_id=agent.id,
+                    role=WorkspaceRole.AGENT,
+                    status=MembershipStatus.ACTIVE,
+                ),
+            ]
+        )
         await db.commit()
 
     admin_headers = _auth_headers(admin)
@@ -571,7 +623,10 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=admin_headers,
     )
     assert resp_inv_admin.status_code == 403
-    assert _extract_error_detail(resp_inv_admin) == "Admins cannot invite users as administrator or owner"
+    assert (
+        _extract_error_detail(resp_inv_admin)
+        == "Admins cannot invite users as administrator or owner"
+    )
 
     # 3. Inviting as owner is rejected (400)
     resp_inv_owner = await client.post(
@@ -580,7 +635,10 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=admin_headers,
     )
     assert resp_inv_owner.status_code == 400
-    assert _extract_error_detail(resp_inv_owner) == "Cannot invite another user as workspace owner"
+    assert (
+        _extract_error_detail(resp_inv_owner)
+        == "Cannot invite another user as workspace owner"
+    )
 
     # 4. Admin CANNOT promote agent to admin (403)
     resp_promote_admin = await client.patch(
@@ -589,7 +647,10 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=admin_headers,
     )
     assert resp_promote_admin.status_code == 403
-    assert _extract_error_detail(resp_promote_admin) == "Admins can only assign agent or viewer roles"
+    assert (
+        _extract_error_detail(resp_promote_admin)
+        == "Admins can only assign agent or viewer roles"
+    )
 
     # 5. Admin CANNOT promote agent to owner (403)
     resp_promote_owner = await client.patch(
@@ -598,7 +659,10 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=admin_headers,
     )
     assert resp_promote_owner.status_code == 403
-    assert _extract_error_detail(resp_promote_owner) == "Admins can only assign agent or viewer roles"
+    assert (
+        _extract_error_detail(resp_promote_owner)
+        == "Admins can only assign agent or viewer roles"
+    )
 
     # 6. Admin CANNOT modify another admin's membership (403)
     resp_demote_admin = await client.patch(
@@ -607,7 +671,10 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=admin_headers,
     )
     assert resp_demote_admin.status_code == 403
-    assert _extract_error_detail(resp_demote_admin) == "Admins cannot modify administrators or the workspace owner"
+    assert (
+        _extract_error_detail(resp_demote_admin)
+        == "Admins cannot modify administrators or the workspace owner"
+    )
 
     # 7. Admin CANNOT modify owner's membership (403)
     resp_modify_owner = await client.patch(
@@ -616,7 +683,10 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=admin_headers,
     )
     assert resp_modify_owner.status_code == 403
-    assert _extract_error_detail(resp_modify_owner) == "Admins cannot modify administrators or the workspace owner"
+    assert (
+        _extract_error_detail(resp_modify_owner)
+        == "Admins cannot modify administrators or the workspace owner"
+    )
 
 
 @pytest.mark.asyncio
@@ -626,9 +696,15 @@ async def test_invitation_lifecycle_and_foreign_idor_protection(
 ) -> None:
     """7. Invitation acceptance, rejection and foreign invitation 404."""
     owner = await _create_user(integration_sessionmaker, email="owner_inv@sf.io")
-    invitee_accept = await _create_user(integration_sessionmaker, email="invitee_acc@sf.io")
-    invitee_reject = await _create_user(integration_sessionmaker, email="invitee_rej@sf.io")
-    foreign_user = await _create_user(integration_sessionmaker, email="foreign_inv@sf.io")
+    invitee_accept = await _create_user(
+        integration_sessionmaker, email="invitee_acc@sf.io"
+    )
+    invitee_reject = await _create_user(
+        integration_sessionmaker, email="invitee_rej@sf.io"
+    )
+    foreign_user = await _create_user(
+        integration_sessionmaker, email="foreign_inv@sf.io"
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -652,7 +728,10 @@ async def test_invitation_lifecycle_and_foreign_idor_protection(
         headers=_auth_headers(invitee_accept),
     )
     assert res_blocked.status_code == 403
-    assert _extract_error_detail(res_blocked) == "Invitation must be accepted before accessing workspace"
+    assert (
+        _extract_error_detail(res_blocked)
+        == "Invitation must be accepted before accessing workspace"
+    )
 
     # Foreign user attempting to accept or reject returns 404 (Anti-IDOR)
     res_foreign_acc = await client.post(
@@ -706,7 +785,9 @@ async def test_invitation_lifecycle_and_foreign_idor_protection(
     async with integration_sessionmaker() as db:
         m2 = (
             await db.execute(
-                select(WorkspaceMembership).where(WorkspaceMembership.id == uuid.UUID(mem2_id))
+                select(WorkspaceMembership).where(
+                    WorkspaceMembership.id == uuid.UUID(mem2_id)
+                )
             )
         ).scalar_one_or_none()
         assert m2 is None
@@ -719,7 +800,9 @@ async def test_concurrent_duplicate_invitations(
 ) -> None:
     """8. Concurrent duplicate invitations with separate database connections."""
     owner = await _create_user(integration_sessionmaker, email="owner_race@sf.io")
-    candidate = await _create_user(integration_sessionmaker, email="candidate_race@sf.io")
+    candidate = await _create_user(
+        integration_sessionmaker, email="candidate_race@sf.io"
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -733,8 +816,12 @@ async def test_concurrent_duplicate_invitations(
 
     # Issue 2 concurrent invitations for the exact same candidate
     tasks = [
-        client.post(f"/api/v1/workspaces/{ws_id}/invitations", json=payload, headers=headers),
-        client.post(f"/api/v1/workspaces/{ws_id}/invitations", json=payload, headers=headers),
+        client.post(
+            f"/api/v1/workspaces/{ws_id}/invitations", json=payload, headers=headers
+        ),
+        client.post(
+            f"/api/v1/workspaces/{ws_id}/invitations", json=payload, headers=headers
+        ),
     ]
     resp1, resp2 = await asyncio.gather(*tasks)
 
@@ -777,33 +864,64 @@ async def test_self_leave_for_admin_agent_and_viewer(
     ws_id = uuid.UUID(res_ws.json()["id"])
 
     async with integration_sessionmaker() as db:
-        db.add_all([
-            WorkspaceMembership(workspace_id=ws_id, user_id=admin.id, role=WorkspaceRole.ADMIN, status=MembershipStatus.ACTIVE),
-            WorkspaceMembership(workspace_id=ws_id, user_id=agent.id, role=WorkspaceRole.AGENT, status=MembershipStatus.ACTIVE),
-            WorkspaceMembership(workspace_id=ws_id, user_id=viewer.id, role=WorkspaceRole.VIEWER, status=MembershipStatus.ACTIVE),
-        ])
+        db.add_all(
+            [
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=admin.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=agent.id,
+                    role=WorkspaceRole.AGENT,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=viewer.id,
+                    role=WorkspaceRole.VIEWER,
+                    status=MembershipStatus.ACTIVE,
+                ),
+            ]
+        )
         await db.commit()
 
     # Viewer self-leaves
-    res_v = await client.delete(f"/api/v1/workspaces/{ws_id}/members/{viewer.id}", headers=_auth_headers(viewer))
+    res_v = await client.delete(
+        f"/api/v1/workspaces/{ws_id}/members/{viewer.id}", headers=_auth_headers(viewer)
+    )
     assert res_v.status_code == 200
     assert res_v.json()["message"] == "Successfully left workspace"
 
     # Agent self-leaves
-    res_a = await client.delete(f"/api/v1/workspaces/{ws_id}/members/{agent.id}", headers=_auth_headers(agent))
+    res_a = await client.delete(
+        f"/api/v1/workspaces/{ws_id}/members/{agent.id}", headers=_auth_headers(agent)
+    )
     assert res_a.status_code == 200
     assert res_a.json()["message"] == "Successfully left workspace"
 
     # Admin self-leaves
-    res_ad = await client.delete(f"/api/v1/workspaces/{ws_id}/members/{admin.id}", headers=_auth_headers(admin))
+    res_ad = await client.delete(
+        f"/api/v1/workspaces/{ws_id}/members/{admin.id}", headers=_auth_headers(admin)
+    )
     assert res_ad.status_code == 200
     assert res_ad.json()["message"] == "Successfully left workspace"
 
     # Verify only owner remains
     async with integration_sessionmaker() as db:
         remaining = (
-            await db.execute(select(WorkspaceMembership).where(WorkspaceMembership.workspace_id == ws_id))
-        ).scalars().all()
+            (
+                await db.execute(
+                    select(WorkspaceMembership).where(
+                        WorkspaceMembership.workspace_id == ws_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
         assert len(remaining) == 1
         assert remaining[0].user_id == owner.id
 
@@ -829,7 +947,10 @@ async def test_owner_cannot_leave_without_transferring_ownership(
         headers=_auth_headers(owner),
     )
     assert res_leave.status_code == 400
-    assert _extract_error_detail(res_leave) == "Workspace owner cannot leave without transferring ownership"
+    assert (
+        _extract_error_detail(res_leave)
+        == "Workspace owner cannot leave without transferring ownership"
+    )
 
     # Direct DB check: owner remains active
     async with integration_sessionmaker() as db:
@@ -864,35 +985,74 @@ async def test_admin_cannot_remove_owner_or_another_admin(
     ws_id = uuid.UUID(res_ws.json()["id"])
 
     async with integration_sessionmaker() as db:
-        db.add_all([
-            WorkspaceMembership(workspace_id=ws_id, user_id=admin1.id, role=WorkspaceRole.ADMIN, status=MembershipStatus.ACTIVE),
-            WorkspaceMembership(workspace_id=ws_id, user_id=admin2.id, role=WorkspaceRole.ADMIN, status=MembershipStatus.ACTIVE),
-            WorkspaceMembership(workspace_id=ws_id, user_id=agent.id, role=WorkspaceRole.AGENT, status=MembershipStatus.ACTIVE),
-        ])
+        db.add_all(
+            [
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=admin1.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=admin2.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=agent.id,
+                    role=WorkspaceRole.AGENT,
+                    status=MembershipStatus.ACTIVE,
+                ),
+            ]
+        )
         await db.commit()
 
     admin1_headers = _auth_headers(admin1)
 
     # 1. Admin cannot remove owner (403)
-    res_rem_owner = await client.delete(f"/api/v1/workspaces/{ws_id}/members/{owner.id}", headers=admin1_headers)
+    res_rem_owner = await client.delete(
+        f"/api/v1/workspaces/{ws_id}/members/{owner.id}", headers=admin1_headers
+    )
     assert res_rem_owner.status_code == 403
-    assert _extract_error_detail(res_rem_owner) == "Admins cannot remove administrators or the workspace owner"
+    assert (
+        _extract_error_detail(res_rem_owner)
+        == "Admins cannot remove administrators or the workspace owner"
+    )
 
     # 2. Admin cannot remove other admin (403)
-    res_rem_admin = await client.delete(f"/api/v1/workspaces/{ws_id}/members/{admin2.id}", headers=admin1_headers)
+    res_rem_admin = await client.delete(
+        f"/api/v1/workspaces/{ws_id}/members/{admin2.id}", headers=admin1_headers
+    )
     assert res_rem_admin.status_code == 403
-    assert _extract_error_detail(res_rem_admin) == "Admins cannot remove administrators or the workspace owner"
+    assert (
+        _extract_error_detail(res_rem_admin)
+        == "Admins cannot remove administrators or the workspace owner"
+    )
 
     # 3. Admin CAN remove agent (200)
-    res_rem_agent = await client.delete(f"/api/v1/workspaces/{ws_id}/members/{agent.id}", headers=admin1_headers)
+    res_rem_agent = await client.delete(
+        f"/api/v1/workspaces/{ws_id}/members/{agent.id}", headers=admin1_headers
+    )
     assert res_rem_agent.status_code == 200
-    assert res_rem_agent.json()["message"] == "Member removed from workspace successfully"
+    assert (
+        res_rem_agent.json()["message"] == "Member removed from workspace successfully"
+    )
 
     # Direct DB check: agent deleted, owner and both admins intact
     async with integration_sessionmaker() as db:
         remaining = (
-            await db.execute(select(WorkspaceMembership).where(WorkspaceMembership.workspace_id == ws_id))
-        ).scalars().all()
+            (
+                await db.execute(
+                    select(WorkspaceMembership).where(
+                        WorkspaceMembership.workspace_id == ws_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
         assert len(remaining) == 3
 
 
@@ -936,7 +1096,9 @@ async def test_ownership_transfer_with_row_locking_and_actor_revalidation(
 
     # Verify atomic swap in PostgreSQL: successor is OWNER, former owner is ADMIN
     async with integration_sessionmaker() as db:
-        stmt = select(WorkspaceMembership).where(WorkspaceMembership.workspace_id == ws_id)
+        stmt = select(WorkspaceMembership).where(
+            WorkspaceMembership.workspace_id == ws_id
+        )
         members = (await db.execute(stmt)).scalars().all()
         assert len(members) == 2
 
@@ -953,7 +1115,10 @@ async def test_ownership_transfer_with_row_locking_and_actor_revalidation(
         headers=_auth_headers(owner),
     )
     assert res_fail.status_code == 403
-    assert _extract_error_detail(res_fail) == "Admins can only assign agent or viewer roles"
+    assert (
+        _extract_error_detail(res_fail)
+        == "Admins can only assign agent or viewer roles"
+    )
 
 
 @pytest.mark.asyncio
@@ -963,8 +1128,12 @@ async def test_transfer_to_non_active_members_rejected(
 ) -> None:
     """13. Transfer to invited or suspended members rejected."""
     owner = await _create_user(integration_sessionmaker, email="owner_nonact@sf.io")
-    invited_user = await _create_user(integration_sessionmaker, email="invited_target@sf.io")
-    suspended_user = await _create_user(integration_sessionmaker, email="suspended_target@sf.io")
+    invited_user = await _create_user(
+        integration_sessionmaker, email="invited_target@sf.io"
+    )
+    suspended_user = await _create_user(
+        integration_sessionmaker, email="suspended_target@sf.io"
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -974,10 +1143,22 @@ async def test_transfer_to_non_active_members_rejected(
     ws_id = uuid.UUID(res_ws.json()["id"])
 
     async with integration_sessionmaker() as db:
-        db.add_all([
-            WorkspaceMembership(workspace_id=ws_id, user_id=invited_user.id, role=WorkspaceRole.AGENT, status=MembershipStatus.INVITED),
-            WorkspaceMembership(workspace_id=ws_id, user_id=suspended_user.id, role=WorkspaceRole.AGENT, status=MembershipStatus.SUSPENDED),
-        ])
+        db.add_all(
+            [
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=invited_user.id,
+                    role=WorkspaceRole.AGENT,
+                    status=MembershipStatus.INVITED,
+                ),
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=suspended_user.id,
+                    role=WorkspaceRole.AGENT,
+                    status=MembershipStatus.SUSPENDED,
+                ),
+            ]
+        )
         await db.commit()
 
     owner_headers = _auth_headers(owner)
@@ -989,7 +1170,10 @@ async def test_transfer_to_non_active_members_rejected(
         headers=owner_headers,
     )
     assert res_inv.status_code == 400
-    assert _extract_error_detail(res_inv) == "Ownership can only be transferred to an active member"
+    assert (
+        _extract_error_detail(res_inv)
+        == "Ownership can only be transferred to an active member"
+    )
 
     # 2. Transfer to suspended member -> 400
     res_susp = await client.patch(
@@ -998,7 +1182,10 @@ async def test_transfer_to_non_active_members_rejected(
         headers=owner_headers,
     )
     assert res_susp.status_code == 400
-    assert _extract_error_detail(res_susp) == "Ownership can only be transferred to an active member"
+    assert (
+        _extract_error_detail(res_susp)
+        == "Ownership can only be transferred to an active member"
+    )
 
     # Verify owner unchanged
     async with integration_sessionmaker() as db:
@@ -1020,8 +1207,12 @@ async def test_concurrent_ownership_transfer_serialized(
 ) -> None:
     """14. Concurrent ownership-transfer attempts using separate database connections."""
     owner = await _create_user(integration_sessionmaker, email="race_owner@sf.io")
-    candidate_a = await _create_user(integration_sessionmaker, email="race_cand_a@sf.io")
-    candidate_b = await _create_user(integration_sessionmaker, email="race_cand_b@sf.io")
+    candidate_a = await _create_user(
+        integration_sessionmaker, email="race_cand_a@sf.io"
+    )
+    candidate_b = await _create_user(
+        integration_sessionmaker, email="race_cand_b@sf.io"
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -1031,10 +1222,22 @@ async def test_concurrent_ownership_transfer_serialized(
     ws_id = uuid.UUID(res_ws.json()["id"])
 
     async with integration_sessionmaker() as db:
-        db.add_all([
-            WorkspaceMembership(workspace_id=ws_id, user_id=candidate_a.id, role=WorkspaceRole.ADMIN, status=MembershipStatus.ACTIVE),
-            WorkspaceMembership(workspace_id=ws_id, user_id=candidate_b.id, role=WorkspaceRole.ADMIN, status=MembershipStatus.ACTIVE),
-        ])
+        db.add_all(
+            [
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=candidate_a.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+                WorkspaceMembership(
+                    workspace_id=ws_id,
+                    user_id=candidate_b.id,
+                    role=WorkspaceRole.ADMIN,
+                    status=MembershipStatus.ACTIVE,
+                ),
+            ]
+        )
         await db.commit()
 
     owner_headers = _auth_headers(owner)
@@ -1117,10 +1320,14 @@ async def test_cross_tenant_isolation(
     owner1_headers = _auth_headers(owner1)
 
     # 1. Owner 1 cannot read Workspace 2
-    assert (await client.get(f"/api/v1/workspaces/{ws2_id}", headers=owner1_headers)).status_code == 404
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws2_id}", headers=owner1_headers)
+    ).status_code == 404
 
     # 2. Owner 1 cannot list members of Workspace 2
-    assert (await client.get(f"/api/v1/workspaces/{ws2_id}/members", headers=owner1_headers)).status_code == 404
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws2_id}/members", headers=owner1_headers)
+    ).status_code == 404
 
     # 3. Owner 1 cannot update Workspace 2
     assert (
@@ -1185,12 +1392,16 @@ async def test_soft_deletion_behaviour(
 
     # Direct DB check: deleted_at is recorded
     async with integration_sessionmaker() as db:
-        ws = (await db.execute(select(Workspace).where(Workspace.id == ws_id))).scalar_one()
+        ws = (
+            await db.execute(select(Workspace).where(Workspace.id == ws_id))
+        ).scalar_one()
         assert ws.deleted_at is not None
         assert ws.is_deleted is True
 
     # Subsequent access by owner returns 404 on all endpoints
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}", headers=owner_headers)).status_code == 404
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws_id}", headers=owner_headers)
+    ).status_code == 404
     assert (
         await client.patch(
             f"/api/v1/workspaces/{ws_id}",
@@ -1198,7 +1409,9 @@ async def test_soft_deletion_behaviour(
             headers=owner_headers,
         )
     ).status_code == 404
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}/members", headers=owner_headers)).status_code == 404
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws_id}/members", headers=owner_headers)
+    ).status_code == 404
     assert (
         await client.post(
             f"/api/v1/workspaces/{ws_id}/invitations",
@@ -1206,11 +1419,19 @@ async def test_soft_deletion_behaviour(
             headers=owner_headers,
         )
     ).status_code == 404
-    assert (await client.delete(f"/api/v1/workspaces/{ws_id}", headers=owner_headers)).status_code == 404
-    assert (await client.delete(f"/api/v1/workspaces/{ws_id}/members/{member.id}", headers=owner_headers)).status_code == 404
+    assert (
+        await client.delete(f"/api/v1/workspaces/{ws_id}", headers=owner_headers)
+    ).status_code == 404
+    assert (
+        await client.delete(
+            f"/api/v1/workspaces/{ws_id}/members/{member.id}", headers=owner_headers
+        )
+    ).status_code == 404
 
     # Subsequent access by active member also returns 404
-    assert (await client.get(f"/api/v1/workspaces/{ws_id}", headers=member_headers)).status_code == 404
+    assert (
+        await client.get(f"/api/v1/workspaces/{ws_id}", headers=member_headers)
+    ).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1218,27 +1439,33 @@ async def test_database_cleanup_all_tables_zero(
     test_engine: AsyncEngine,
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Verify safety guarantees: current_database() == 'supportflow_test' and all tables return to zero count."""
+    """Verify safety guarantees: current_database() == 'supportflow_test' and workspace, authentication, and upload-operation tables return to zero count."""
     async with test_engine.begin() as conn:
         db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
-        assert db_name == "supportflow_test", f"Safety violation: unexpected database '{db_name}'"
+        assert db_name == "supportflow_test", (
+            f"Safety violation: unexpected database '{db_name}'"
+        )
 
     async with integration_sessionmaker() as db:
         # At start of this test, previous test cleanup has run
         user_count = (await db.execute(select(func.count(User.id)))).scalar_one()
         ws_count = (await db.execute(select(func.count(Workspace.id)))).scalar_one()
-        mem_count = (await db.execute(select(func.count(WorkspaceMembership.id)))).scalar_one()
-        token_count = (await db.execute(select(func.count(RefreshToken.id)))).scalar_one()
+        mem_count = (
+            await db.execute(select(func.count(WorkspaceMembership.id)))
+        ).scalar_one()
+        token_count = (
+            await db.execute(select(func.count(RefreshToken.id)))
+        ).scalar_one()
 
         assert user_count == 0, f"Expected 0 users, found {user_count}"
         assert ws_count == 0, f"Expected 0 workspaces, found {ws_count}"
         assert mem_count == 0, f"Expected 0 memberships, found {mem_count}"
         assert token_count == 0, f"Expected 0 refresh tokens, found {token_count}"
-        kb_count = (
-            await db.execute(
-                select(func.count(KnowledgeBase.id))
-            )
+        kb_count = (await db.execute(select(func.count(KnowledgeBase.id)))).scalar_one()
+        assert kb_count == 0, f"Expected 0 Knowledge Bases, found {kb_count}"
+        upload_op_count = (
+            await db.execute(select(func.count(KnowledgeDocumentUploadOperation.id)))
         ).scalar_one()
-        assert kb_count == 0, (
-            f"Expected 0 Knowledge Bases, found {kb_count}"
+        assert upload_op_count == 0, (
+            f"Expected 0 upload operations, found {upload_op_count}"
         )

@@ -12,6 +12,7 @@ from app.api import api_router
 from app.core.config import settings
 from app.core.redis import redis_manager
 from app.db.session import engine
+from app.services.storage import create_storage_backend
 
 # Configure logging
 logging.basicConfig(
@@ -25,6 +26,13 @@ logger = logging.getLogger("supportflow.api")
 async def lifespan(app: FastAPI):
     """FastAPI application lifespan managing resource cleanup."""
     # Startup:
+
+    # Initialize storage backend.  Errors propagate unconditionally and abort
+    # startup; they must never be swallowed by RATE_LIMIT_FAIL_OPEN handling.
+    storage = create_storage_backend(settings)
+    app.state.storage = storage
+    logger.info("Storage backend initialised: %s", type(storage).__name__)
+
     try:
         # Initialize shared Redis connection manager and bind client to application state
         client = redis_manager.init_client()

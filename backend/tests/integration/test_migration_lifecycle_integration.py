@@ -19,7 +19,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "07c81d0d70ba"
+EXPECTED_HEAD_REVISION: Final[str] = "c48a927cce68"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
 
@@ -35,6 +35,10 @@ EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "order_items",
         "tickets",
         "ticket_messages",
+        "knowledge_document_upload_operations",
+        "knowledge_document_upload_archive_batches",
+        "knowledge_document_upload_archive_items",
+        "knowledge_document_upload_archive_events",
         "ticket_attachments",
         # Phase 6 Knowledge Base tables
         "knowledge_bases",
@@ -67,6 +71,16 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
         "ix_orders_workspace_id",
         "ix_orders_customer_id",
         "ix_orders_order_date",
+        "uq_kdoc_upload_ops_storage_key",
+        "ix_kdoc_upload_ops_status_retry",
+        "ix_kdoc_upload_ops_recovery_claim",
+        "ix_kdoc_upload_ops_workspace_created",
+        "uq_kdoc_upload_archive_batches_archive_key",
+        "ix_kdoc_upload_archive_batches_status_created",
+        "uq_kdoc_upload_archive_items_operation_id",
+        "ix_kdoc_upload_archive_items_batch_id",
+        "ix_kdoc_upload_archive_events_batch_created",
+        "ix_kdoc_upload_archive_events_operation_id",
         "ix_orders_workspace_id_customer_id",
         "uq_orders_workspace_id_customer_id_id",
         "uq_orders_workspace_id_order_number",
@@ -106,6 +120,7 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
         "ix_document_chunks_document_id",
         "ix_document_chunks_version_id",
         "ix_document_chunks_workspace_id",
+        "ix_kdoc_versions_storage_key",
     }
 )
 
@@ -243,6 +258,57 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "uq_knowledge_document_versions_workspace_id_id",
         "uq_document_chunks_workspace_id_id",
         "uq_document_chunks_version_index",
+        # Phase 6 Upload Operations primary key, check, FK, and unique constraints
+        "pk_knowledge_document_upload_operations",
+        "ck_knowledge_document_upload_operations_status_valid",
+        "ck_knowledge_document_upload_operations_size_bytes_positive",
+        "ck_knowledge_document_upload_operations_attempt_count_n_4822",
+        "ck_knowledge_document_upload_operations_source_file_sha_ca55",
+        "ck_knowledge_document_upload_operations_stored_operatio_6407",
+        "ck_knowledge_document_upload_operations_document_versio_9fc8",
+        "ck_knowledge_document_upload_operations_completed_opera_e495",
+        "ck_knowledge_document_upload_operations_completed_statu_6250",
+        "ck_knowledge_document_upload_operations_cleaned_status__6e17",
+        "ck_knowledge_document_upload_operations_manual_review_h_9780",
+        "ck_knowledge_document_upload_operations_upload_lease_pair",
+        "ck_knowledge_document_upload_operations_recovery_lease_pair",
+        "ck_knowledge_document_upload_operations_exclusive_active_leases",
+        "ck_knowledge_document_upload_operations_terminal_status_15a7",
+        "fk_knowledge_document_upload_operations_workspace_id_workspaces",
+        "fk_knowledge_document_upload_operations_actor_user_id_users",
+        "fk_kdoc_upload_ops_workspace_kb",
+        "fk_kdoc_upload_ops_workspace_document",
+        "fk_kdoc_upload_ops_workspace_document_version",
+        "uq_kdoc_upload_ops_storage_key",
+        # Phase 6 Upload Archive primary keys, check, FK, and unique constraints
+        "pk_knowledge_document_upload_archive_batches",
+        "pk_knowledge_document_upload_archive_items",
+        "pk_knowledge_document_upload_archive_events",
+        "ck_knowledge_document_upload_archive_batches_archive_ke_4eb0",
+        "ck_knowledge_document_upload_archive_batches_archive_sh_0068",
+        "ck_knowledge_document_upload_archive_batches_archive_si_482f",
+        "ck_knowledge_document_upload_archive_batches_attempt_co_03ba",
+        "ck_knowledge_document_upload_archive_batches_format_ver_585c",
+        "ck_knowledge_document_upload_archive_batches_item_count_043e",
+        "ck_knowledge_document_upload_archive_batches_item_count_2b7e",
+        "ck_knowledge_document_upload_archive_batches_manifest_s_4330",
+        "ck_knowledge_document_upload_archive_batches_purged_bat_2790",
+        "ck_knowledge_document_upload_archive_batches_records_sh_8843",
+        "ck_knowledge_document_upload_archive_batches_status_cou_f1b5",
+        "ck_knowledge_document_upload_archive_batches_status_valid",
+        "ck_knowledge_document_upload_archive_batches_verified_a_634e",
+        "ck_knowledge_document_upload_archive_batches_written_ar_a83e",
+        "ck_knowledge_document_upload_archive_items_snapshot_mus_bffe",
+        "ck_knowledge_document_upload_archive_items_snapshot_sha_b4df",
+        "ck_knowledge_document_upload_archive_events_details_mus_cc6f",
+        "ck_knowledge_document_upload_archive_events_event_type__e391",
+        "ck_knowledge_document_upload_archive_events_event_type_valid",
+        "fk_knowledge_document_upload_archive_batches_created_by_cbc9",
+        "fk_knowledge_document_upload_archive_items_batch_id_kno_06e1",
+        "fk_knowledge_document_upload_archive_events_actor_user_id_users",
+        "fk_knowledge_document_upload_archive_events_batch_id_kn_05c0",
+        "uq_kdoc_upload_archive_batches_archive_key",
+        "uq_kdoc_upload_archive_items_operation_id",
     }
 )
 
@@ -406,14 +472,18 @@ async def test_migration_downgrade_to_base(migration_engine: AsyncEngine):
         for expected_con in EXPECTED_CONSTRAINTS:
             assert expected_con not in constraints
 
-        # Verify Phase 6 Knowledge Base tables are removed.
-        knowledge_base_tables = {
+        # Verify Phase 6 Knowledge Base, upload, and archive tables are removed.
+        phase6_tables = {
             "knowledge_bases",
             "knowledge_documents",
             "knowledge_document_versions",
             "document_chunks",
+            "knowledge_document_upload_operations",
+            "knowledge_document_upload_archive_batches",
+            "knowledge_document_upload_archive_items",
+            "knowledge_document_upload_archive_events",
         }
-        assert knowledge_base_tables.isdisjoint(tables)
+        assert phase6_tables.isdisjoint(tables)
 
 
 @pytest.mark.asyncio
@@ -618,6 +688,12 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
         assert "tickets" not in tables_at_base
         assert "ticket_messages" not in tables_at_base
         assert "ticket_attachments" not in tables_at_base
+        assert EXPECTED_TABLES.difference({"alembic_version"}).isdisjoint(
+            tables_at_base
+        )
+        assert EXPECTED_TABLES.difference({"alembic_version"}).isdisjoint(
+            tables_at_base
+        )
 
     # Step 3: Full upgrade back to head
     await run_alembic_command(migration_engine, "upgrade", "head")

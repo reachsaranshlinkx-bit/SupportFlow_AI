@@ -17,17 +17,25 @@ pytestmark = pytest.mark.unit
 client = TestClient(app)
 
 
-def _create_mock_engine(should_fail: bool = False, should_timeout: bool = False, exception: Exception | None = None) -> MagicMock:
+def _create_mock_engine(
+    should_fail: bool = False,
+    should_timeout: bool = False,
+    exception: Exception | None = None,
+) -> MagicMock:
     """Helper to construct a mocked AsyncEngine for deterministic readiness testing."""
     mock_engine = MagicMock()
     mock_cm = AsyncMock()
 
     if should_timeout:
+
         async def slow_enter(*args, **kwargs):
             await asyncio.sleep(5.0)
+
         mock_cm.__aenter__.side_effect = slow_enter
     elif should_fail:
-        mock_cm.__aenter__.side_effect = exception or ConnectionRefusedError("Database connection refused")
+        mock_cm.__aenter__.side_effect = exception or ConnectionRefusedError(
+            "Database connection refused"
+        )
     else:
         mock_conn = AsyncMock()
         mock_cm.__aenter__.return_value = mock_conn
@@ -59,7 +67,9 @@ def test_health_endpoint_sync():
 async def test_health_endpoint_httpx_async():
     """Verify GET /api/v1/health using httpx.AsyncClient with ASGITransport."""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+    async with AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as async_client:
         response = await async_client.get(f"{settings.API_V1_STR}/health")
 
     assert response.status_code == status.HTTP_200_OK
@@ -127,7 +137,9 @@ async def test_readiness_endpoint_async():
     mock_engine = _create_mock_engine()
     with patch("app.api.health.engine", mock_engine):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        async with AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as async_client:
             response = await async_client.get(f"{settings.API_V1_STR}/health/ready")
 
     assert response.status_code == status.HTTP_200_OK
@@ -158,7 +170,10 @@ def test_readiness_endpoint_database_connection_failure():
 def test_readiness_endpoint_database_timeout():
     """Verify GET /api/v1/health/ready returns 503 when the database check times out."""
     mock_engine = _create_mock_engine(should_timeout=True)
-    with patch("app.api.health.engine", mock_engine), patch("app.api.health.READINESS_TIMEOUT_SECONDS", 0.05):
+    with (
+        patch("app.api.health.engine", mock_engine),
+        patch("app.api.health.READINESS_TIMEOUT_SECONDS", 0.05),
+    ):
         response = client.get(f"{settings.API_V1_STR}/health/ready")
 
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
@@ -208,7 +223,11 @@ async def test_engine_disposal_during_normal_shutdown():
     """Verify that engine.dispose() is called during application lifespan shutdown."""
     mock_engine = MagicMock()
     mock_engine.dispose = AsyncMock()
-    with patch("app.main.engine", mock_engine):
+    mock_storage = MagicMock()
+    with (
+        patch("app.main.create_storage_backend", return_value=mock_storage),
+        patch("app.main.engine", mock_engine),
+    ):
         async with lifespan(app):
             # During application runtime, dispose has not been called
             mock_engine.dispose.assert_not_called()
@@ -222,7 +241,11 @@ async def test_engine_disposal_on_shutdown_exception():
     """Verify that engine.dispose() is called even if an exception occurs during shutdown."""
     mock_engine = MagicMock()
     mock_engine.dispose = AsyncMock()
-    with patch("app.main.engine", mock_engine):
+    mock_storage = MagicMock()
+    with (
+        patch("app.main.create_storage_backend", return_value=mock_storage),
+        patch("app.main.engine", mock_engine),
+    ):
         with pytest.raises(RuntimeError, match="Simulated application crash"):
             async with lifespan(app):
                 raise RuntimeError("Simulated application crash")

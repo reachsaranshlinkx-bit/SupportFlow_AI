@@ -15,6 +15,10 @@ from app.models.knowledge import (
     KnowledgeProcessingStatus,
     KnowledgeSourceType,
 )
+from app.models.knowledge_upload import (
+    KnowledgeDocumentUploadOperation,
+    KnowledgeDocumentUploadOperationStatus,
+)
 
 
 class TestKnowledgeMetadataAndMappers:
@@ -478,3 +482,87 @@ class TestDocumentChunkModel:
                 token_count=1,
                 char_length=0,
             )
+
+
+class TestKnowledgeDocumentUploadOperationModel:
+    """Unit metadata tests for KnowledgeDocumentUploadOperation and version index."""
+
+    def test_upload_operation_columns_statuses_constraints_and_fks(self) -> None:
+        table = Base.metadata.tables["knowledge_document_upload_operations"]
+        for col in (
+            "upload_lease_token",
+            "upload_lease_expires_at",
+            "recovery_lease_token",
+            "recovery_lease_expires_at",
+        ):
+            assert col in table.columns
+            assert table.columns[col].nullable is True
+
+        assert {s.value for s in KnowledgeDocumentUploadOperationStatus} == {
+            "prepared",
+            "stored",
+            "completed",
+            "cleanup_pending",
+            "cleaned",
+            "manual_review",
+        }
+
+        constraint_names = {c.name for c in table.constraints if c.name}
+        assert (
+            "ck_knowledge_document_upload_operations_status_valid" in constraint_names
+        )
+        assert (
+            "ck_knowledge_document_upload_operations_manual_review_has_no_retry"
+            in constraint_names
+        )
+        assert (
+            "ck_knowledge_document_upload_operations_upload_lease_pair"
+            in constraint_names
+        )
+        assert (
+            "ck_knowledge_document_upload_operations_recovery_lease_pair"
+            in constraint_names
+        )
+        assert (
+            "ck_knowledge_document_upload_operations_exclusive_active_leases"
+            in constraint_names
+        )
+        assert (
+            "ck_knowledge_document_upload_operations_terminal_status_clears_leases"
+            in constraint_names
+        )
+
+        fks = {fk.name: fk for fk in table.foreign_key_constraints}
+        assert (
+            fks[
+                "fk_knowledge_document_upload_operations_workspace_id_workspaces"
+            ].ondelete
+            == "RESTRICT"
+        )
+        assert fks["fk_kdoc_upload_ops_workspace_kb"].ondelete == "RESTRICT"
+        assert fks["fk_kdoc_upload_ops_workspace_document"].ondelete == "RESTRICT"
+        assert (
+            fks["fk_kdoc_upload_ops_workspace_document_version"].ondelete == "RESTRICT"
+        )
+        assert (
+            fks["fk_knowledge_document_upload_operations_actor_user_id_users"].ondelete
+            == "SET NULL"
+        )
+
+        op_indexes = {idx.name for idx in table.indexes}
+        assert "ix_kdoc_upload_ops_recovery_claim" in op_indexes
+
+        ver_table = Base.metadata.tables["knowledge_document_versions"]
+        ver_indexes = {idx.name for idx in ver_table.indexes}
+        assert "ix_kdoc_versions_storage_key" in ver_indexes
+
+        op = KnowledgeDocumentUploadOperation(
+            workspace_id=uuid.uuid4(),
+            knowledge_base_id=uuid.uuid4(),
+            storage_key=f"knowledge-documents/{uuid.uuid4().hex}",
+            original_filename="test.pdf",
+            mime_type="application/pdf",
+            size_bytes=100,
+        )
+        assert op.upload_lease_token is None
+        assert op.recovery_lease_token is None

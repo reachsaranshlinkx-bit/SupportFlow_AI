@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
-from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
+from redis.exceptions import (
+    ConnectionError as RedisConnectionError,
+)
+from redis.exceptions import (
+    TimeoutError as RedisTimeoutError,
+)
 
 from app.core.config import Settings
 from app.core.redis import RedisManager, get_redis_client
@@ -93,14 +97,23 @@ def test_invalid_redis_url_rejected(invalid_url: str):
     """Verify invalid or non-redis URLs are rejected."""
     with pytest.raises(ValidationError) as exc_info:
         Settings(REDIS_URL=invalid_url)
-    assert "Invalid REDIS_URL scheme" in str(exc_info.value) or "non-empty string" in str(exc_info.value)
+    assert "Invalid REDIS_URL scheme" in str(
+        exc_info.value
+    ) or "non-empty string" in str(exc_info.value)
 
 
 def test_trusted_proxies_validation_and_parsing():
     """Verify trusted proxies parsing from comma-separated string and CIDR validation."""
     # List of valid IPs and CIDRs
-    cfg = Settings(RATE_LIMIT_TRUSTED_PROXIES=["127.0.0.1", "10.0.0.0/8", "192.168.1.0/24", "::1"])
-    assert cfg.RATE_LIMIT_TRUSTED_PROXIES == ["127.0.0.1", "10.0.0.0/8", "192.168.1.0/24", "::1"]
+    cfg = Settings(
+        RATE_LIMIT_TRUSTED_PROXIES=["127.0.0.1", "10.0.0.0/8", "192.168.1.0/24", "::1"]
+    )
+    assert cfg.RATE_LIMIT_TRUSTED_PROXIES == [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "192.168.1.0/24",
+        "::1",
+    ]
 
     # Comma-separated string coerced via mode="before"
     cfg2 = Settings(RATE_LIMIT_TRUSTED_PROXIES="127.0.0.1, 10.0.0.1, 172.16.0.0/16")
@@ -268,8 +281,10 @@ async def test_lifespan_redis_startup_and_shutdown():
     mock_pool.disconnect = AsyncMock()
     mock_engine = MagicMock()
     mock_engine.dispose = AsyncMock()
+    mock_storage = MagicMock()
 
     with (
+        patch("app.main.create_storage_backend", return_value=mock_storage),
         patch("app.main.redis_manager.init_client", return_value=mock_client),
         patch("app.main.redis_manager.ping", new=AsyncMock(return_value=True)),
         patch("app.main.redis_manager.close", new=AsyncMock()) as mock_close,
@@ -278,6 +293,7 @@ async def test_lifespan_redis_startup_and_shutdown():
         async with lifespan(app):
             # Assert client was stored in app.state
             assert app.state.redis is mock_client
+            assert app.state.storage is mock_storage
 
         # Assert clean disposal on lifespan exit
         mock_close.assert_awaited_once()
@@ -291,8 +307,10 @@ async def test_lifespan_fail_open_when_redis_unavailable():
     mock_client = MagicMock()
     mock_engine = MagicMock()
     mock_engine.dispose = AsyncMock()
+    mock_storage = MagicMock()
 
     with (
+        patch("app.main.create_storage_backend", return_value=mock_storage),
         patch("app.main.settings.RATE_LIMIT_ENABLED", True),
         patch("app.main.settings.RATE_LIMIT_FAIL_OPEN", True),
         patch("app.main.redis_manager.init_client", return_value=mock_client),
@@ -312,8 +330,10 @@ async def test_lifespan_fail_closed_when_redis_unavailable():
     mock_client = MagicMock()
     mock_engine = MagicMock()
     mock_engine.dispose = AsyncMock()
+    mock_storage = MagicMock()
 
     with (
+        patch("app.main.create_storage_backend", return_value=mock_storage),
         patch("app.main.settings.RATE_LIMIT_ENABLED", True),
         patch("app.main.settings.RATE_LIMIT_FAIL_OPEN", False),
         patch("app.main.redis_manager.init_client", return_value=mock_client),

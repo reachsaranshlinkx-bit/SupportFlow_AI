@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Final, Mapping
+from typing import Final
 
 from app.models.membership import WorkspaceRole
 
@@ -32,6 +32,9 @@ class WorkspacePermission(StrEnum):
     TICKET_CREATE = "ticket:create"
     TICKET_UPDATE = "ticket:update"
     TICKET_DELETE = "ticket:delete"
+
+    # Knowledge Base operations
+    KNOWLEDGE_DOCUMENT_CREATE = "knowledge_document:create"
 
 
 # Explicit, immutable role-to-permission mappings
@@ -59,6 +62,7 @@ _ADMIN_PERMISSIONS: Final[frozenset[WorkspacePermission]] = frozenset(
         WorkspacePermission.MEMBER_UPDATE_ROLE,
         WorkspacePermission.MEMBER_REMOVE,
         WorkspacePermission.TICKET_DELETE,
+        WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE,
     }
 )
 
@@ -69,15 +73,15 @@ _OWNER_PERMISSIONS: Final[frozenset[WorkspacePermission]] = frozenset(
     }
 )
 
-ROLE_PERMISSIONS: Final[MappingProxyType[WorkspaceRole, frozenset[WorkspacePermission]]] = (
-    MappingProxyType(
-        {
-            WorkspaceRole.OWNER: _OWNER_PERMISSIONS,
-            WorkspaceRole.ADMIN: _ADMIN_PERMISSIONS,
-            WorkspaceRole.AGENT: _AGENT_PERMISSIONS,
-            WorkspaceRole.VIEWER: _VIEWER_PERMISSIONS,
-        }
-    )
+ROLE_PERMISSIONS: Final[
+    MappingProxyType[WorkspaceRole, frozenset[WorkspacePermission]]
+] = MappingProxyType(
+    {
+        WorkspaceRole.OWNER: _OWNER_PERMISSIONS,
+        WorkspaceRole.ADMIN: _ADMIN_PERMISSIONS,
+        WorkspaceRole.AGENT: _AGENT_PERMISSIONS,
+        WorkspaceRole.VIEWER: _VIEWER_PERMISSIONS,
+    }
 )
 
 
@@ -108,7 +112,8 @@ def has_workspace_permission(
         except ValueError as exc:
             raise ValueError(f"Unknown workspace role: {role!r}") from exc
     else:
-        raise ValueError(
+        # Preserve the documented public API contract.
+        raise ValueError(  # noqa: TRY004
             f"Invalid role type: expected WorkspaceRole or str, got {type(role).__name__}"
         )
 
@@ -118,11 +123,10 @@ def has_workspace_permission(
         try:
             canonical_perm = WorkspacePermission(permission)
         except ValueError as exc:
-            raise ValueError(
-                f"Unknown workspace permission: {permission!r}"
-            ) from exc
+            raise ValueError(f"Unknown workspace permission: {permission!r}") from exc
     else:
-        raise ValueError(
+        # Preserve the documented public API contract.
+        raise ValueError(  # noqa: TRY004
             f"Invalid permission type: expected WorkspacePermission or str, got {type(permission).__name__}"
         )
 
@@ -130,7 +134,7 @@ def has_workspace_permission(
 
 
 __all__ = [
-    "WorkspacePermission",
     "ROLE_PERMISSIONS",
+    "WorkspacePermission",
     "has_workspace_permission",
 ]

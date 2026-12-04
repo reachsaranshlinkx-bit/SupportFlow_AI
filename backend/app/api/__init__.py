@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.auth import router as auth_router
 from app.api.health import router as health_router
+from app.api.knowledge_documents import router as knowledge_documents_router
 from app.api.tickets import router as tickets_router
 from app.api.workspaces import invitations_router, workspaces_router
 
@@ -14,6 +15,11 @@ api_router.include_router(workspaces_router, prefix="/workspaces", tags=["Worksp
 api_router.include_router(tickets_router, prefix="/workspaces", tags=["Tickets"])
 api_router.include_router(
     invitations_router, prefix="/invitations", tags=["Invitations"]
+)
+api_router.include_router(
+    knowledge_documents_router,
+    prefix="/workspaces",
+    tags=["Knowledge Base"],
 )
 
 __all__ = ["api_router"]
