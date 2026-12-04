@@ -19,7 +19,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "abb01aadac8e"
+EXPECTED_HEAD_REVISION: Final[str] = "b0fe967a6e3e"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
 
@@ -301,6 +301,7 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "ck_knowledge_document_upload_archive_batches_written_ar_a83e",
         "ck_knowledge_document_upload_archive_batches_archive_lease_pair",
         "ck_knowledge_document_upload_archive_batches_manual_rev_64e7",
+        "ck_knowledge_document_upload_archive_batches_verificati_5bd0",
         "ck_knowledge_document_upload_archive_items_snapshot_mus_bffe",
         "ck_knowledge_document_upload_archive_items_snapshot_sha_b4df",
         "ck_knowledge_document_upload_archive_events_details_mus_cc6f",

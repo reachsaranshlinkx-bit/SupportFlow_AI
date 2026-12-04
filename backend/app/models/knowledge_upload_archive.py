@@ -124,6 +124,13 @@ class KnowledgeDocumentUploadArchiveBatch(
         server_default=text("0"),
     )
 
+    verification_attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
     last_error_code: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,
@@ -213,6 +220,10 @@ class KnowledgeDocumentUploadArchiveBatch(
         CheckConstraint(
             "attempt_count >= 0",
             name="attempt_count_non_negative",
+        ),
+        CheckConstraint(
+            "verification_attempt_count >= 0",
+            name="verification_attempt_count_non_negative",
         ),
         CheckConstraint(
             "archive_size_bytes IS NULL OR archive_size_bytes > 0",

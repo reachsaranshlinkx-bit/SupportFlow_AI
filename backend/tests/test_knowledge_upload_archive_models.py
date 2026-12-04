@@ -75,6 +75,7 @@ def test_batch_has_expected_required_columns() -> None:
         "completed_item_count",
         "cleaned_item_count",
         "attempt_count",
+        "verification_attempt_count",
         "created_at",
         "updated_at",
     }
@@ -107,6 +108,7 @@ def test_batch_has_required_integrity_constraints() -> None:
         "item_count_non_negative",
         "status_counts_non_negative",
         "attempt_count_non_negative",
+        "verification_attempt_count_non_negative",
         "records_sha256_format",
         "manifest_sha256_format",
         "archive_sha256_format",
