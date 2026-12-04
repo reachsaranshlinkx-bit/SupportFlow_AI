@@ -112,12 +112,45 @@ def test_batch_has_required_integrity_constraints() -> None:
         "archive_sha256_format",
         "verified_archive_has_verification_data",
         "purged_batch_requires_verification",
+        "archive_lease_pair",
     }
 
     for suffix in expected_suffixes:
         assert any(name.endswith(suffix) for name in names), (
             f"Missing batch check constraint: {suffix}"
         )
+
+
+def test_batch_has_nullable_archive_lease_columns_and_claim_index() -> None:
+    """Batch table must expose nullable lease columns and a claiming index."""
+    assert "archive_lease_token" in BATCH_TABLE.columns
+    assert "archive_lease_expires_at" in BATCH_TABLE.columns
+
+    token_col = BATCH_TABLE.c.archive_lease_token
+    expires_col = BATCH_TABLE.c.archive_lease_expires_at
+
+    assert token_col.nullable is True
+    assert isinstance(token_col.type, UUID)
+    assert expires_col.nullable is True
+    assert isinstance(expires_col.type, DateTime)
+    assert expires_col.type.timezone is True
+
+    claim_index = next(
+        (
+            idx
+            for idx in BATCH_TABLE.indexes
+            if idx.name == "ix_kdoc_upload_archive_batches_claim"
+        ),
+        None,
+    )
+    assert claim_index is not None
+    assert [col.name for col in claim_index.columns] == [
+        "status",
+        "archive_lease_expires_at",
+        "created_at",
+    ]
+    assert "where" in claim_index.dialect_options["postgresql"]
+    assert claim_index.dialect_options["postgresql"]["where"] is not None
 
 
 def test_batch_archive_key_is_unique() -> None:

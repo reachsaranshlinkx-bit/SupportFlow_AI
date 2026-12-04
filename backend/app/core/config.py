@@ -125,6 +125,10 @@ class Settings(BaseSettings):
     UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS: int = 30
     UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS: int = 1800
 
+    # Upload Archive Lease Settings
+    UPLOAD_ARCHIVE_LEASE_SECONDS: int = 120
+    UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS: int = 30
+
     # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
     # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
     # of trusted ingress/reverse proxies; broad private networks must not be trusted blindly.
@@ -215,6 +219,8 @@ class Settings(BaseSettings):
         "UPLOAD_RECOVERY_MAX_ATTEMPTS",
         "UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS",
         "UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS",
+        "UPLOAD_ARCHIVE_LEASE_SECONDS",
+        "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS",
         mode="before",
     )
     @classmethod
@@ -282,6 +288,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS must be greater than or equal to "
                 "UPLOAD_RECOVERY_BASE_BACKOFF_SECONDS."
+            )
+        if (
+            self.UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS
+            >= self.UPLOAD_ARCHIVE_LEASE_SECONDS
+        ):
+            raise ValueError(
+                "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS must be strictly less than "
+                "UPLOAD_ARCHIVE_LEASE_SECONDS."
             )
         return self
 

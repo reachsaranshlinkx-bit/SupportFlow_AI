@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.models.knowledge import (
@@ -24,6 +25,8 @@ from app.models.knowledge_upload import (
 from app.models.knowledge_upload_archive import (
     KnowledgeDocumentUploadArchiveBatch,
     KnowledgeDocumentUploadArchiveBatchStatus,
+    KnowledgeDocumentUploadArchiveEvent,
+    KnowledgeDocumentUploadArchiveEventType,
     KnowledgeDocumentUploadArchiveItem,
 )
 from app.models.workspace import Workspace
@@ -32,11 +35,13 @@ from app.services.knowledge_document_upload_archive import (
     UploadArchiveSelectionConfig,
 )
 from app.services.knowledge_document_upload_archive_batch import (
+    backfill_missing_batch_prepared_events,
     create_upload_archive_batch,
 )
 from app.services.knowledge_document_upload_archive_format import (
     calculate_snapshot_sha256,
 )
+from app.services.storage.local import LocalStorage
 
 pytestmark = pytest.mark.integration
 
@@ -272,7 +277,11 @@ async def test_creates_batch_with_completed_and_cleaned_snapshots(
         assert result.completed_item_count == 1
         assert result.cleaned_item_count == 1
         assert set(result.operation_ids) == set(operation_ids)
-        assert result.archive_key.endswith("/records.jsonl")
+        assert result.archive_key == f"knowledge-upload-archives/{result.batch_id.hex}"
+        assert LocalStorage._parse_key(result.archive_key) == (
+            "knowledge-upload-archives",
+            result.batch_id.hex,
+        )
 
         async with session_factory() as session:
             batch = await session.get(
@@ -288,6 +297,8 @@ async def test_creates_batch_with_completed_and_cleaned_snapshots(
             assert batch.cleaned_item_count == 1
             assert batch.archive_size_bytes is None
             assert batch.archive_sha256 is None
+            assert batch.archive_lease_token is None
+            assert batch.archive_lease_expires_at is None
 
             items = list(
                 (
@@ -299,6 +310,25 @@ async def test_creates_batch_with_completed_and_cleaned_snapshots(
                     )
                 ).all()
             )
+            events = list(
+                (
+                    await session.scalars(
+                        select(KnowledgeDocumentUploadArchiveEvent).where(
+                            KnowledgeDocumentUploadArchiveEvent.batch_id
+                            == result.batch_id
+                        )
+                    )
+                ).all()
+            )
+
+        assert len(events) == 1
+        assert (
+            events[0].event_type
+            == KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value
+        )
+        assert events[0].details is not None
+        assert events[0].details["archive_key"] == result.archive_key
+        assert events[0].details["item_count"] == 2
 
         assert len(items) == 2
         assert {item.operation_id for item in items} == set(operation_ids)
@@ -565,6 +595,18 @@ async def test_batch_transaction_rolls_back_on_checksum_failure(
         raise RuntimeError("Forced checksum failure for rollback test.")
 
     try:
+        async with session_factory() as session:
+            before_event_count = int(
+                (
+                    await session.scalar(
+                        select(func.count()).select_from(
+                            KnowledgeDocumentUploadArchiveEvent
+                        )
+                    )
+                )
+                or 0
+            )
+
         monkeypatch.setattr(
             batch_service,
             "calculate_snapshot_sha256",
@@ -584,6 +626,19 @@ async def test_batch_transaction_rolls_back_on_checksum_failure(
             )
 
         assert await _count_batches_for_reason(session_factory, reason) == 0
+
+        async with session_factory() as session:
+            after_event_count = int(
+                (
+                    await session.scalar(
+                        select(func.count()).select_from(
+                            KnowledgeDocumentUploadArchiveEvent
+                        )
+                    )
+                )
+                or 0
+            )
+        assert after_event_count == before_event_count
 
     finally:
         await _cleanup_workspace(
@@ -657,3 +712,168 @@ async def test_locked_candidates_are_skipped_until_lock_is_released(
             session_factory,
             workspace_id=workspace_id,
         )
+
+
+@pytest.mark.asyncio
+async def test_archive_lease_pair_constraint_enforced_in_postgresql(
+    test_engine: AsyncEngine,
+) -> None:
+    session_factory = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+
+    both_null_id = uuid4()
+    both_set_id = uuid4()
+    async with session_factory() as session:
+        session.add_all(
+            [
+                KnowledgeDocumentUploadArchiveBatch(
+                    id=both_null_id,
+                    status=KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                    archive_key=f"knowledge-upload-archives/{both_null_id.hex}",
+                    item_count=0,
+                    completed_item_count=0,
+                    cleaned_item_count=0,
+                    archive_lease_token=None,
+                    archive_lease_expires_at=None,
+                ),
+                KnowledgeDocumentUploadArchiveBatch(
+                    id=both_set_id,
+                    status=KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                    archive_key=f"knowledge-upload-archives/{both_set_id.hex}",
+                    item_count=0,
+                    completed_item_count=0,
+                    cleaned_item_count=0,
+                    archive_lease_token=uuid4(),
+                    archive_lease_expires_at=FIXED_NOW + timedelta(minutes=2),
+                ),
+            ]
+        )
+        await session.commit()
+
+    only_token_id = uuid4()
+    with pytest.raises(IntegrityError):
+        async with session_factory() as session:
+            session.add(
+                KnowledgeDocumentUploadArchiveBatch(
+                    id=only_token_id,
+                    status=KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                    archive_key=f"knowledge-upload-archives/{only_token_id.hex}",
+                    item_count=0,
+                    completed_item_count=0,
+                    cleaned_item_count=0,
+                    archive_lease_token=uuid4(),
+                    archive_lease_expires_at=None,
+                )
+            )
+            await session.commit()
+
+    only_expiry_id = uuid4()
+    with pytest.raises(IntegrityError):
+        async with session_factory() as session:
+            session.add(
+                KnowledgeDocumentUploadArchiveBatch(
+                    id=only_expiry_id,
+                    status=KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                    archive_key=f"knowledge-upload-archives/{only_expiry_id.hex}",
+                    item_count=0,
+                    completed_item_count=0,
+                    cleaned_item_count=0,
+                    archive_lease_token=None,
+                    archive_lease_expires_at=FIXED_NOW + timedelta(minutes=2),
+                )
+            )
+            await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_backfill_missing_batch_prepared_events_is_idempotent(
+    test_engine: AsyncEngine,
+) -> None:
+    session_factory = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+    missing_event_batch_id = uuid4()
+    existing_event_batch_id = uuid4()
+
+    async with session_factory() as session:
+        session.add_all(
+            [
+                KnowledgeDocumentUploadArchiveBatch(
+                    id=missing_event_batch_id,
+                    status=KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                    archive_key=(
+                        f"knowledge-upload-archives/v1/{missing_event_batch_id}/records.jsonl"
+                    ),
+                    item_count=1,
+                    completed_item_count=1,
+                    cleaned_item_count=0,
+                ),
+                KnowledgeDocumentUploadArchiveBatch(
+                    id=existing_event_batch_id,
+                    status=KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                    archive_key=(
+                        f"knowledge-upload-archives/{existing_event_batch_id.hex}"
+                    ),
+                    item_count=2,
+                    completed_item_count=1,
+                    cleaned_item_count=1,
+                ),
+            ]
+        )
+        await session.flush()
+
+        session.add(
+            KnowledgeDocumentUploadArchiveEvent(
+                batch_id=existing_event_batch_id,
+                operation_id=None,
+                actor_user_id=None,
+                event_type=KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value,
+                details={
+                    "archive_key": f"knowledge-upload-archives/{existing_event_batch_id.hex}"
+                },
+            )
+        )
+        await session.commit()
+
+    async with session_factory() as session, session.begin():
+        inserted_first = await backfill_missing_batch_prepared_events(session)
+        assert inserted_first >= 1
+
+    async with session_factory() as session, session.begin():
+        inserted_second = await backfill_missing_batch_prepared_events(session)
+        assert inserted_second == 0
+
+    async with session_factory() as session:
+        missing_events = list(
+            (
+                await session.scalars(
+                    select(KnowledgeDocumentUploadArchiveEvent).where(
+                        KnowledgeDocumentUploadArchiveEvent.batch_id
+                        == missing_event_batch_id,
+                        KnowledgeDocumentUploadArchiveEvent.event_type
+                        == KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value,
+                    )
+                )
+            ).all()
+        )
+        existing_events = list(
+            (
+                await session.scalars(
+                    select(KnowledgeDocumentUploadArchiveEvent).where(
+                        KnowledgeDocumentUploadArchiveEvent.batch_id
+                        == existing_event_batch_id,
+                        KnowledgeDocumentUploadArchiveEvent.event_type
+                        == KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value,
+                    )
+                )
+            ).all()
+        )
+
+    assert len(missing_events) == 1
+    assert missing_events[0].details is not None
+    assert missing_events[0].details["backfilled"] is True
+    assert len(existing_events) == 1
+    assert "backfilled" not in (existing_events[0].details or {})

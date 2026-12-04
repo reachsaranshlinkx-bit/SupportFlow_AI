@@ -16,7 +16,9 @@ from app.models.knowledge_upload import (
 )
 from app.models.knowledge_upload_archive import (
     KnowledgeDocumentUploadArchiveBatch,
+    KnowledgeDocumentUploadArchiveBatchStatus,
     KnowledgeDocumentUploadArchiveEvent,
+    KnowledgeDocumentUploadArchiveEventType,
     KnowledgeDocumentUploadArchiveItem,
 )
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
@@ -50,7 +52,9 @@ __all__ = [
     "KnowledgeDocument",
     "KnowledgeDocumentStatus",
     "KnowledgeDocumentUploadArchiveBatch",
+    "KnowledgeDocumentUploadArchiveBatchStatus",
     "KnowledgeDocumentUploadArchiveEvent",
+    "KnowledgeDocumentUploadArchiveEventType",
     "KnowledgeDocumentUploadArchiveItem",
     "KnowledgeDocumentUploadOperation",
     "KnowledgeDocumentUploadOperationStatus",

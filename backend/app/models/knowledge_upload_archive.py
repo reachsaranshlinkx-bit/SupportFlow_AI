@@ -150,6 +150,16 @@ class KnowledgeDocumentUploadArchiveBatch(
         nullable=True,
     )
 
+    archive_lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
+
+    archive_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     __table_args__ = (
         UniqueConstraint(
             "archive_key",
@@ -159,6 +169,15 @@ class KnowledgeDocumentUploadArchiveBatch(
             "ix_kdoc_upload_archive_batches_status_created",
             "status",
             "created_at",
+        ),
+        Index(
+            "ix_kdoc_upload_archive_batches_claim",
+            "status",
+            "archive_lease_expires_at",
+            "created_at",
+            postgresql_where=text(
+                "status IN ('prepared', 'archive_written', 'verified')"
+            ),
         ),
         CheckConstraint(
             "status IN "
@@ -219,6 +238,10 @@ class KnowledgeDocumentUploadArchiveBatch(
         CheckConstraint(
             "status != 'purged' OR (verified_at IS NOT NULL AND purged_at IS NOT NULL)",
             name="purged_batch_requires_verification",
+        ),
+        CheckConstraint(
+            "(archive_lease_token IS NULL) = (archive_lease_expires_at IS NULL)",
+            name="archive_lease_pair",
         ),
     )
 
