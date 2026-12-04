@@ -128,6 +128,7 @@ class Settings(BaseSettings):
     # Upload Archive Lease Settings
     UPLOAD_ARCHIVE_LEASE_SECONDS: int = 120
     UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS: int = 30
+    UPLOAD_ARCHIVE_MAX_BYTES: int = 50 * 1024 * 1024
 
     # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
     # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
@@ -221,6 +222,7 @@ class Settings(BaseSettings):
         "UPLOAD_RECOVERY_MAX_BACKOFF_SECONDS",
         "UPLOAD_ARCHIVE_LEASE_SECONDS",
         "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS",
+        "UPLOAD_ARCHIVE_MAX_BYTES",
         mode="before",
     )
     @classmethod

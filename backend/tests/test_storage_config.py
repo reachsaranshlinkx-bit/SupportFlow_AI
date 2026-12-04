@@ -83,6 +83,7 @@ def test_default_upload_and_recovery_lease_settings():
     assert settings.UPLOAD_RECOVERY_HEARTBEAT_INTERVAL_SECONDS == 30
     assert settings.UPLOAD_ARCHIVE_LEASE_SECONDS == 120
     assert settings.UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS == 30
+    assert settings.UPLOAD_ARCHIVE_MAX_BYTES == 50 * 1024 * 1024
 
 
 @pytest.mark.parametrize(
@@ -93,6 +94,7 @@ def test_default_upload_and_recovery_lease_settings():
         "UPLOAD_RECOVERY_HEARTBEAT_INTERVAL_SECONDS",
         "UPLOAD_ARCHIVE_LEASE_SECONDS",
         "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS",
+        "UPLOAD_ARCHIVE_MAX_BYTES",
     ],
 )
 @pytest.mark.parametrize("value", [0, -5, True, False, "bad", 1.5])
