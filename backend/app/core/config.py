@@ -129,6 +129,9 @@ class Settings(BaseSettings):
     UPLOAD_ARCHIVE_LEASE_SECONDS: int = 120
     UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS: int = 30
     UPLOAD_ARCHIVE_MAX_BYTES: int = 50 * 1024 * 1024
+    UPLOAD_ARCHIVE_MAX_ATTEMPTS: int = 5
+    UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS: int = 30
+    UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS: int = 1800
 
     # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
     # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
@@ -223,6 +226,9 @@ class Settings(BaseSettings):
         "UPLOAD_ARCHIVE_LEASE_SECONDS",
         "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS",
         "UPLOAD_ARCHIVE_MAX_BYTES",
+        "UPLOAD_ARCHIVE_MAX_ATTEMPTS",
+        "UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS",
+        "UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS",
         mode="before",
     )
     @classmethod
@@ -298,6 +304,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS must be strictly less than "
                 "UPLOAD_ARCHIVE_LEASE_SECONDS."
+            )
+        if (
+            self.UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS
+            < self.UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS
+        ):
+            raise ValueError(
+                "UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS must be greater than or equal to "
+                "UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS."
             )
         return self
 

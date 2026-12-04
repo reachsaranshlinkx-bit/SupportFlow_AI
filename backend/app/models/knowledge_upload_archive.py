@@ -129,6 +129,11 @@ class KnowledgeDocumentUploadArchiveBatch(
         nullable=True,
     )
 
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -174,6 +179,7 @@ class KnowledgeDocumentUploadArchiveBatch(
             "ix_kdoc_upload_archive_batches_claim",
             "status",
             "archive_lease_expires_at",
+            "next_attempt_at",
             "created_at",
             postgresql_where=text(
                 "status IN ('prepared', 'archive_written', 'verified')"
@@ -242,6 +248,10 @@ class KnowledgeDocumentUploadArchiveBatch(
         CheckConstraint(
             "(archive_lease_token IS NULL) = (archive_lease_expires_at IS NULL)",
             name="archive_lease_pair",
+        ),
+        CheckConstraint(
+            "(status != 'manual_review') OR next_attempt_at IS NULL",
+            name="manual_review_has_no_retry",
         ),
     )
 

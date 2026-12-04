@@ -84,6 +84,9 @@ class UploadArchiveWriterConfig:
     heartbeat_interval_seconds: float | None = 30.0
     max_archive_bytes: int = 50 * 1024 * 1024
     chunk_size: int = DEFAULT_ARCHIVE_CHUNK_SIZE
+    max_attempts: int = 5
+    base_backoff_seconds: int = 30
+    max_backoff_seconds: int = 1800
 
     def __post_init__(self) -> None:
         if isinstance(self.lease_seconds, bool) or self.lease_seconds <= 0:
@@ -102,6 +105,17 @@ class UploadArchiveWriterConfig:
             raise ValueError("max_archive_bytes must be a positive integer.")
         if isinstance(self.chunk_size, bool) or self.chunk_size <= 0:
             raise ValueError("chunk_size must be a positive integer.")
+        if isinstance(self.max_attempts, bool) or self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        if isinstance(self.base_backoff_seconds, bool) or self.base_backoff_seconds < 1:
+            raise ValueError("base_backoff_seconds must be at least 1.")
+        if (
+            isinstance(self.max_backoff_seconds, bool)
+            or self.max_backoff_seconds < self.base_backoff_seconds
+        ):
+            raise ValueError(
+                "max_backoff_seconds must be greater than or equal to base_backoff_seconds."
+            )
 
     @classmethod
     def from_settings(cls, settings_obj: Settings) -> UploadArchiveWriterConfig:
@@ -110,6 +124,9 @@ class UploadArchiveWriterConfig:
             lease_seconds=settings_obj.UPLOAD_ARCHIVE_LEASE_SECONDS,
             heartbeat_interval_seconds=settings_obj.UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS,
             max_archive_bytes=settings_obj.UPLOAD_ARCHIVE_MAX_BYTES,
+            max_attempts=settings_obj.UPLOAD_ARCHIVE_MAX_ATTEMPTS,
+            base_backoff_seconds=settings_obj.UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS,
+            max_backoff_seconds=settings_obj.UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS,
         )
 
 
@@ -139,6 +156,19 @@ class UploadArchiveWriteResult:
     manifest_sha256: str | None = None
     archive_sha256: str | None = None
     error_code: str | None = None
+    next_attempt_at: datetime | None = None
+
+
+def compute_archive_retry_delay_seconds(
+    *,
+    attempt_count: int,
+    base_backoff_seconds: int,
+    max_backoff_seconds: int,
+) -> int:
+    """Compute bounded exponential backoff in seconds for archive write retries."""
+    exponent = max(0, attempt_count - 1)
+    delay = base_backoff_seconds * (2**exponent)
+    return min(delay, max_backoff_seconds)
 
 
 def _db_now_expr(now: Callable[[], datetime] | None) -> Any:
@@ -192,6 +222,11 @@ async def _claim_prepared_batch(
         predicates: list[Any] = [
             KnowledgeDocumentUploadArchiveBatch.status
             == KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+            KnowledgeDocumentUploadArchiveBatch.attempt_count < config.max_attempts,
+            or_(
+                KnowledgeDocumentUploadArchiveBatch.next_attempt_at.is_(None),
+                KnowledgeDocumentUploadArchiveBatch.next_attempt_at <= effective_now,
+            ),
             or_(
                 KnowledgeDocumentUploadArchiveBatch.archive_lease_token.is_(None),
                 KnowledgeDocumentUploadArchiveBatch.archive_lease_expires_at
@@ -205,6 +240,7 @@ async def _claim_prepared_batch(
             select(KnowledgeDocumentUploadArchiveBatch)
             .where(*predicates)
             .order_by(
+                KnowledgeDocumentUploadArchiveBatch.next_attempt_at.asc().nullsfirst(),
                 KnowledgeDocumentUploadArchiveBatch.created_at.asc(),
                 KnowledgeDocumentUploadArchiveBatch.id.asc(),
             )
@@ -218,6 +254,7 @@ async def _claim_prepared_batch(
 
         lease_token = uuid4()
         batch.attempt_count += 1
+        batch.next_attempt_at = lease_expires_at
         batch.archive_lease_token = lease_token
         batch.archive_lease_expires_at = lease_expires_at
         batch.updated_at = effective_now
@@ -313,6 +350,7 @@ async def renew_archive_lease(
             )
             .values(
                 archive_lease_expires_at=new_expiry,
+                next_attempt_at=new_expiry,
                 updated_at=effective_now,
             )
             .returning(KnowledgeDocumentUploadArchiveBatch.id)
@@ -531,6 +569,7 @@ async def _finalize_archive_written(
             manifest_sha256=serialized.manifest_sha256,
             archive_sha256=serialized.archive_sha256,
             last_error_code=None,
+            next_attempt_at=None,
             archive_lease_token=None,
             archive_lease_expires_at=None,
             updated_at=db_now,
@@ -562,66 +601,104 @@ async def _finalize_archive_written(
         return True
 
 
+@dataclass(frozen=True, slots=True)
+class _RecordedFailureState:
+    recorded: bool
+    manual_review: bool
+    next_attempt_at: datetime | None
+
+
 async def _record_batch_failure(
     *,
     session_factory: async_sessionmaker[AsyncSession],
     claimed: _ClaimedArchiveBatch,
+    config: UploadArchiveWriterConfig,
     error_code: str,
     manual_review: bool,
     actor_user_id: UUID | None,
     now: Callable[[], datetime] | None,
-) -> bool:
-    """Conditionally release the lease and record failure or manual review."""
-    db_now = _db_now_expr(now)
+) -> _RecordedFailureState:
+    """Conditionally release the lease and schedule retry or manual review."""
+    exhausted = not manual_review and claimed.attempt_count >= config.max_attempts
+    effective_manual_review = manual_review or exhausted
     target_status = (
         KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
-        if manual_review
+        if effective_manual_review
         else KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value
     )
     event_type = (
         KnowledgeDocumentUploadArchiveEventType.MANUAL_REVIEW_REQUIRED.value
-        if manual_review
+        if effective_manual_review
         else KnowledgeDocumentUploadArchiveEventType.BATCH_FAILED.value
     )
 
-    stmt = (
-        update(KnowledgeDocumentUploadArchiveBatch)
-        .where(
-            KnowledgeDocumentUploadArchiveBatch.id == claimed.batch_id,
-            KnowledgeDocumentUploadArchiveBatch.status
-            == KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
-            KnowledgeDocumentUploadArchiveBatch.archive_lease_token
-            == claimed.lease_token,
-        )
-        .values(
-            status=target_status,
-            last_error_code=error_code,
-            archive_lease_token=None,
-            archive_lease_expires_at=None,
-            updated_at=db_now,
-        )
-        .returning(KnowledgeDocumentUploadArchiveBatch.id)
-    )
-
     async with session_factory() as session, session.begin():
+        effective_now = _validate_aware_now(
+            await session.scalar(select(func.now())) if now is None else now()
+        )
+        next_attempt_at: datetime | None = None
+        delay_seconds: int | None = None
+        if not effective_manual_review:
+            delay_seconds = compute_archive_retry_delay_seconds(
+                attempt_count=claimed.attempt_count,
+                base_backoff_seconds=config.base_backoff_seconds,
+                max_backoff_seconds=config.max_backoff_seconds,
+            )
+            next_attempt_at = effective_now + timedelta(seconds=delay_seconds)
+
+        stmt = (
+            update(KnowledgeDocumentUploadArchiveBatch)
+            .where(
+                KnowledgeDocumentUploadArchiveBatch.id == claimed.batch_id,
+                KnowledgeDocumentUploadArchiveBatch.status
+                == KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value,
+                KnowledgeDocumentUploadArchiveBatch.archive_lease_token
+                == claimed.lease_token,
+            )
+            .values(
+                status=target_status,
+                last_error_code=error_code,
+                next_attempt_at=next_attempt_at,
+                archive_lease_token=None,
+                archive_lease_expires_at=None,
+                updated_at=effective_now,
+            )
+            .returning(KnowledgeDocumentUploadArchiveBatch.id)
+        )
+
         updated_id = await session.scalar(stmt)
         if updated_id is None:
-            return False
+            return _RecordedFailureState(
+                recorded=False,
+                manual_review=False,
+                next_attempt_at=None,
+            )
+
+        details: dict[str, Any] = {
+            "archive_key": claimed.archive_key,
+            "error_code": error_code,
+            "attempt_count": claimed.attempt_count,
+        }
+        if exhausted:
+            details["max_attempts_exhausted"] = True
+        if delay_seconds is not None and next_attempt_at is not None:
+            details["retry_delay_seconds"] = delay_seconds
+            details["next_attempt_at"] = next_attempt_at.isoformat()
 
         event = KnowledgeDocumentUploadArchiveEvent(
             batch_id=claimed.batch_id,
             operation_id=None,
             actor_user_id=actor_user_id,
             event_type=event_type,
-            details={
-                "archive_key": claimed.archive_key,
-                "error_code": error_code,
-                "attempt_count": claimed.attempt_count,
-            },
+            details=details,
         )
         session.add(event)
         await session.flush()
-        return True
+        return _RecordedFailureState(
+            recorded=True,
+            manual_review=effective_manual_review,
+            next_attempt_at=next_attempt_at,
+        )
 
 
 async def write_next_upload_archive_batch(
@@ -654,9 +731,10 @@ async def write_next_upload_archive_batch(
         )
     except (_ArchiveValidationError, _ArchivePayloadTooLargeError) as exc:
         error_code = _sanitize_error_code(exc)
-        recorded = await _record_batch_failure(
+        failure_state = await _record_batch_failure(
             session_factory=session_factory,
             claimed=claimed,
+            config=config,
             error_code=error_code,
             manual_review=True,
             actor_user_id=actor_user_id,
@@ -665,18 +743,18 @@ async def write_next_upload_archive_batch(
         return UploadArchiveWriteResult(
             outcome=(
                 UploadArchiveWriteOutcome.MANUAL_REVIEW
-                if recorded
+                if failure_state.recorded
                 else UploadArchiveWriteOutcome.LEASE_LOST
             ),
             batch_id=claimed.batch_id,
             archive_key=claimed.archive_key,
             status=(
                 KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
-                if recorded
+                if failure_state.recorded
                 else None
             ),
             attempt_count=claimed.attempt_count,
-            error_code=error_code if recorded else None,
+            error_code=error_code if failure_state.recorded else None,
         )
 
     try:
@@ -701,9 +779,10 @@ async def write_next_upload_archive_batch(
         )
     except _ArchiveObjectConflictError as exc:
         error_code = _sanitize_error_code(exc)
-        recorded = await _record_batch_failure(
+        failure_state = await _record_batch_failure(
             session_factory=session_factory,
             claimed=claimed,
+            config=config,
             error_code=error_code,
             manual_review=True,
             actor_user_id=actor_user_id,
@@ -712,18 +791,18 @@ async def write_next_upload_archive_batch(
         return UploadArchiveWriteResult(
             outcome=(
                 UploadArchiveWriteOutcome.MANUAL_REVIEW
-                if recorded
+                if failure_state.recorded
                 else UploadArchiveWriteOutcome.LEASE_LOST
             ),
             batch_id=claimed.batch_id,
             archive_key=claimed.archive_key,
             status=(
                 KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
-                if recorded
+                if failure_state.recorded
                 else None
             ),
             attempt_count=claimed.attempt_count,
-            error_code=error_code if recorded else None,
+            error_code=error_code if failure_state.recorded else None,
         )
     except asyncio.CancelledError:
         error_code = _sanitize_error_code(asyncio.CancelledError())
@@ -732,6 +811,7 @@ async def write_next_upload_archive_batch(
                 _record_batch_failure(
                     session_factory=session_factory,
                     claimed=claimed,
+                    config=config,
                     error_code=error_code,
                     manual_review=False,
                     actor_user_id=actor_user_id,
@@ -741,9 +821,10 @@ async def write_next_upload_archive_batch(
         raise
     except (StorageLimitExceededError, InvalidStorageKeyError) as exc:
         error_code = _sanitize_error_code(exc)
-        recorded = await _record_batch_failure(
+        failure_state = await _record_batch_failure(
             session_factory=session_factory,
             claimed=claimed,
+            config=config,
             error_code=error_code,
             manual_review=True,
             actor_user_id=actor_user_id,
@@ -752,18 +833,18 @@ async def write_next_upload_archive_batch(
         return UploadArchiveWriteResult(
             outcome=(
                 UploadArchiveWriteOutcome.MANUAL_REVIEW
-                if recorded
+                if failure_state.recorded
                 else UploadArchiveWriteOutcome.LEASE_LOST
             ),
             batch_id=claimed.batch_id,
             archive_key=claimed.archive_key,
             status=(
                 KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
-                if recorded
+                if failure_state.recorded
                 else None
             ),
             attempt_count=claimed.attempt_count,
-            error_code=error_code if recorded else None,
+            error_code=error_code if failure_state.recorded else None,
         )
     except (StorageError, ObjectNotFoundError, OSError) as exc:
         error_code = _sanitize_error_code(exc)
@@ -774,29 +855,38 @@ async def write_next_upload_archive_batch(
                 "error_code": error_code,
             },
         )
-        recorded = await _record_batch_failure(
+        failure_state = await _record_batch_failure(
             session_factory=session_factory,
             claimed=claimed,
+            config=config,
             error_code=error_code,
             manual_review=False,
             actor_user_id=actor_user_id,
             now=now,
         )
+        if not failure_state.recorded:
+            return UploadArchiveWriteResult(
+                outcome=UploadArchiveWriteOutcome.LEASE_LOST,
+                batch_id=claimed.batch_id,
+                archive_key=claimed.archive_key,
+                attempt_count=claimed.attempt_count,
+            )
         return UploadArchiveWriteResult(
             outcome=(
-                UploadArchiveWriteOutcome.RETRYABLE_FAILURE
-                if recorded
-                else UploadArchiveWriteOutcome.LEASE_LOST
+                UploadArchiveWriteOutcome.MANUAL_REVIEW
+                if failure_state.manual_review
+                else UploadArchiveWriteOutcome.RETRYABLE_FAILURE
             ),
             batch_id=claimed.batch_id,
             archive_key=claimed.archive_key,
             status=(
-                KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value
-                if recorded
-                else None
+                KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
+                if failure_state.manual_review
+                else KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value
             ),
             attempt_count=claimed.attempt_count,
-            error_code=error_code if recorded else None,
+            error_code=error_code,
+            next_attempt_at=failure_state.next_attempt_at,
         )
 
     finalized = await _finalize_archive_written(
@@ -841,6 +931,7 @@ __all__ = [
     "UploadArchiveWriteOutcome",
     "UploadArchiveWriteResult",
     "UploadArchiveWriterConfig",
+    "compute_archive_retry_delay_seconds",
     "renew_archive_lease",
     "write_next_upload_archive_batch",
 ]

@@ -10,7 +10,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.models.knowledge import KnowledgeBase
@@ -576,13 +577,13 @@ async def test_storage_failure_leaves_batch_retryable_with_sanitized_error_code(
             )
             assert len(failed_events) == 1
 
-        # Subsequent retry with healthy storage succeeds.
+        # Subsequent retry with healthy storage succeeds once backoff elapses.
         retried = await write_next_upload_archive_batch(
             session_factory=session_factory,
             storage=local_storage,
             config=config,
             batch_id=batch_id,
-            now=lambda: FIXED_NOW + timedelta(seconds=5),
+            now=lambda: FIXED_NOW + timedelta(seconds=30),
         )
         assert retried.outcome == UploadArchiveWriteOutcome.WRITTEN
         assert retried.attempt_count == 2
@@ -658,3 +659,200 @@ async def test_finalization_rollback_allows_recovery_from_written_object(
         assert recovered.archive_sha256 == expected.archive_sha256
     finally:
         await _cleanup_workspace(session_factory, workspace_id=workspace_id)
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_delays_claim_until_next_attempt_at_and_exhausts_to_manual_review(
+    test_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    session_factory = async_sessionmaker(bind=test_engine, expire_on_commit=False)
+    suffix = uuid4().hex[:12]
+    workspace_id, _, batch_id = await _seed_prepared_batch(
+        session_factory, suffix=suffix
+    )
+    failing_storage = _FailingPutStorage(StorageOperationError("transient-outage"))
+    healthy_storage = LocalStorage(tmp_path)
+    config = UploadArchiveWriterConfig(
+        heartbeat_interval_seconds=None,
+        max_attempts=2,
+        base_backoff_seconds=60,
+        max_backoff_seconds=120,
+    )
+
+    try:
+        # Attempt 1 fails -> scheduled for +60s.
+        attempt_one = await write_next_upload_archive_batch(
+            session_factory=session_factory,
+            storage=failing_storage,
+            config=config,
+            batch_id=batch_id,
+            now=lambda: FIXED_NOW,
+        )
+        assert attempt_one.outcome == UploadArchiveWriteOutcome.RETRYABLE_FAILURE
+        assert attempt_one.attempt_count == 1
+        assert attempt_one.next_attempt_at == FIXED_NOW + timedelta(seconds=60)
+
+        # Before next_attempt_at, batch is not eligible.
+        too_early = await write_next_upload_archive_batch(
+            session_factory=session_factory,
+            storage=healthy_storage,
+            config=config,
+            batch_id=batch_id,
+            now=lambda: FIXED_NOW + timedelta(seconds=30),
+        )
+        assert too_early.outcome == UploadArchiveWriteOutcome.NO_CANDIDATE
+
+        # Attempt 2 at +60s fails -> max_attempts=2 exhausted -> manual_review.
+        attempt_two = await write_next_upload_archive_batch(
+            session_factory=session_factory,
+            storage=failing_storage,
+            config=config,
+            batch_id=batch_id,
+            now=lambda: FIXED_NOW + timedelta(seconds=60),
+        )
+        assert attempt_two.outcome == UploadArchiveWriteOutcome.MANUAL_REVIEW
+        assert (
+            attempt_two.status
+            == KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
+        )
+        assert attempt_two.attempt_count == 2
+        assert attempt_two.next_attempt_at is None
+
+        # Exhausted batch is never claimed again.
+        after_exhaustion = await write_next_upload_archive_batch(
+            session_factory=session_factory,
+            storage=healthy_storage,
+            config=config,
+            batch_id=batch_id,
+            now=lambda: FIXED_NOW + timedelta(hours=1),
+        )
+        assert after_exhaustion.outcome == UploadArchiveWriteOutcome.NO_CANDIDATE
+
+        async with session_factory() as session:
+            batch = await session.get(KnowledgeDocumentUploadArchiveBatch, batch_id)
+            assert batch is not None
+            assert (
+                batch.status
+                == KnowledgeDocumentUploadArchiveBatchStatus.MANUAL_REVIEW.value
+            )
+            assert batch.next_attempt_at is None
+    finally:
+        await _cleanup_workspace(session_factory, workspace_id=workspace_id)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_storage_releases_lease_and_schedules_retry(
+    test_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    session_factory = async_sessionmaker(bind=test_engine, expire_on_commit=False)
+    suffix = uuid4().hex[:12]
+    workspace_id, _, batch_id = await _seed_prepared_batch(
+        session_factory, suffix=suffix
+    )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    slow_storage = _SlowLocalStorage(
+        tmp_path,
+        started_event=started,
+        release_event=release,
+    )
+    config = UploadArchiveWriterConfig(
+        heartbeat_interval_seconds=None,
+        max_attempts=3,
+        base_backoff_seconds=45,
+        max_backoff_seconds=300,
+    )
+
+    try:
+        task = asyncio.create_task(
+            write_next_upload_archive_batch(
+                session_factory=session_factory,
+                storage=slow_storage,
+                config=config,
+                batch_id=batch_id,
+                now=lambda: FIXED_NOW,
+            )
+        )
+        await started.wait()
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        async with session_factory() as session:
+            batch = await session.get(KnowledgeDocumentUploadArchiveBatch, batch_id)
+            assert batch is not None
+            assert (
+                batch.status == KnowledgeDocumentUploadArchiveBatchStatus.PREPARED.value
+            )
+            assert batch.archive_lease_token is None
+            assert batch.archive_lease_expires_at is None
+            assert batch.last_error_code == "CancelledError"
+            assert batch.next_attempt_at == FIXED_NOW + timedelta(seconds=45)
+    finally:
+        release.set()
+        await _cleanup_workspace(session_factory, workspace_id=workspace_id)
+
+
+@pytest.mark.asyncio
+async def test_multiple_workers_process_different_batches_concurrently_and_events_are_append_only(
+    test_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    session_factory = async_sessionmaker(bind=test_engine, expire_on_commit=False)
+    suffix_a = uuid4().hex[:12]
+    suffix_b = uuid4().hex[:12]
+    ws_a, _, batch_a = await _seed_prepared_batch(session_factory, suffix=suffix_a)
+    ws_b, _, batch_b = await _seed_prepared_batch(session_factory, suffix=suffix_b)
+    storage = LocalStorage(tmp_path)
+    config = UploadArchiveWriterConfig(heartbeat_interval_seconds=None)
+
+    try:
+        res_a, res_b = await asyncio.gather(
+            write_next_upload_archive_batch(
+                session_factory=session_factory,
+                storage=storage,
+                config=config,
+                batch_id=batch_a,
+                now=lambda: FIXED_NOW,
+            ),
+            write_next_upload_archive_batch(
+                session_factory=session_factory,
+                storage=storage,
+                config=config,
+                batch_id=batch_b,
+                now=lambda: FIXED_NOW,
+            ),
+        )
+        assert res_a.outcome == UploadArchiveWriteOutcome.WRITTEN
+        assert res_b.outcome == UploadArchiveWriteOutcome.WRITTEN
+        assert res_a.batch_id == batch_a
+        assert res_b.batch_id == batch_b
+
+        # Append-only trigger must block UPDATE and DELETE on archive events.
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with session_factory() as session, session.begin():
+                await session.execute(
+                    text(
+                        "UPDATE knowledge_document_upload_archive_events "
+                        "SET event_type = 'batch_failed' "
+                        "WHERE batch_id = :batch_id"
+                    ),
+                    {"batch_id": batch_a},
+                )
+
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with session_factory() as session, session.begin():
+                await session.execute(
+                    text(
+                        "DELETE FROM knowledge_document_upload_archive_events "
+                        "WHERE batch_id = :batch_id"
+                    ),
+                    {"batch_id": batch_a},
+                )
+    finally:
+        await _cleanup_workspace(session_factory, workspace_id=ws_a)
+        await _cleanup_workspace(session_factory, workspace_id=ws_b)

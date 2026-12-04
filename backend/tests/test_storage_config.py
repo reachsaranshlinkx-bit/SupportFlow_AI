@@ -84,6 +84,9 @@ def test_default_upload_and_recovery_lease_settings():
     assert settings.UPLOAD_ARCHIVE_LEASE_SECONDS == 120
     assert settings.UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS == 30
     assert settings.UPLOAD_ARCHIVE_MAX_BYTES == 50 * 1024 * 1024
+    assert settings.UPLOAD_ARCHIVE_MAX_ATTEMPTS == 5
+    assert settings.UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS == 30
+    assert settings.UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS == 1800
 
 
 @pytest.mark.parametrize(
@@ -95,6 +98,9 @@ def test_default_upload_and_recovery_lease_settings():
         "UPLOAD_ARCHIVE_LEASE_SECONDS",
         "UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS",
         "UPLOAD_ARCHIVE_MAX_BYTES",
+        "UPLOAD_ARCHIVE_MAX_ATTEMPTS",
+        "UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS",
+        "UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS",
     ],
 )
 @pytest.mark.parametrize("value", [0, -5, True, False, "bad", 1.5])
@@ -123,4 +129,11 @@ def test_heartbeat_must_be_strictly_less_than_lease_duration():
             _env_file=None,
             UPLOAD_ARCHIVE_LEASE_SECONDS=30,
             UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS=30,
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS=60,
+            UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS=30,
         )

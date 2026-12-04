@@ -39,9 +39,13 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1
-    assert heads == ["4c1212794689"]
+    assert heads == ["abb01aadac8e"]
 
-    archive_lease_rev = script_dir.get_revision(heads[0])
+    archive_retry_rev = script_dir.get_revision(heads[0])
+    assert archive_retry_rev is not None
+    assert archive_retry_rev.down_revision == "4c1212794689"
+
+    archive_lease_rev = script_dir.get_revision(archive_retry_rev.down_revision)
     assert archive_lease_rev is not None
     assert archive_lease_rev.down_revision == "c48a927cce68"
 

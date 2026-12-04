@@ -19,6 +19,7 @@ from app.services.knowledge_document_upload_archive_writer import (
     UploadArchiveWriterConfig,
     _sanitize_error_code,
     _write_or_verify_archive_object,
+    compute_archive_retry_delay_seconds,
 )
 from app.services.storage.base import StorageBackend, StoredObjectMetadata
 from app.services.storage.exceptions import (
@@ -120,6 +121,9 @@ def test_writer_config_from_settings_and_validation() -> None:
         == settings.UPLOAD_ARCHIVE_HEARTBEAT_INTERVAL_SECONDS
     )
     assert cfg.max_archive_bytes == settings.UPLOAD_ARCHIVE_MAX_BYTES
+    assert cfg.max_attempts == settings.UPLOAD_ARCHIVE_MAX_ATTEMPTS
+    assert cfg.base_backoff_seconds == settings.UPLOAD_ARCHIVE_BASE_BACKOFF_SECONDS
+    assert cfg.max_backoff_seconds == settings.UPLOAD_ARCHIVE_MAX_BACKOFF_SECONDS
 
     with pytest.raises(ValueError, match="lease_seconds"):
         UploadArchiveWriterConfig(lease_seconds=0)
@@ -129,6 +133,45 @@ def test_writer_config_from_settings_and_validation() -> None:
         UploadArchiveWriterConfig(max_archive_bytes=0)
     with pytest.raises(ValueError, match="chunk_size"):
         UploadArchiveWriterConfig(chunk_size=-1)
+    with pytest.raises(ValueError, match="max_attempts"):
+        UploadArchiveWriterConfig(max_attempts=0)
+    with pytest.raises(ValueError, match="base_backoff_seconds"):
+        UploadArchiveWriterConfig(base_backoff_seconds=0)
+    with pytest.raises(ValueError, match="max_backoff_seconds"):
+        UploadArchiveWriterConfig(base_backoff_seconds=60, max_backoff_seconds=30)
+
+
+def test_compute_archive_retry_delay_seconds_exponential_and_bounded() -> None:
+    assert (
+        compute_archive_retry_delay_seconds(
+            attempt_count=1, base_backoff_seconds=30, max_backoff_seconds=180
+        )
+        == 30
+    )
+    assert (
+        compute_archive_retry_delay_seconds(
+            attempt_count=2, base_backoff_seconds=30, max_backoff_seconds=180
+        )
+        == 60
+    )
+    assert (
+        compute_archive_retry_delay_seconds(
+            attempt_count=3, base_backoff_seconds=30, max_backoff_seconds=180
+        )
+        == 120
+    )
+    assert (
+        compute_archive_retry_delay_seconds(
+            attempt_count=4, base_backoff_seconds=30, max_backoff_seconds=180
+        )
+        == 180
+    )
+    assert (
+        compute_archive_retry_delay_seconds(
+            attempt_count=10, base_backoff_seconds=30, max_backoff_seconds=180
+        )
+        == 180
+    )
 
 
 def test_sanitize_error_code_never_exposes_exception_message_or_secrets() -> None:

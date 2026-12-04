@@ -113,6 +113,7 @@ def test_batch_has_required_integrity_constraints() -> None:
         "verified_archive_has_verification_data",
         "purged_batch_requires_verification",
         "archive_lease_pair",
+        "manual_review_has_no_retry",
     }
 
     for suffix in expected_suffixes:
@@ -122,18 +123,23 @@ def test_batch_has_required_integrity_constraints() -> None:
 
 
 def test_batch_has_nullable_archive_lease_columns_and_claim_index() -> None:
-    """Batch table must expose nullable lease columns and a claiming index."""
+    """Batch table must expose nullable lease/retry columns and a claiming index."""
     assert "archive_lease_token" in BATCH_TABLE.columns
     assert "archive_lease_expires_at" in BATCH_TABLE.columns
+    assert "next_attempt_at" in BATCH_TABLE.columns
 
     token_col = BATCH_TABLE.c.archive_lease_token
     expires_col = BATCH_TABLE.c.archive_lease_expires_at
+    next_attempt_col = BATCH_TABLE.c.next_attempt_at
 
     assert token_col.nullable is True
     assert isinstance(token_col.type, UUID)
     assert expires_col.nullable is True
     assert isinstance(expires_col.type, DateTime)
     assert expires_col.type.timezone is True
+    assert next_attempt_col.nullable is True
+    assert isinstance(next_attempt_col.type, DateTime)
+    assert next_attempt_col.type.timezone is True
 
     claim_index = next(
         (
@@ -147,6 +153,7 @@ def test_batch_has_nullable_archive_lease_columns_and_claim_index() -> None:
     assert [col.name for col in claim_index.columns] == [
         "status",
         "archive_lease_expires_at",
+        "next_attempt_at",
         "created_at",
     ]
     assert "where" in claim_index.dialect_options["postgresql"]
