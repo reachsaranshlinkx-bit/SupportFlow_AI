@@ -10,15 +10,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import api_router
 from app.core.config import settings
+from app.core.logging_config import configure_logging
 from app.core.redis import redis_manager
 from app.db.session import engine
 from app.services.storage import create_storage_backend
 
-# Configure logging
-logging.basicConfig(
-    level=logging.DEBUG if settings.DEBUG else logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+# Configure shared application logging
+configure_logging(debug=settings.DEBUG)
+
 logger = logging.getLogger("supportflow.api")
 
 

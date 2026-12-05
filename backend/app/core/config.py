@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     UPLOAD_ARCHIVE_VERIFICATION_MAX_ATTEMPTS: int = 5
     UPLOAD_ARCHIVE_VERIFICATION_BASE_BACKOFF_SECONDS: int = 30
     UPLOAD_ARCHIVE_VERIFICATION_MAX_BACKOFF_SECONDS: int = 1800
+    # Upload Archive Worker Settings
+    UPLOAD_ARCHIVE_SELECTION_ENABLED: bool = False
+    UPLOAD_ARCHIVE_RETENTION_DAYS: int | None = None
+    UPLOAD_ARCHIVE_SELECTION_BATCH_SIZE: int = 100
+    UPLOAD_ARCHIVE_WORKER_POLL_INTERVAL_SECONDS: int = 30
 
     # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
     # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
@@ -326,6 +331,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "UPLOAD_ARCHIVE_VERIFICATION_MAX_BACKOFF_SECONDS must be greater than "
                 "or equal to UPLOAD_ARCHIVE_VERIFICATION_BASE_BACKOFF_SECONDS."
+            )
+        if (
+            self.UPLOAD_ARCHIVE_SELECTION_ENABLED
+            and self.UPLOAD_ARCHIVE_RETENTION_DAYS is None
+        ):
+            raise ValueError(
+                "UPLOAD_ARCHIVE_RETENTION_DAYS is required "
+                "when UPLOAD_ARCHIVE_SELECTION_ENABLED is true."
             )
         return self
 
@@ -761,6 +774,37 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore",
     )
+
+    @field_validator(
+        "UPLOAD_ARCHIVE_SELECTION_BATCH_SIZE",
+        "UPLOAD_ARCHIVE_WORKER_POLL_INTERVAL_SECONDS",
+    )
+    @classmethod
+    def validate_archive_worker_positive_integers(
+        cls,
+        value: int,
+        info: ValidationInfo,
+    ) -> int:
+        if isinstance(value, bool) or value <= 0:
+            raise ValueError(f"{info.field_name} must be a positive integer.")
+
+        if info.field_name == "UPLOAD_ARCHIVE_SELECTION_BATCH_SIZE" and value > 500:
+            raise ValueError("UPLOAD_ARCHIVE_SELECTION_BATCH_SIZE must not exceed 500.")
+
+        return value
+
+    @field_validator("UPLOAD_ARCHIVE_RETENTION_DAYS")
+    @classmethod
+    def validate_archive_retention_days(
+        cls,
+        value: int | None,
+    ) -> int | None:
+        if value is not None and (isinstance(value, bool) or value <= 0):
+            raise ValueError(
+                "UPLOAD_ARCHIVE_RETENTION_DAYS must be a positive integer."
+            )
+
+        return value
 
 
 @lru_cache

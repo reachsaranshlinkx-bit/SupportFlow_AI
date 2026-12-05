@@ -45,6 +45,29 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
+  knowledge-archive-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: supportflow-archive-worker:local
+    container_name: supportflow-archive-worker
+    restart: unless-stopped
+
+    env_file:
+      - ./backend/.env.archive-worker
+
+    volumes:
+      - type: bind
+        source: ./backend/var/private-documents
+        target: /app/var/private-documents
+
+    depends_on:
+      postgres-vector:
+        condition: service_healthy
+
+    init: true
+    stop_grace_period: 5m
+
 
 volumes:
   postgres_data:
