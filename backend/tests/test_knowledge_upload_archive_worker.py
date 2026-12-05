@@ -1,6 +1,7 @@
 """Unit tests for the knowledge upload archive worker."""
 
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from typing import cast
@@ -27,6 +28,10 @@ from app.services.knowledge_document_upload_archive_writer import (
     UploadArchiveWriterConfig,
 )
 from app.services.storage import StorageBackend
+from app.workers.health_state import WorkerHealthReporter
+from app.workers.knowledge_upload_archive_worker import (
+    UploadArchiveWorkerCycleResult,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -37,6 +42,22 @@ def _fake_session_factory() -> async_sessionmaker[AsyncSession]:
 
 def _fake_storage() -> StorageBackend:
     return cast(StorageBackend, object())
+
+
+def _fake_worker_cycle_result() -> UploadArchiveWorkerCycleResult:
+    """Build a valid result for worker-loop tests."""
+
+    return cast(
+        UploadArchiveWorkerCycleResult,
+        SimpleNamespace(
+            created_batch=None,
+            pipeline_result=SimpleNamespace(
+                writer_result=SimpleNamespace(outcome="no_candidate"),
+                verifier_result=SimpleNamespace(outcome="no_candidate"),
+                verification_batch_id=None,
+            ),
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -128,7 +149,9 @@ async def test_worker_loop_continues_after_a_failed_cycle(
     stop_event = asyncio.Event()
     call_count = 0
 
-    async def fake_run_once(**kwargs: object) -> object:
+    async def fake_run_once(
+        **kwargs: object,
+    ) -> UploadArchiveWorkerCycleResult:
         nonlocal call_count
         call_count += 1
 
@@ -136,7 +159,7 @@ async def test_worker_loop_continues_after_a_failed_cycle(
             raise RuntimeError("simulated temporary failure")
 
         stop_event.set()
-        return object()
+        return _fake_worker_cycle_result()
 
     monkeypatch.setattr(
         worker,
@@ -177,13 +200,15 @@ async def test_worker_loop_stops_after_shutdown_requested(
     stop_event = asyncio.Event()
     call_count = 0
 
-    async def fake_run_once(**kwargs: object) -> object:
+    async def fake_run_once(
+        **kwargs: object,
+    ) -> UploadArchiveWorkerCycleResult:
         nonlocal call_count
         call_count += 1
 
         # Simulate a shutdown request after the current cycle.
         stop_event.set()
-        return object()
+        return _fake_worker_cycle_result()
 
     monkeypatch.setattr(
         worker,
@@ -286,3 +311,134 @@ def test_log_cycle_result_includes_operational_context(
     assert "archive_writer_outcome=written" in message
     assert "archive_verifier_outcome=verified" in message
     assert f"verification_batch_id={verification_batch_id}" in message
+
+
+@pytest.mark.asyncio
+async def test_worker_updates_health_after_successful_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    stop_event = asyncio.Event()
+    health_path = tmp_path / "worker-health.json"
+
+    async def fake_run_once(**kwargs: object) -> object:
+        stop_event.set()
+        return _fake_worker_cycle_result()
+
+    monkeypatch.setattr(worker, "run_upload_archive_worker_once", fake_run_once)
+    monkeypatch.setattr(worker, "_log_cycle_result", lambda result: None)
+
+    reporter = WorkerHealthReporter(path=health_path)
+
+    await worker.run_upload_archive_worker_loop(
+        session_factory=_fake_session_factory(),
+        storage=_fake_storage(),
+        selection_config=UploadArchiveSelectionConfig(enabled=False),
+        writer_config=UploadArchiveWriterConfig(),
+        verifier_config=UploadArchiveVerifierConfig(),
+        stop_event=stop_event,
+        health_reporter=reporter,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    state = json.loads(health_path.read_text(encoding="utf-8"))
+
+    assert state["status"] == "stopping"
+    assert state["cycle_in_progress"] is False
+    assert state["last_cycle_completed_at"] is not None
+    assert state["last_successful_cycle_at"] is not None
+    assert state["consecutive_cycle_exceptions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_records_failed_cycle_in_health_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    stop_event = asyncio.Event()
+    health_path = tmp_path / "worker-health.json"
+
+    async def fake_run_once(**kwargs: object) -> object:
+        stop_event.set()
+        raise RuntimeError("simulated archive failure")
+
+    monkeypatch.setattr(worker, "run_upload_archive_worker_once", fake_run_once)
+
+    reporter = WorkerHealthReporter(path=health_path)
+
+    await worker.run_upload_archive_worker_loop(
+        session_factory=_fake_session_factory(),
+        storage=_fake_storage(),
+        selection_config=UploadArchiveSelectionConfig(enabled=False),
+        writer_config=UploadArchiveWriterConfig(),
+        verifier_config=UploadArchiveVerifierConfig(),
+        stop_event=stop_event,
+        health_reporter=reporter,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    state = json.loads(health_path.read_text(encoding="utf-8"))
+
+    assert state["status"] == "stopping"
+    assert state["cycle_in_progress"] is False
+    assert state["last_cycle_completed_at"] is not None
+    assert state["last_successful_cycle_at"] is None
+    assert state["last_cycle_exception_at"] is not None
+    assert state["consecutive_cycle_exceptions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_continues_during_processing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    stop_event = asyncio.Event()
+    cycle_started = asyncio.Event()
+    release_cycle = asyncio.Event()
+
+    health_path = tmp_path / "worker-health.json"
+
+    async def fake_run_once(**kwargs: object) -> object:
+        cycle_started.set()
+        await release_cycle.wait()
+        stop_event.set()
+        return _fake_worker_cycle_result()
+
+    monkeypatch.setattr(worker, "run_upload_archive_worker_once", fake_run_once)
+    monkeypatch.setattr(worker, "_log_cycle_result", lambda result: None)
+
+    reporter = WorkerHealthReporter(path=health_path)
+
+    task = asyncio.create_task(
+        worker.run_upload_archive_worker_loop(
+            session_factory=_fake_session_factory(),
+            storage=_fake_storage(),
+            selection_config=UploadArchiveSelectionConfig(enabled=False),
+            writer_config=UploadArchiveWriterConfig(),
+            verifier_config=UploadArchiveVerifierConfig(),
+            stop_event=stop_event,
+            health_reporter=reporter,
+            heartbeat_interval_seconds=0.01,
+        )
+    )
+
+    try:
+        await asyncio.wait_for(cycle_started.wait(), timeout=2)
+
+        initial_state = json.loads(health_path.read_text(encoding="utf-8"))
+
+        await asyncio.sleep(0.05)
+
+        heartbeat_state = json.loads(health_path.read_text(encoding="utf-8"))
+
+        assert heartbeat_state["heartbeat_at"] > initial_state["heartbeat_at"]
+
+    finally:
+        release_cycle.set()
+
+        await asyncio.wait_for(task, timeout=2)
+
+    final_state = json.loads(health_path.read_text(encoding="utf-8"))
+
+    assert final_state["status"] == "stopping"
+    assert final_state["cycle_in_progress"] is False

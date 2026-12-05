@@ -33,6 +33,7 @@ from app.services.knowledge_document_upload_archive_writer import (
     UploadArchiveWriterConfig,
 )
 from app.services.storage import StorageBackend, create_storage_backend
+from app.workers.health_state import WorkerHealthReporter
 
 logger = logging.getLogger("supportflow.knowledge_upload_archive_worker")
 
@@ -131,6 +132,25 @@ async def run_upload_archive_worker_once(
     )
 
 
+async def _run_health_heartbeat(
+    *,
+    reporter: WorkerHealthReporter,
+    stop_event: asyncio.Event,
+    interval_seconds: float,
+) -> None:
+    """Refresh process liveness independently of archive processing."""
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=interval_seconds,
+            )
+            return
+        except TimeoutError:
+            reporter.heartbeat()
+
+
 async def run_upload_archive_worker_loop(
     *,
     session_factory: async_sessionmaker[AsyncSession],
@@ -141,47 +161,90 @@ async def run_upload_archive_worker_loop(
     poll_interval_seconds: float = 30,
     stop_event: asyncio.Event | None = None,
     actor_user_id: UUID | None = None,
+    health_reporter: WorkerHealthReporter | None = None,
+    heartbeat_interval_seconds: float = 10,
 ) -> None:
-    """Continuously run bounded archive cycles until shutdown is requested.
-
-    A failed cycle is logged and retried on the next polling interval.
-    Cancellation is allowed to propagate for graceful process shutdown.
-    """
+    """Run archive cycles with independent process health reporting."""
 
     _validate_poll_interval(poll_interval_seconds)
 
+    if (
+        isinstance(heartbeat_interval_seconds, bool)
+        or not isinstance(heartbeat_interval_seconds, (int, float))
+        or not math.isfinite(heartbeat_interval_seconds)
+        or heartbeat_interval_seconds <= 0
+    ):
+        raise ValueError("heartbeat_interval_seconds must be a positive finite number.")
+
     shutdown_event = stop_event or asyncio.Event()
+
+    heartbeat_task: asyncio.Task[None] | None = None
+
+    if health_reporter is not None:
+        health_reporter.start()
+
+        heartbeat_task = asyncio.create_task(
+            _run_health_heartbeat(
+                reporter=health_reporter,
+                stop_event=shutdown_event,
+                interval_seconds=heartbeat_interval_seconds,
+            ),
+            name="knowledge-archive-worker-heartbeat",
+        )
 
     logger.info(
         "Knowledge upload archive worker started.",
         extra={"poll_interval_seconds": poll_interval_seconds},
     )
 
-    while not shutdown_event.is_set():
-        try:
-            result = await run_upload_archive_worker_once(
-                session_factory=session_factory,
-                storage=storage,
-                selection_config=selection_config,
-                writer_config=writer_config,
-                verifier_config=verifier_config,
-                actor_user_id=actor_user_id,
-            )
-            _log_cycle_result(result)
+    try:
+        while not shutdown_event.is_set():
+            if health_reporter is not None:
+                health_reporter.cycle_started()
 
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # Do not log archive contents or configuration secrets.
-            logger.exception("Knowledge upload archive worker cycle failed.")
+            try:
+                result = await run_upload_archive_worker_once(
+                    session_factory=session_factory,
+                    storage=storage,
+                    selection_config=selection_config,
+                    writer_config=writer_config,
+                    verifier_config=verifier_config,
+                    actor_user_id=actor_user_id,
+                )
 
-        try:
-            await asyncio.wait_for(
-                shutdown_event.wait(),
-                timeout=poll_interval_seconds,
+            except asyncio.CancelledError:
+                raise
+
+            except Exception:
+                if health_reporter is not None:
+                    health_reporter.cycle_failed()
+
+                logger.exception("Knowledge upload archive worker cycle failed.")
+
+            else:
+                if health_reporter is not None:
+                    health_reporter.cycle_completed()
+
+                _log_cycle_result(result)
+
+            try:
+                await asyncio.wait_for(
+                    shutdown_event.wait(),
+                    timeout=poll_interval_seconds,
+                )
+            except TimeoutError:
+                pass
+
+    finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(
+                heartbeat_task,
+                return_exceptions=True,
             )
-        except TimeoutError:
-            pass
+
+        if health_reporter is not None:
+            health_reporter.stop()
 
     logger.info("Knowledge upload archive worker stopped.")
 
@@ -235,6 +298,8 @@ async def run_upload_archive_worker_process() -> None:
                 settings.UPLOAD_ARCHIVE_WORKER_POLL_INTERVAL_SECONDS
             ),
             stop_event=stop_event,
+            health_reporter=WorkerHealthReporter(),
+            heartbeat_interval_seconds=10,
         )
 
     finally:
