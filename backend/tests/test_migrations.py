@@ -39,9 +39,21 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1
-    assert heads == ["c48a927cce68"]
+    assert heads == ["b0fe967a6e3e"]
 
-    archive_rev = script_dir.get_revision(heads[0])
+    archive_verify_rev = script_dir.get_revision(heads[0])
+    assert archive_verify_rev is not None
+    assert archive_verify_rev.down_revision == "abb01aadac8e"
+
+    archive_retry_rev = script_dir.get_revision(archive_verify_rev.down_revision)
+    assert archive_retry_rev is not None
+    assert archive_retry_rev.down_revision == "4c1212794689"
+
+    archive_lease_rev = script_dir.get_revision(archive_retry_rev.down_revision)
+    assert archive_lease_rev is not None
+    assert archive_lease_rev.down_revision == "c48a927cce68"
+
+    archive_rev = script_dir.get_revision(archive_lease_rev.down_revision)
     assert archive_rev is not None
     assert archive_rev.down_revision == "4c9e2d81f3a7"
     assert "add knowledge upload archive models" in archive_rev.doc

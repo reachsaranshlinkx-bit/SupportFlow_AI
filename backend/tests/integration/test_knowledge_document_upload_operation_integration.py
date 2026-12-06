@@ -33,7 +33,7 @@ pytestmark = pytest.mark.integration
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH = BACKEND_DIR / "alembic.ini"
 PREVIOUS_REVISION = "0bf299112fa2"
-NEW_REVISION = "c48a927cce68"
+NEW_REVISION = "b0fe967a6e3e"
 
 
 async def create_workspace_and_kb(

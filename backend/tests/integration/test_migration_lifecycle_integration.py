@@ -19,7 +19,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "c48a927cce68"
+EXPECTED_HEAD_REVISION: Final[str] = "b0fe967a6e3e"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
 
@@ -77,6 +77,7 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
         "ix_kdoc_upload_ops_workspace_created",
         "uq_kdoc_upload_archive_batches_archive_key",
         "ix_kdoc_upload_archive_batches_status_created",
+        "ix_kdoc_upload_archive_batches_claim",
         "uq_kdoc_upload_archive_items_operation_id",
         "ix_kdoc_upload_archive_items_batch_id",
         "ix_kdoc_upload_archive_events_batch_created",
@@ -298,6 +299,9 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "ck_knowledge_document_upload_archive_batches_status_valid",
         "ck_knowledge_document_upload_archive_batches_verified_a_634e",
         "ck_knowledge_document_upload_archive_batches_written_ar_a83e",
+        "ck_knowledge_document_upload_archive_batches_archive_lease_pair",
+        "ck_knowledge_document_upload_archive_batches_manual_rev_64e7",
+        "ck_knowledge_document_upload_archive_batches_verificati_5bd0",
         "ck_knowledge_document_upload_archive_items_snapshot_mus_bffe",
         "ck_knowledge_document_upload_archive_items_snapshot_sha_b4df",
         "ck_knowledge_document_upload_archive_events_details_mus_cc6f",

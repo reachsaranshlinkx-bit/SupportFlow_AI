@@ -10,3 +10,4 @@ htmlcov/
 
 # Private customer document uploads - never commit stored files
 var/private-documents/
+.env.archive-worker

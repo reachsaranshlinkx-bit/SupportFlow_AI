@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, insert, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.knowledge_upload import (
@@ -17,6 +17,8 @@ from app.models.knowledge_upload import (
 from app.models.knowledge_upload_archive import (
     KnowledgeDocumentUploadArchiveBatch,
     KnowledgeDocumentUploadArchiveBatchStatus,
+    KnowledgeDocumentUploadArchiveEvent,
+    KnowledgeDocumentUploadArchiveEventType,
     KnowledgeDocumentUploadArchiveItem,
 )
 from app.services.knowledge_document_upload_archive import (
@@ -28,6 +30,80 @@ from app.services.knowledge_document_upload_archive_format import (
     build_upload_operation_snapshot,
     calculate_snapshot_sha256,
 )
+from app.services.storage.exceptions import InvalidStorageKeyError
+from app.services.storage.local import LocalStorage
+
+ARCHIVE_STORAGE_NAMESPACE = "knowledge-upload-archives"
+
+
+def build_archive_storage_key(batch_id: UUID) -> str:
+    """Build the canonical two-segment LocalStorage key for an archive batch."""
+    return f"{ARCHIVE_STORAGE_NAMESPACE}/{batch_id.hex}"
+
+
+def validate_archive_storage_key(archive_key: str) -> tuple[str, str]:
+    """Validate an archive key against the strict LocalStorage key contract.
+
+    Legacy nested keys (for example ``knowledge-upload-archives/v1/<id>/records.jsonl``)
+    fail closed with InvalidStorageKeyError rather than being silently rewritten.
+    """
+    namespace, object_id = LocalStorage._parse_key(archive_key)
+    if namespace != ARCHIVE_STORAGE_NAMESPACE:
+        raise InvalidStorageKeyError(
+            "Archive storage key must use the archive namespace."
+        )
+    return namespace, object_id
+
+
+async def backfill_missing_batch_prepared_events(session: AsyncSession) -> int:
+    """Insert missing batch_prepared audit events without duplicating existing ones."""
+    batch = KnowledgeDocumentUploadArchiveBatch
+    event = KnowledgeDocumentUploadArchiveEvent
+
+    missing_prepared_event = ~exists(
+        select(event.id).where(
+            event.batch_id == batch.id,
+            event.event_type
+            == KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value,
+        )
+    )
+
+    insert_stmt = insert(event).from_select(
+        [
+            event.id,
+            event.batch_id,
+            event.operation_id,
+            event.actor_user_id,
+            event.event_type,
+            event.details,
+            event.created_at,
+        ],
+        select(
+            func.gen_random_uuid(),
+            batch.id,
+            literal(None),
+            batch.created_by_user_id,
+            literal(KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value),
+            func.jsonb_build_object(
+                "archive_key",
+                batch.archive_key,
+                "format_version",
+                batch.format_version,
+                "item_count",
+                batch.item_count,
+                "completed_item_count",
+                batch.completed_item_count,
+                "cleaned_item_count",
+                batch.cleaned_item_count,
+                "backfilled",
+                True,
+            ),
+            batch.created_at,
+        ).where(missing_prepared_event),
+    )
+
+    result = await session.execute(insert_stmt)
+    return int(result.rowcount or 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,10 +180,7 @@ async def create_upload_archive_batch(
 
         # This is a logical object key reserved for the later archive writer.
         # No filesystem or object-storage write occurs in this milestone.
-        archive_key = (
-            f"knowledge-upload-archives/v{ARCHIVE_FORMAT_VERSION}/"
-            f"{batch_id}/records.jsonl"
-        )
+        archive_key = build_archive_storage_key(batch_id)
 
         completed_count = sum(
             operation.status == KnowledgeDocumentUploadOperationStatus.COMPLETED.value
@@ -149,6 +222,22 @@ async def create_upload_archive_batch(
             )
 
         session.add_all(archive_items)
+
+        prepared_event = KnowledgeDocumentUploadArchiveEvent(
+            batch_id=batch_id,
+            operation_id=None,
+            actor_user_id=created_by_user_id,
+            event_type=KnowledgeDocumentUploadArchiveEventType.BATCH_PREPARED.value,
+            details={
+                "archive_key": archive_key,
+                "format_version": ARCHIVE_FORMAT_VERSION,
+                "item_count": len(operations),
+                "completed_item_count": completed_count,
+                "cleaned_item_count": cleaned_count,
+                "reason": normalized_reason,
+            },
+        )
+        session.add(prepared_event)
         await session.flush()
 
         result = UploadArchiveBatchCreationResult(
@@ -164,6 +253,10 @@ async def create_upload_archive_batch(
 
 
 __all__ = [
+    "ARCHIVE_STORAGE_NAMESPACE",
     "UploadArchiveBatchCreationResult",
+    "backfill_missing_batch_prepared_events",
+    "build_archive_storage_key",
     "create_upload_archive_batch",
+    "validate_archive_storage_key",
 ]

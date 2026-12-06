@@ -75,6 +75,7 @@ def test_batch_has_expected_required_columns() -> None:
         "completed_item_count",
         "cleaned_item_count",
         "attempt_count",
+        "verification_attempt_count",
         "created_at",
         "updated_at",
     }
@@ -107,17 +108,58 @@ def test_batch_has_required_integrity_constraints() -> None:
         "item_count_non_negative",
         "status_counts_non_negative",
         "attempt_count_non_negative",
+        "verification_attempt_count_non_negative",
         "records_sha256_format",
         "manifest_sha256_format",
         "archive_sha256_format",
         "verified_archive_has_verification_data",
         "purged_batch_requires_verification",
+        "archive_lease_pair",
+        "manual_review_has_no_retry",
     }
 
     for suffix in expected_suffixes:
         assert any(name.endswith(suffix) for name in names), (
             f"Missing batch check constraint: {suffix}"
         )
+
+
+def test_batch_has_nullable_archive_lease_columns_and_claim_index() -> None:
+    """Batch table must expose nullable lease/retry columns and a claiming index."""
+    assert "archive_lease_token" in BATCH_TABLE.columns
+    assert "archive_lease_expires_at" in BATCH_TABLE.columns
+    assert "next_attempt_at" in BATCH_TABLE.columns
+
+    token_col = BATCH_TABLE.c.archive_lease_token
+    expires_col = BATCH_TABLE.c.archive_lease_expires_at
+    next_attempt_col = BATCH_TABLE.c.next_attempt_at
+
+    assert token_col.nullable is True
+    assert isinstance(token_col.type, UUID)
+    assert expires_col.nullable is True
+    assert isinstance(expires_col.type, DateTime)
+    assert expires_col.type.timezone is True
+    assert next_attempt_col.nullable is True
+    assert isinstance(next_attempt_col.type, DateTime)
+    assert next_attempt_col.type.timezone is True
+
+    claim_index = next(
+        (
+            idx
+            for idx in BATCH_TABLE.indexes
+            if idx.name == "ix_kdoc_upload_archive_batches_claim"
+        ),
+        None,
+    )
+    assert claim_index is not None
+    assert [col.name for col in claim_index.columns] == [
+        "status",
+        "archive_lease_expires_at",
+        "next_attempt_at",
+        "created_at",
+    ]
+    assert "where" in claim_index.dialect_options["postgresql"]
+    assert claim_index.dialect_options["postgresql"]["where"] is not None
 
 
 def test_batch_archive_key_is_unique() -> None:
