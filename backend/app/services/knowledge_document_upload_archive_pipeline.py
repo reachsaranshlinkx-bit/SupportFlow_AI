@@ -1,5 +1,6 @@
 """Orchestration for one knowledge document upload archive processing cycle."""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -7,6 +8,10 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.services.knowledge_document_upload_archive_recovery import (
+    UploadArchiveRecoveryResult,
+    reconcile_expired_archive_leases,
+)
 from app.services.knowledge_document_upload_archive_verifier import (
     UploadArchiveVerificationResult,
     UploadArchiveVerifierConfig,
@@ -20,6 +25,8 @@ from app.services.knowledge_document_upload_archive_writer import (
 )
 from app.services.storage import StorageBackend
 
+logger = logging.getLogger("supportflow.knowledge_upload_archive_pipeline")
+
 
 @dataclass(frozen=True, slots=True)
 class UploadArchivePipelineCycleResult:
@@ -28,6 +35,7 @@ class UploadArchivePipelineCycleResult:
     writer_result: UploadArchiveWriteResult
     verifier_result: UploadArchiveVerificationResult
     verification_batch_id: UUID | None
+    recovery_result: UploadArchiveRecoveryResult | None = None
 
 
 async def run_upload_archive_pipeline_cycle(
@@ -40,9 +48,10 @@ async def run_upload_archive_pipeline_cycle(
     writer_batch_id: UUID | None = None,
     now: Callable[[], datetime] | None = None,
 ) -> UploadArchivePipelineCycleResult:
-    """Run one bounded archive writing and verification cycle.
+    """Run one bounded archive reconciliation, writing, and verification cycle.
 
-    The writer processes at most one PREPARED batch.
+    First reconciles any expired archive leases whose maximum attempts have
+    been exhausted. Then the writer processes at most one PREPARED batch.
 
     When writing succeeds or an existing identical archive is recovered,
     the verifier is directed to that same batch.
@@ -51,8 +60,23 @@ async def run_upload_archive_pipeline_cycle(
     ARCHIVE_WRITTEN batch.
 
     Business logic, database claims, leases, retries and finalization
-    remain owned by the existing writer and verifier services.
+    remain owned by the existing recovery, writer, and verifier services.
     """
+    recovery_result = await reconcile_expired_archive_leases(
+        session_factory=session_factory,
+        writer_config=writer_config,
+        verifier_config=verifier_config,
+        actor_user_id=actor_user_id,
+        now=now,
+    )
+    logger.debug(
+        "Archive pipeline lease reconciliation completed.",
+        extra={
+            "writer_recovered_count": recovery_result.writer_recovered_count,
+            "verifier_recovered_count": recovery_result.verifier_recovered_count,
+            "total_recovered_count": recovery_result.total_recovered_count,
+        },
+    )
 
     writer_result = await write_next_upload_archive_batch(
         session_factory=session_factory,
@@ -84,4 +108,5 @@ async def run_upload_archive_pipeline_cycle(
         writer_result=writer_result,
         verifier_result=verifier_result,
         verification_batch_id=verification_batch_id,
+        recovery_result=recovery_result,
     )
