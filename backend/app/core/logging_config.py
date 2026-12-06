@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -66,18 +67,50 @@ _RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]*):([^@\s/]+)@")
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)\b(?P<header>proxy-authorization|authorization|set-cookie|cookie|x-api-key)"
+    r"\s*:\s*"
+    r"(?:(?!\s+[a-z][a-z0-9_-]*\s*:\s*)[^\r\n])+"
+)
+_AUTH_KV_SECRET_RE = re.compile(
+    r"(?i)(?P<prefix>[\"']?\b(?:proxy[-_]?)?authorization\b[\"']?\s*=\s*)"
+    r"(?:(?P<quote>[\"'])(?:\\.|[^\"'\\])*(?P=quote)|"
+    r"[a-z][a-z0-9_-]*\s+[^\s,;}\]]+|[^\s,;}\]]+)"
+)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"(?i)(?P<prefix>[\"']?\b(?:password|passwd|secret|api[-_]?key|"
+    r"access[-_]?token|refresh[-_]?token|id[-_]?token|token|"
+    r"private[-_]?key|client[-_]?secret|credential)\b[\"']?\s*[=:]\s*)"
+    r"(?:(?P<quote>[\"'])(?:\\.|[^\"'\\])*(?P=quote)|[^\s,;}\]]+)"
+)
+
+
+def sanitize_log_text(text: str) -> str:
+    """Redact common credential patterns from free-form log text."""
+    redacted = _URL_CREDENTIALS_RE.sub(r"\1\2:[REDACTED]@", text)
+    redacted = _HEADER_SECRET_RE.sub(r"\g<header>: [REDACTED]", redacted)
+    redacted = _AUTH_KV_SECRET_RE.sub(r"\g<prefix>[REDACTED]", redacted)
+    redacted = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", redacted)
+    redacted = _KEY_VALUE_SECRET_RE.sub(r"\g<prefix>[REDACTED]", redacted)
+    return redacted
+
 
 def _is_sensitive_key(key: str) -> bool:
-    lowered = key.lower()
-    return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+    normalized = key.lower().replace("-", "_")
+    return any(marker in normalized for marker in _SENSITIVE_KEY_MARKERS)
 
 
 def _sanitize_log_value(value: Any, *, key: str | None = None) -> Any:
     if key is not None and _is_sensitive_key(key):
         return "[REDACTED]"
 
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int)):
         return value
+
+    if isinstance(value, str):
+        return sanitize_log_text(value)
 
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
@@ -101,7 +134,7 @@ def _sanitize_log_value(value: Any, *, key: str | None = None) -> Any:
         return [_sanitize_log_value(item) for item in value]
 
     try:
-        return str(value)
+        return sanitize_log_text(str(value))
     except Exception:  # noqa: BLE001
         return f"<{type(value).__name__}>"
 
@@ -120,7 +153,7 @@ class StructuredJsonFormatter(logging.Formatter):
             "timestamp": timestamp,
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": sanitize_log_text(record.getMessage()),
         }
 
         for key, value in record.__dict__.items():
@@ -131,10 +164,14 @@ class StructuredJsonFormatter(logging.Formatter):
             payload[key] = _sanitize_log_value(value, key=key)
 
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = sanitize_log_text(
+                self.formatException(record.exc_info)
+            )
 
         if record.stack_info:
-            payload["stack_info"] = self.formatStack(record.stack_info)
+            payload["stack_info"] = sanitize_log_text(
+                self.formatStack(record.stack_info)
+            )
 
         return json.dumps(
             payload,
@@ -144,18 +181,28 @@ class StructuredJsonFormatter(logging.Formatter):
 
 
 def configure_logging(*, debug: bool = False) -> None:
-    """Configure consistent structured JSON logging to stdout across processes."""
+    """Configure structured JSON logging on stdout when no root handlers exist.
+
+    Uses ``logging.basicConfig()`` without ``force=True``:
+    - When the root logger has no handlers (such as the standalone archive
+      worker or a clean API process), installs a single stdout
+      ``StreamHandler`` formatted with ``StructuredJsonFormatter``.
+    - When the root logger already has handlers (such as pytest's ``caplog``
+      or a pre-configured server runner), existing handlers are preserved
+      without destruction or duplication; external handlers keep their own
+      configured formatter.
+    """
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(StructuredJsonFormatter())
 
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.INFO,
         handlers=[handler],
-        force=True,
     )
 
 
 __all__ = [
     "StructuredJsonFormatter",
     "configure_logging",
+    "sanitize_log_text",
 ]
