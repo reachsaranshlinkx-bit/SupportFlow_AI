@@ -65,7 +65,11 @@ Each JSON log line includes `timestamp`, `level`, `logger`, `message`, and struc
    ```bash
    docker exec supportflow-archive-worker python -m app.workers.health_check
    ```
-2. Inspect recent structured JSON logs for `ERROR` or `WARNING` entries (DB connectivity, storage permission errors, `manual_review` escalations, or `writer_recovered_count` / `verifier_recovered_count` spikes):
+2. Inspect any `manual_review` archive batches (read-only) using the archive inspection CLI; see [Knowledge Archive Recovery Runbook](knowledge-archive-recovery.md):
+   ```powershell
+   uv run python -m app.cli.inspect_knowledge_upload_archives --limit 50
+   ```
+3. Inspect recent structured JSON logs for `ERROR` or `WARNING` entries (DB connectivity, storage permission errors, `manual_review` escalations, or `writer_recovered_count` / `verifier_recovered_count` spikes):
    ```bash
    docker compose logs --tail=200 knowledge-archive-worker
    ```
