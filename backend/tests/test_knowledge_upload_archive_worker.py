@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import app.workers.knowledge_upload_archive_worker as worker
+from app.core.logging_config import StructuredJsonFormatter
 from app.services.knowledge_document_upload_archive import (
     UploadArchiveSelectionConfig,
 )
@@ -311,6 +312,65 @@ def test_log_cycle_result_includes_operational_context(
     assert "archive_writer_outcome=written" in message
     assert "archive_verifier_outcome=verified" in message
     assert f"verification_batch_id={verification_batch_id}" in message
+
+
+def test_log_cycle_result_emits_structured_json_with_recovery_and_error_codes() -> None:
+    import io
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(StructuredJsonFormatter())
+
+    previous_handlers = list(worker.logger.handlers)
+    previous_propagate = worker.logger.propagate
+    previous_level = worker.logger.level
+    worker.logger.handlers = [handler]
+    worker.logger.propagate = False
+    worker.logger.setLevel(logging.INFO)
+
+    try:
+        batch_id = uuid4()
+        result = worker.UploadArchiveWorkerCycleResult(
+            created_batch=None,
+            pipeline_result=cast(
+                UploadArchivePipelineCycleResult,
+                SimpleNamespace(
+                    recovery_result=SimpleNamespace(
+                        writer_recovered_count=1,
+                        verifier_recovered_count=2,
+                        total_recovered_count=3,
+                    ),
+                    writer_result=SimpleNamespace(
+                        outcome="manual_review",
+                        batch_id=batch_id,
+                        error_code="ArchiveObjectConflict",
+                    ),
+                    verifier_result=SimpleNamespace(
+                        outcome="retryable_failure",
+                        batch_id=None,
+                        error_code="StorageOperationError",
+                    ),
+                    verification_batch_id=None,
+                ),
+            ),
+        )
+
+        worker._log_cycle_result(result)
+    finally:
+        worker.logger.handlers = previous_handlers
+        worker.logger.propagate = previous_propagate
+        worker.logger.setLevel(previous_level)
+
+    parsed = json.loads(stream.getvalue().strip())
+    assert parsed["level"] == "WARNING"
+    assert parsed["archive_writer_outcome"] == "manual_review"
+    assert parsed["archive_verifier_outcome"] == "retryable_failure"
+    assert parsed["archive_writer_batch_id"] == str(batch_id)
+    assert parsed["writer_recovered_count"] == 1
+    assert parsed["verifier_recovered_count"] == 2
+    assert parsed["total_recovered_count"] == 3
+    assert parsed["writer_error_code"] == "ArchiveObjectConflict"
+    assert parsed["verifier_error_code"] == "StorageOperationError"
 
 
 @pytest.mark.asyncio

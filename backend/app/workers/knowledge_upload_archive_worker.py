@@ -65,28 +65,88 @@ def _outcome_label(value: object) -> str:
 
 
 def _log_cycle_result(result: UploadArchiveWorkerCycleResult) -> None:
-    """Log operational identifiers and outcomes, not document contents."""
-
+    """Log operational identifiers, recovery counts, and sanitized outcomes."""
     writer_result = result.pipeline_result.writer_result
     verifier_result = result.pipeline_result.verifier_result
+    recovery_result = getattr(result.pipeline_result, "recovery_result", None)
 
     created_batch = result.created_batch
-    verification_batch_id = result.pipeline_result.verification_batch_id
+    writer_outcome = _outcome_label(writer_result.outcome)
+    verifier_outcome = _outcome_label(verifier_result.outcome)
+    writer_batch_id = getattr(writer_result, "batch_id", None)
+    verification_batch_id = result.pipeline_result.verification_batch_id or getattr(
+        verifier_result, "batch_id", None
+    )
+    writer_error_code = getattr(writer_result, "error_code", None)
+    verifier_error_code = getattr(verifier_result, "error_code", None)
 
-    logger.info(
+    writer_recovered_count = (
+        getattr(recovery_result, "writer_recovered_count", 0)
+        if recovery_result is not None
+        else 0
+    )
+    verifier_recovered_count = (
+        getattr(recovery_result, "verifier_recovered_count", 0)
+        if recovery_result is not None
+        else 0
+    )
+    total_recovered_count = (
+        getattr(recovery_result, "total_recovered_count", 0)
+        if recovery_result is not None
+        else 0
+    )
+
+    alert_outcomes = {"manual_review", "retryable_failure", "lease_lost"}
+    has_alert = (
+        total_recovered_count > 0
+        or writer_outcome in alert_outcomes
+        or verifier_outcome in alert_outcomes
+    )
+    log_method = logger.warning if has_alert else logger.info
+
+    extra_fields: dict[str, object] = {
+        "archive_batch_created": created_batch is not None,
+        "archive_batch_id": (
+            str(created_batch.batch_id) if created_batch is not None else None
+        ),
+        "archive_writer_outcome": writer_outcome,
+        "archive_writer_batch_id": (
+            str(writer_batch_id) if writer_batch_id is not None else None
+        ),
+        "archive_verifier_outcome": verifier_outcome,
+        "verification_batch_id": (
+            str(verification_batch_id) if verification_batch_id is not None else None
+        ),
+        "writer_recovered_count": writer_recovered_count,
+        "verifier_recovered_count": verifier_recovered_count,
+        "total_recovered_count": total_recovered_count,
+    }
+    if writer_error_code is not None:
+        extra_fields["writer_error_code"] = writer_error_code
+    if verifier_error_code is not None:
+        extra_fields["verifier_error_code"] = verifier_error_code
+
+    log_method(
         (
             "Knowledge upload archive worker cycle completed | "
             "archive_batch_created=%s | "
             "archive_batch_id=%s | "
             "archive_writer_outcome=%s | "
             "archive_verifier_outcome=%s | "
-            "verification_batch_id=%s"
+            "verification_batch_id=%s | "
+            "writer_recovered_count=%s | "
+            "verifier_recovered_count=%s | "
+            "total_recovered_count=%s"
         ),
         created_batch is not None,
         (str(created_batch.batch_id) if created_batch is not None else "none"),
-        _outcome_label(writer_result.outcome),
-        _outcome_label(verifier_result.outcome),
+        writer_outcome,
+        verifier_outcome,
         (str(verification_batch_id) if verification_batch_id is not None else "none"),
+        writer_recovered_count,
+        verifier_recovered_count,
+        total_recovered_count,
+        extra=extra_fields,
     )
 
 
