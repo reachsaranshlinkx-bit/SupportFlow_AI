@@ -106,6 +106,7 @@ _DATETIME_COMPARE_FIELDS: frozenset[str] = frozenset(
 class UploadArchiveRestorationOutcome(StrEnum):
     """Stable service outcomes for archive batch database restoration."""
 
+    DRY_RUN_READY = "dry_run_ready"
     RESTORED = "restored"
     ALREADY_RESTORED = "already_restored"
     BATCH_NOT_FOUND = "batch_not_found"
@@ -168,6 +169,21 @@ class _LoadedArchiveBatch:
     records_sha256: str | None
     manifest_sha256: str | None
     archive_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedBatchContext:
+    loaded_batch: _LoadedArchiveBatch
+    verified_items_data: list[tuple[UUID, str, dict[str, Any]]]
+    operation_kwargs_list: list[dict[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class _RestorationPlan:
+    to_insert_kwargs: list[dict[str, Any]]
+    already_restored_count: int
+    actor_references_cleared_count: int
+    effective_event_actor_id: UUID | None
 
 
 def _reject_json_constant(constant: str) -> Any:
@@ -297,18 +313,13 @@ async def _load_batch_and_items_readonly(
         return loaded_batch, items
 
 
-async def restore_purged_archive_batch(
+async def _prepare_verified_batch_context(
     *,
     session_factory: async_sessionmaker[AsyncSession],
     storage: StorageBackend,
     batch_id: UUID,
-    config: UploadArchiveRestorationConfig | None = None,
-    actor_user_id: UUID | None = None,
-    now: Callable[[], datetime] | None = None,
-) -> UploadArchiveRestorationResult:
-    """Verify a purged archive batch and restore missing upload operations."""
-    effective_config = config or UploadArchiveRestorationConfig()
-
+    config: UploadArchiveRestorationConfig,
+) -> _VerifiedBatchContext | UploadArchiveRestorationResult:
     loaded_batch, initial_items = await _load_batch_and_items_readonly(
         session_factory=session_factory,
         batch_id=batch_id,
@@ -332,8 +343,8 @@ async def restore_purged_archive_batch(
         archive_bytes = await _read_archive_bytes_bounded(
             storage=storage,
             archive_key=loaded_batch.archive_key,
-            max_bytes=effective_config.max_archive_bytes,
-            chunk_size=effective_config.chunk_size,
+            max_bytes=config.max_archive_bytes,
+            chunk_size=config.chunk_size,
         )
     except StorageLimitExceededError:
         return UploadArchiveRestorationResult(
@@ -391,6 +402,285 @@ async def restore_purged_archive_batch(
         (item.operation_id, item.snapshot_sha256, dict(item.snapshot))
         for item in initial_items
     ]
+    return _VerifiedBatchContext(
+        loaded_batch=loaded_batch,
+        verified_items_data=verified_items_data,
+        operation_kwargs_list=operation_kwargs_list,
+    )
+
+
+async def _evaluate_restoration_plan(
+    session: AsyncSession,
+    *,
+    batch_id: UUID,
+    batch_status: str,
+    operation_kwargs_list: list[dict[str, Any]],
+    actor_user_id: UUID | None,
+) -> _RestorationPlan | UploadArchiveRestorationResult:
+    total_item_count = len(operation_kwargs_list)
+
+    workspace_ids = {op["workspace_id"] for op in operation_kwargs_list}
+    existing_workspaces = set(
+        (
+            await session.scalars(
+                select(Workspace.id).where(Workspace.id.in_(workspace_ids))
+            )
+        ).all()
+    )
+    if existing_workspaces != workspace_ids:
+        return UploadArchiveRestorationResult(
+            outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
+            batch_id=batch_id,
+            status=batch_status,
+            total_item_count=total_item_count,
+            error_code="MissingWorkspaceReference",
+        )
+
+    kb_ids = {op["knowledge_base_id"] for op in operation_kwargs_list}
+    kb_rows = (
+        await session.execute(
+            select(KnowledgeBase.id, KnowledgeBase.workspace_id).where(
+                KnowledgeBase.id.in_(kb_ids)
+            )
+        )
+    ).all()
+    kb_ws_by_id = {row.id: row.workspace_id for row in kb_rows}
+    for op in operation_kwargs_list:
+        if kb_ws_by_id.get(op["knowledge_base_id"]) != op["workspace_id"]:
+            return UploadArchiveRestorationResult(
+                outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
+                batch_id=batch_id,
+                status=batch_status,
+                total_item_count=total_item_count,
+                error_code="MissingKnowledgeBaseReference",
+            )
+
+    completed_ops = [
+        op
+        for op in operation_kwargs_list
+        if op["status"] == KnowledgeDocumentUploadOperationStatus.COMPLETED.value
+    ]
+    if completed_ops:
+        doc_ids = {op["document_id"] for op in completed_ops}
+        doc_rows = (
+            await session.execute(
+                select(
+                    KnowledgeDocument.id,
+                    KnowledgeDocument.workspace_id,
+                    KnowledgeDocument.knowledge_base_id,
+                ).where(KnowledgeDocument.id.in_(doc_ids))
+            )
+        ).all()
+        doc_by_id = {row.id: row for row in doc_rows}
+
+        version_ids = {op["version_id"] for op in completed_ops}
+        versions = list(
+            (
+                await session.scalars(
+                    select(KnowledgeDocumentVersion).where(
+                        KnowledgeDocumentVersion.id.in_(version_ids)
+                    )
+                )
+            ).all()
+        )
+        version_by_id = {ver.id: ver for ver in versions}
+
+        for op in completed_ops:
+            doc = doc_by_id.get(op["document_id"])
+            if (
+                doc is None
+                or doc.workspace_id != op["workspace_id"]
+                or doc.knowledge_base_id != op["knowledge_base_id"]
+            ):
+                return UploadArchiveRestorationResult(
+                    outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
+                    batch_id=batch_id,
+                    status=batch_status,
+                    total_item_count=total_item_count,
+                    error_code="InvalidDocumentReference",
+                )
+
+            version = version_by_id.get(op["version_id"])
+            if (
+                version is None
+                or version.workspace_id != op["workspace_id"]
+                or version.document_id != op["document_id"]
+            ):
+                return UploadArchiveRestorationResult(
+                    outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
+                    batch_id=batch_id,
+                    status=batch_status,
+                    total_item_count=total_item_count,
+                    error_code="InvalidVersionReference",
+                )
+
+            if not _version_matches_operation(version, op):
+                return UploadArchiveRestorationResult(
+                    outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
+                    batch_id=batch_id,
+                    status=batch_status,
+                    total_item_count=total_item_count,
+                    error_code="VersionMetadataMismatch",
+                )
+
+    actor_ids = {
+        op["actor_user_id"]
+        for op in operation_kwargs_list
+        if op["actor_user_id"] is not None
+    }
+    if actor_user_id is not None:
+        actor_ids.add(actor_user_id)
+    existing_actors: set[UUID] = set()
+    if actor_ids:
+        existing_actors = set(
+            (await session.scalars(select(User.id).where(User.id.in_(actor_ids)))).all()
+        )
+    effective_event_actor_id = (
+        actor_user_id
+        if actor_user_id is not None and actor_user_id in existing_actors
+        else None
+    )
+
+    actor_references_cleared_count = 0
+    adjusted_ops: list[dict[str, Any]] = []
+    for op in operation_kwargs_list:
+        op_copy = dict(op)
+        actor_id = op_copy["actor_user_id"]
+        if actor_id is not None and actor_id not in existing_actors:
+            op_copy["actor_user_id"] = None
+            actor_references_cleared_count += 1
+        adjusted_ops.append(op_copy)
+
+    op_ids = [op["id"] for op in adjusted_ops]
+    storage_keys = [op["storage_key"] for op in adjusted_ops]
+    existing_ops = list(
+        (
+            await session.scalars(
+                select(KnowledgeDocumentUploadOperation).where(
+                    or_(
+                        KnowledgeDocumentUploadOperation.id.in_(op_ids),
+                        KnowledgeDocumentUploadOperation.storage_key.in_(storage_keys),
+                    )
+                )
+            )
+        ).all()
+    )
+    existing_by_id = {op.id: op for op in existing_ops}
+    existing_by_key = {op.storage_key: op for op in existing_ops}
+
+    to_insert_kwargs: list[dict[str, Any]] = []
+    already_restored_count = 0
+
+    for op_kwargs in adjusted_ops:
+        existing_key_owner = existing_by_key.get(op_kwargs["storage_key"])
+        if existing_key_owner is not None and existing_key_owner.id != op_kwargs["id"]:
+            return UploadArchiveRestorationResult(
+                outcome=UploadArchiveRestorationOutcome.CONFLICT,
+                batch_id=batch_id,
+                status=batch_status,
+                total_item_count=total_item_count,
+                error_code="StorageKeyConflict",
+            )
+
+        existing_op = existing_by_id.get(op_kwargs["id"])
+        if existing_op is not None:
+            if _operations_match(existing_op, op_kwargs):
+                already_restored_count += 1
+                continue
+            return UploadArchiveRestorationResult(
+                outcome=UploadArchiveRestorationOutcome.CONFLICT,
+                batch_id=batch_id,
+                status=batch_status,
+                total_item_count=total_item_count,
+                error_code="UploadOperationConflict",
+            )
+
+        to_insert_kwargs.append(op_kwargs)
+
+    return _RestorationPlan(
+        to_insert_kwargs=to_insert_kwargs,
+        already_restored_count=already_restored_count,
+        actor_references_cleared_count=actor_references_cleared_count,
+        effective_event_actor_id=effective_event_actor_id,
+    )
+
+
+async def preview_purged_archive_batch_restoration(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    storage: StorageBackend,
+    batch_id: UUID,
+    config: UploadArchiveRestorationConfig | None = None,
+    actor_user_id: UUID | None = None,
+) -> UploadArchiveRestorationResult:
+    """Strictly read-only dry-run preflight for restoring one purged archive batch."""
+    effective_config = config or UploadArchiveRestorationConfig()
+    prepared = await _prepare_verified_batch_context(
+        session_factory=session_factory,
+        storage=storage,
+        batch_id=batch_id,
+        config=effective_config,
+    )
+    if isinstance(prepared, UploadArchiveRestorationResult):
+        return prepared
+
+    total_item_count = len(prepared.operation_kwargs_list)
+    async with session_factory() as session:
+        plan = await _evaluate_restoration_plan(
+            session,
+            batch_id=batch_id,
+            batch_status=prepared.loaded_batch.status,
+            operation_kwargs_list=prepared.operation_kwargs_list,
+            actor_user_id=actor_user_id,
+        )
+        if isinstance(plan, UploadArchiveRestorationResult):
+            return plan
+
+    if not plan.to_insert_kwargs:
+        return UploadArchiveRestorationResult(
+            outcome=UploadArchiveRestorationOutcome.ALREADY_RESTORED,
+            batch_id=batch_id,
+            status=prepared.loaded_batch.status,
+            total_item_count=total_item_count,
+            restored_count=0,
+            already_restored_count=plan.already_restored_count,
+            actor_references_cleared_count=plan.actor_references_cleared_count,
+        )
+
+    return UploadArchiveRestorationResult(
+        outcome=UploadArchiveRestorationOutcome.DRY_RUN_READY,
+        batch_id=batch_id,
+        status=prepared.loaded_batch.status,
+        total_item_count=total_item_count,
+        restored_count=len(plan.to_insert_kwargs),
+        already_restored_count=plan.already_restored_count,
+        actor_references_cleared_count=plan.actor_references_cleared_count,
+    )
+
+
+async def restore_purged_archive_batch(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    storage: StorageBackend,
+    batch_id: UUID,
+    config: UploadArchiveRestorationConfig | None = None,
+    actor_user_id: UUID | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> UploadArchiveRestorationResult:
+    """Verify a purged archive batch and restore missing upload operations."""
+    effective_config = config or UploadArchiveRestorationConfig()
+    prepared = await _prepare_verified_batch_context(
+        session_factory=session_factory,
+        storage=storage,
+        batch_id=batch_id,
+        config=effective_config,
+    )
+    if isinstance(prepared, UploadArchiveRestorationResult):
+        return prepared
+
+    loaded_batch = prepared.loaded_batch
+    verified_items_data = prepared.verified_items_data
+    operation_kwargs_list = prepared.operation_kwargs_list
     total_item_count = len(operation_kwargs_list)
 
     try:
@@ -468,205 +758,31 @@ async def restore_purged_archive_batch(
                         error_code="ArchiveItemsChangedDuringRestore",
                     )
 
-            workspace_ids = {op["workspace_id"] for op in operation_kwargs_list}
-            existing_workspaces = set(
-                (
-                    await session.scalars(
-                        select(Workspace.id).where(Workspace.id.in_(workspace_ids))
-                    )
-                ).all()
+            plan = await _evaluate_restoration_plan(
+                session,
+                batch_id=batch_id,
+                batch_status=str(locked_batch.status),
+                operation_kwargs_list=operation_kwargs_list,
+                actor_user_id=actor_user_id,
             )
-            if existing_workspaces != workspace_ids:
-                return UploadArchiveRestorationResult(
-                    outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
-                    batch_id=batch_id,
-                    status=str(locked_batch.status),
-                    total_item_count=total_item_count,
-                    error_code="MissingWorkspaceReference",
-                )
+            if isinstance(plan, UploadArchiveRestorationResult):
+                return plan
 
-            kb_ids = {op["knowledge_base_id"] for op in operation_kwargs_list}
-            kb_rows = (
-                await session.execute(
-                    select(KnowledgeBase.id, KnowledgeBase.workspace_id).where(
-                        KnowledgeBase.id.in_(kb_ids)
-                    )
-                )
-            ).all()
-            kb_ws_by_id = {row.id: row.workspace_id for row in kb_rows}
-            for op in operation_kwargs_list:
-                if kb_ws_by_id.get(op["knowledge_base_id"]) != op["workspace_id"]:
-                    return UploadArchiveRestorationResult(
-                        outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
-                        batch_id=batch_id,
-                        status=str(locked_batch.status),
-                        total_item_count=total_item_count,
-                        error_code="MissingKnowledgeBaseReference",
-                    )
-
-            completed_ops = [
-                op
-                for op in operation_kwargs_list
-                if op["status"]
-                == KnowledgeDocumentUploadOperationStatus.COMPLETED.value
-            ]
-            if completed_ops:
-                doc_ids = {op["document_id"] for op in completed_ops}
-                doc_rows = (
-                    await session.execute(
-                        select(
-                            KnowledgeDocument.id,
-                            KnowledgeDocument.workspace_id,
-                            KnowledgeDocument.knowledge_base_id,
-                        ).where(KnowledgeDocument.id.in_(doc_ids))
-                    )
-                ).all()
-                doc_by_id = {row.id: row for row in doc_rows}
-
-                version_ids = {op["version_id"] for op in completed_ops}
-                versions = list(
-                    (
-                        await session.scalars(
-                            select(KnowledgeDocumentVersion).where(
-                                KnowledgeDocumentVersion.id.in_(version_ids)
-                            )
-                        )
-                    ).all()
-                )
-                version_by_id = {ver.id: ver for ver in versions}
-
-                for op in completed_ops:
-                    doc = doc_by_id.get(op["document_id"])
-                    if (
-                        doc is None
-                        or doc.workspace_id != op["workspace_id"]
-                        or doc.knowledge_base_id != op["knowledge_base_id"]
-                    ):
-                        return UploadArchiveRestorationResult(
-                            outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
-                            batch_id=batch_id,
-                            status=str(locked_batch.status),
-                            total_item_count=total_item_count,
-                            error_code="InvalidDocumentReference",
-                        )
-
-                    version = version_by_id.get(op["version_id"])
-                    if (
-                        version is None
-                        or version.workspace_id != op["workspace_id"]
-                        or version.document_id != op["document_id"]
-                    ):
-                        return UploadArchiveRestorationResult(
-                            outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
-                            batch_id=batch_id,
-                            status=str(locked_batch.status),
-                            total_item_count=total_item_count,
-                            error_code="InvalidVersionReference",
-                        )
-
-                    if not _version_matches_operation(version, op):
-                        return UploadArchiveRestorationResult(
-                            outcome=UploadArchiveRestorationOutcome.REFERENCE_INTEGRITY_ERROR,
-                            batch_id=batch_id,
-                            status=str(locked_batch.status),
-                            total_item_count=total_item_count,
-                            error_code="VersionMetadataMismatch",
-                        )
-
-            actor_ids = {
-                op["actor_user_id"]
-                for op in operation_kwargs_list
-                if op["actor_user_id"] is not None
-            }
-            if actor_user_id is not None:
-                actor_ids.add(actor_user_id)
-            existing_actors: set[UUID] = set()
-            if actor_ids:
-                existing_actors = set(
-                    (
-                        await session.scalars(
-                            select(User.id).where(User.id.in_(actor_ids))
-                        )
-                    ).all()
-                )
-            effective_event_actor_id = (
-                actor_user_id
-                if actor_user_id is not None and actor_user_id in existing_actors
-                else None
-            )
-
-            actor_references_cleared_count = 0
-            adjusted_ops: list[dict[str, Any]] = []
-            for op in operation_kwargs_list:
-                op_copy = dict(op)
-                actor_id = op_copy["actor_user_id"]
-                if actor_id is not None and actor_id not in existing_actors:
-                    op_copy["actor_user_id"] = None
-                    actor_references_cleared_count += 1
-                adjusted_ops.append(op_copy)
-
-            op_ids = [op["id"] for op in adjusted_ops]
-            storage_keys = [op["storage_key"] for op in adjusted_ops]
-            existing_ops = list(
-                (
-                    await session.scalars(
-                        select(KnowledgeDocumentUploadOperation).where(
-                            or_(
-                                KnowledgeDocumentUploadOperation.id.in_(op_ids),
-                                KnowledgeDocumentUploadOperation.storage_key.in_(
-                                    storage_keys
-                                ),
-                            )
-                        )
-                    )
-                ).all()
-            )
-            existing_by_id = {op.id: op for op in existing_ops}
-            existing_by_key = {op.storage_key: op for op in existing_ops}
-
-            to_insert: list[KnowledgeDocumentUploadOperation] = []
-            already_restored_count = 0
-
-            for op_kwargs in adjusted_ops:
-                existing_key_owner = existing_by_key.get(op_kwargs["storage_key"])
-                if (
-                    existing_key_owner is not None
-                    and existing_key_owner.id != op_kwargs["id"]
-                ):
-                    return UploadArchiveRestorationResult(
-                        outcome=UploadArchiveRestorationOutcome.CONFLICT,
-                        batch_id=batch_id,
-                        status=str(locked_batch.status),
-                        total_item_count=total_item_count,
-                        error_code="StorageKeyConflict",
-                    )
-
-                existing_op = existing_by_id.get(op_kwargs["id"])
-                if existing_op is not None:
-                    if _operations_match(existing_op, op_kwargs):
-                        already_restored_count += 1
-                        continue
-                    return UploadArchiveRestorationResult(
-                        outcome=UploadArchiveRestorationOutcome.CONFLICT,
-                        batch_id=batch_id,
-                        status=str(locked_batch.status),
-                        total_item_count=total_item_count,
-                        error_code="UploadOperationConflict",
-                    )
-
-                to_insert.append(KnowledgeDocumentUploadOperation(**op_kwargs))
-
-            if not to_insert:
+            if not plan.to_insert_kwargs:
                 return UploadArchiveRestorationResult(
                     outcome=UploadArchiveRestorationOutcome.ALREADY_RESTORED,
                     batch_id=batch_id,
                     status=str(locked_batch.status),
                     total_item_count=total_item_count,
                     restored_count=0,
-                    already_restored_count=already_restored_count,
-                    actor_references_cleared_count=actor_references_cleared_count,
+                    already_restored_count=plan.already_restored_count,
+                    actor_references_cleared_count=plan.actor_references_cleared_count,
                 )
 
+            to_insert = [
+                KnowledgeDocumentUploadOperation(**op_kwargs)
+                for op_kwargs in plan.to_insert_kwargs
+            ]
             restored_at = _validate_aware_now(
                 await session.scalar(select(func.now())) if now is None else now()
             )
@@ -676,15 +792,17 @@ async def restore_purged_archive_batch(
             session.add(
                 KnowledgeDocumentUploadArchiveEvent(
                     batch_id=batch_id,
-                    actor_user_id=effective_event_actor_id,
+                    actor_user_id=plan.effective_event_actor_id,
                     event_type=(
                         KnowledgeDocumentUploadArchiveEventType.RESTORE_COMPLETED.value
                     ),
                     details={
                         "total_item_count": total_item_count,
                         "restored_count": len(to_insert),
-                        "already_restored_count": already_restored_count,
-                        "actor_references_cleared_count": actor_references_cleared_count,
+                        "already_restored_count": plan.already_restored_count,
+                        "actor_references_cleared_count": (
+                            plan.actor_references_cleared_count
+                        ),
                         "archive_format_version": locked_batch.format_version,
                         "restored_at": restored_at.isoformat(),
                     },
@@ -699,8 +817,8 @@ async def restore_purged_archive_batch(
                 status=str(locked_batch.status),
                 total_item_count=total_item_count,
                 restored_count=len(to_insert),
-                already_restored_count=already_restored_count,
-                actor_references_cleared_count=actor_references_cleared_count,
+                already_restored_count=plan.already_restored_count,
+                actor_references_cleared_count=plan.actor_references_cleared_count,
                 restored_at=restored_at,
             )
     except IntegrityError:
@@ -721,5 +839,6 @@ __all__ = [
     "UploadArchiveRestorationConfig",
     "UploadArchiveRestorationOutcome",
     "UploadArchiveRestorationResult",
+    "preview_purged_archive_batch_restoration",
     "restore_purged_archive_batch",
 ]
