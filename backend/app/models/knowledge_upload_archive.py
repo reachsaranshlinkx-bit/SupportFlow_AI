@@ -44,6 +44,7 @@ class KnowledgeDocumentUploadArchiveEventType(StrEnum):
     ARCHIVE_VERIFIED = "archive_verified"
     PURGE_STARTED = "purge_started"
     PURGE_COMPLETED = "purge_completed"
+    RESTORE_COMPLETED = "restore_completed"
     MANUAL_REVIEW_REQUIRED = "manual_review_required"
     BATCH_FAILED = "batch_failed"
 
@@ -394,7 +395,7 @@ class KnowledgeDocumentUploadArchiveEvent(
         CheckConstraint(
             "event_type IN "
             "('batch_prepared', 'archive_written', 'archive_verified', "
-            "'purge_started', 'purge_completed', "
+            "'purge_started', 'purge_completed', 'restore_completed', "
             "'manual_review_required', 'batch_failed')",
             name="event_type_valid",
         ),
