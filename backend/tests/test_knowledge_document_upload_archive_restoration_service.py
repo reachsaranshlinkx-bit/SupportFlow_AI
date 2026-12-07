@@ -777,3 +777,38 @@ async def test_restore_nulls_non_existent_event_actor_user_id() -> None:
     assert res.outcome == svc.UploadArchiveRestorationOutcome.RESTORED
     assert len(state.events) == 1
     assert state.events[0].actor_user_id is None
+
+
+@pytest.mark.asyncio
+async def test_preview_purged_batch_restoration_is_read_only_and_reports_counts() -> (
+    None
+):
+    batch_id, state, storage, ops = _seed_purged_fixture(include_actor=False)
+    factory = FakeSessionFactory(state)
+
+    preview = await svc.preview_purged_archive_batch_restoration(
+        session_factory=factory,  # type: ignore[arg-type]
+        storage=storage,
+        batch_id=batch_id,
+    )
+    assert preview.outcome == svc.UploadArchiveRestorationOutcome.DRY_RUN_READY
+    assert preview.total_item_count == 2
+    assert preview.restored_count == 2
+    assert preview.already_restored_count == 0
+    assert preview.actor_references_cleared_count == 1
+    assert state.operations == {}
+    assert state.events == []
+
+    # When both operations already exist, preview reports ALREADY_RESTORED.
+    ops[0].actor_user_id = None
+    state.operations[ops[0].id] = ops[0]
+    state.operations[ops[1].id] = ops[1]
+    preview_done = await svc.preview_purged_archive_batch_restoration(
+        session_factory=factory,  # type: ignore[arg-type]
+        storage=storage,
+        batch_id=batch_id,
+    )
+    assert preview_done.outcome == svc.UploadArchiveRestorationOutcome.ALREADY_RESTORED
+    assert preview_done.restored_count == 0
+    assert preview_done.already_restored_count == 2
+    assert state.events == []
