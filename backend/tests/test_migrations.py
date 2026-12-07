@@ -39,9 +39,13 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1
-    assert heads == ["b0fe967a6e3e"]
+    assert heads == ["cf16c92fba45"]
 
-    archive_verify_rev = script_dir.get_revision(heads[0])
+    archive_restore_rev = script_dir.get_revision(heads[0])
+    assert archive_restore_rev is not None
+    assert archive_restore_rev.down_revision == "b0fe967a6e3e"
+
+    archive_verify_rev = script_dir.get_revision(archive_restore_rev.down_revision)
     assert archive_verify_rev is not None
     assert archive_verify_rev.down_revision == "abb01aadac8e"
 
@@ -93,6 +97,41 @@ def test_migration_revision_metadata_is_valid():
     initial_rev = script_dir.get_revision(auth_rev.down_revision)
     assert initial_rev is not None
     assert initial_rev.down_revision is None
+
+
+def test_restore_completed_migration_downgrade_guard():
+    """Verify cf16c92fba45 downgrade blocks when restore_completed audit events exist."""
+    import importlib.util
+    from unittest.mock import MagicMock
+
+    mig_path = (
+        ALEMBIC_DIR
+        / "versions"
+        / "cf16c92fba45_add_archive_restore_completed_event_type.py"
+    )
+    spec = importlib.util.spec_from_file_location("cf16c92fba45", mig_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mock_bind = MagicMock()
+    mock_bind.execute.return_value.scalar_one.return_value = 1
+    monkeypatch_op = MagicMock()
+    monkeypatch_op.get_bind.return_value = mock_bind
+    monkeypatch_op.f.side_effect = lambda name: name
+    original_op = mod.op
+    mod.op = monkeypatch_op
+    try:
+        with pytest.raises(RuntimeError, match="restore_completed"):
+            mod.downgrade()
+        monkeypatch_op.drop_constraint.assert_not_called()
+
+        mock_bind.execute.return_value.scalar_one.return_value = 0
+        mod.downgrade()
+        monkeypatch_op.drop_constraint.assert_called_once()
+        monkeypatch_op.create_check_constraint.assert_called_once()
+    finally:
+        mod.op = original_op
 
 
 def test_model_metadata_registers_all_tables():
