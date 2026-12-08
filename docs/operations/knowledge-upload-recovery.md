@@ -263,7 +263,7 @@ The following must remain excluded from automatic archival and purge:
 - CLEANUP_PENDING
 - MANUAL_REVIEW
 
-Required future archival safeguards:
+Implemented archival safety guarantees
 - Export required operation metadata into a private durable archive.
 - Use a deterministic and idempotent archive identifier.
 - Generate a manifest containing archive ID, schema version, operation IDs, record count, and checksums.
@@ -307,7 +307,12 @@ Do not bypass lease checks.
 Do not bulk-requeue manual-review rows.
 Do not delete referenced storage objects.
 Do not manually edit operation statuses to force progress.
-Do not purge operation rows before a verified archival workflow exists.
+Do not manually delete source-operation rows
+or bypass the transactional purge service.
+Do not enable production purging until the
+operator-controlled purge CLI, approved retention
+policy, and production authorization process
+are implemented.
 Do not treat a successful dry-run as authorization for production execution.
 ---
 Maintenance: Update this runbook when the upload lifecycle, recovery logic, CLI interface, configuration, metrics, retention implementation, or deployment process changes. Keep all examples aligned with the checked-out source revision.

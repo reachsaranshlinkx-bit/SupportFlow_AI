@@ -120,4 +120,11 @@ uv run python -m app.cli.restore_knowledge_upload_archives `
 - **Do not** manually update `knowledge_document_upload_archive_batches.status` in SQL to bypass `manual_review` or lease fencing.
 - **Do not** delete or overwrite archive objects in private storage.
 - **Do not** delete `knowledge_document_upload_archive_items` or attempt to mutate append-only `knowledge_document_upload_archive_events`.
-- **Do not** delete source `knowledge_document_upload_operations` rows or uploaded Knowledge Base document files.
+- **Do not** manually delete source
+  `knowledge_document_upload_operations` rows
+  using SQL or an unreviewed script. Source-operation
+  purging must use the transactional purge service
+  under an approved operational workflow.
+- **Do not** delete uploaded Knowledge Base
+  document files or physical archive objects
+  as part of source-operation purging.
