@@ -4,7 +4,7 @@
 
 This runbook describes how operators inspect and investigate `KnowledgeDocumentUploadArchiveBatch` records that have transitioned to `manual_review`.
 
-## 2. Upload-Operation Recovery vs. Archive-Batch Inspection vs. Archive-Batch Recovery
+## 2. Upload-Operation Recovery vs. Archive Inspection, Recovery, Restoration, and Purge
 
 SupportFlow AI maintains distinct workflows:
 
@@ -17,9 +17,15 @@ SupportFlow AI maintains distinct workflows:
 3. **Archive-batch inspection (`app/cli/inspect_knowledge_upload_archives.py`):**
    - **Strictly read-only** (`SELECT`-only column projection, no mutations, no storage access).
    - **Not** a requeue, deletion, or repair command.
+4. **Archive restoration (`app/services/knowledge_document_upload_archive_restoration_service.py`, `app/services/knowledge_document_upload_archive_restore.py`, and `app/cli/restore_knowledge_upload_archives.py`):**
+   - Implemented for restoring missing `KnowledgeDocumentUploadOperation` database records from a verified `purged` archive batch (with read-only dry-run by default and guarded `--execute` + `--confirm-batch-id` when `UPLOAD_ARCHIVE_RESTORATION_ENABLED=true`).
+   - Does **not** restore physical PDF/DOCX files or recreate Knowledge Base documents/versions.
+5. **Source-operation purge (`app/services/knowledge_document_upload_archive_purge.py`):**
+   - Transactional source-operation purge (`purge_verified_upload_archive_batch`) and read-only preview (`preview_upload_archive_purge_candidates`) are implemented in the service layer, disabled by default (`UploadArchivePurgeConfig(enabled=False, retention_days=None)`), and require explicit positive `retention_days` when enabled.
+   - Preserves the physical archive object, archive batch (`status='purged'`), archive items, and append-only audit events (`purge_completed`) so restoration remains possible.
 
 > [!NOTE]
-> Archive restoration from stored artifacts, source upload-operation row purging, and approved retention execution remain unimplemented.
+> A dedicated operator-controlled purge CLI, scheduler, approved production retention duration/policy, and production authorization process are not yet implemented.
 
 ## 3. Listing Manual-Review Archive Batches
 
@@ -85,9 +91,40 @@ Escalate to an authorized backend/infrastructure operator whenever:
 - Multiple batches fail with `WriterLeaseExpiredMaxAttempts` or `VerifierLeaseExpiredMaxAttempts`.
 - Stage is `null` (insufficient audit evidence) and logs do not explain the failure.
 
-## 9. Prohibited Actions
+## 9. Operator-Controlled Archive Restoration CLI
+
+`app/cli/restore_knowledge_upload_archives.py` restores missing `KnowledgeDocumentUploadOperation` database records from one verified `purged` archive batch without modifying physical document files or recreating Knowledge Base documents/versions.
+
+Run from the `backend/` directory:
+
+- Read-only dry-run (default; safe when `UPLOAD_ARCHIVE_RESTORATION_ENABLED=false`):
+
+```powershell
+uv run python -m app.cli.restore_knowledge_upload_archives --batch-id <BATCH_UUID>
+```
+
+- Guarded execution (requires `UPLOAD_ARCHIVE_RESTORATION_ENABLED=true`, `--execute`, and exact `--confirm-batch-id` match; optional `--actor-user-id`):
+
+```powershell
+uv run python -m app.cli.restore_knowledge_upload_archives `
+  --batch-id <BATCH_UUID> `
+  --execute `
+  --confirm-batch-id <BATCH_UUID> `
+  --actor-user-id <OPERATOR_USER_UUID>
+```
+
+- Execution locks and revalidates the batch, archive items, physical archive bytes, reference integrity, and conflicts atomically, and appends one `restore_completed` audit event while keeping the batch in `purged` status.
+
+## 10. Prohibited Actions
 
 - **Do not** manually update `knowledge_document_upload_archive_batches.status` in SQL to bypass `manual_review` or lease fencing.
 - **Do not** delete or overwrite archive objects in private storage.
 - **Do not** delete `knowledge_document_upload_archive_items` or attempt to mutate append-only `knowledge_document_upload_archive_events`.
-- **Do not** delete source `knowledge_document_upload_operations` rows or uploaded Knowledge Base document files.
+- **Do not** manually delete source
+  `knowledge_document_upload_operations` rows
+  using SQL or an unreviewed script. Source-operation
+  purging must use the transactional purge service
+  under an approved operational workflow.
+- **Do not** delete uploaded Knowledge Base
+  document files or physical archive objects
+  as part of source-operation purging.
