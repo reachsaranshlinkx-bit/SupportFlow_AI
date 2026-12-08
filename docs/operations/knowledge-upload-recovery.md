@@ -1,15 +1,15 @@
 SupportFlow AI — Knowledge Document Upload and Recovery Runbook
 Project: SupportFlow AI
 Phase: 6.3.3 — Reliable Knowledge Document Upload
-Current Alembic head: `b0fe967a6e3e`
-Document status: Operational runbook for implemented upload, recovery, archive-preparation, archive-writing, independent verification, and archive-lease recovery capabilities. Archive restoration, source-operation purging, approved retention execution, and external monitoring integrations remain unimplemented or planned.
+Alembic revision: Always verify with `uv run alembic current -v` and `uv run alembic heads` from `backend/`.
+Document status: Operational runbook for implemented upload, recovery, archive-preparation, archive-writing, independent verification, archive-lease recovery, archive restoration, and transactional source-operation purge services. A dedicated purge CLI, scheduler, approved production retention duration/policy, production authorization process, and external monitoring integrations remain unimplemented or planned.
 > **Accuracy note:** This runbook reflects the implementation and verification reports available for the project. Before production use, verify CLI help, configuration defaults, metric names, and exit-code behavior against the checked-out source revision. Do not treat this document as authorization to run destructive recovery or archival commands.
 ---
 1. Purpose and scope
 This runbook describes how to operate and investigate the Knowledge Document upload and recovery subsystem. It covers document upload, durable upload-operation records, upload/recovery leases, recovery CLI modes, observability, backup/migration checks, and the planned retention architecture.
 The subsystem is designed to protect document data and database state when uploads, storage operations, database commits, or recovery workers fail or are interrupted.
 Implemented components
-Archive eligibility selection, canonical snapshot serialization, checksum generation, `PREPARED` archive-batch persistence, durable archive-file writing, independent archive verification, expired archive-lease recovery, and read-only `manual_review` batch inspection (`app.cli.inspect_knowledge_upload_archives`). Archive restoration and source-operation purging are not yet implemented.
+Archive eligibility selection, canonical snapshot serialization, checksum generation, `PREPARED` archive-batch persistence, durable archive-file writing, independent archive verification, expired archive-lease recovery, read-only `manual_review` batch inspection (`app.cli.inspect_knowledge_upload_archives`), archive restoration service and operator CLI (`app.cli.restore_knowledge_upload_archives`), and transactional source-operation purge service (`app.services.knowledge_document_upload_archive_purge`, disabled by default). A dedicated operator-controlled purge CLI, scheduler, and approved production retention execution policy are not yet implemented.
 Document validation and upload service.
 Private storage backend abstraction and local storage implementation.
 Knowledge Base, document, immutable document-version, and upload-operation models.
@@ -19,7 +19,7 @@ Recovery worker with bounded retries and cleanup handling.
 Recovery CLI with dry-run by default, explicit execute mode, manual-review inspection, and single-operation requeue.
 In-process upload/recovery metrics and structured logging helpers.
 Not yet implemented
-Archive restoration and purge of resolved upload-operation rows.
+Dedicated operator-controlled purge CLI, scheduler, and production authorization/execution of a retention policy.
 External persistent metrics collection/dashboard/alert delivery.
 A production scheduler or continuously running recovery daemon.
 Approval and execution of a production retention policy.
@@ -43,6 +43,10 @@ Approval and execution of a production retention policy.
 | `app/services/knowledge_document_upload_archive_pipeline.py` | Orchestrates archive recovery, writing, and verification cycles. |
 | `app/workers/knowledge_upload_archive_worker.py` | Standalone background worker loop for the archive pipeline. |
 | `app/cli/inspect_knowledge_upload_archives.py` | Read-only operator CLI for inspecting `manual_review` archive batches. |
+| `app/services/knowledge_document_upload_archive_restore.py` | Pure validation and conversion of archived upload-operation snapshots. |
+| `app/services/knowledge_document_upload_archive_restoration_service.py` | Read-only preflight and transactional database restoration of `purged` archive batches. |
+| `app/cli/restore_knowledge_upload_archives.py` | Operator-controlled CLI for dry-run and confirmed database restoration from `purged` archive batches. |
+| `app/services/knowledge_document_upload_archive_purge.py` | Read-only purge candidate preview and transactional source-operation purge service (disabled by default). |
 | `app/services/knowledge_document_upload_recovery.py` | Claims and processes eligible recovery operations with bounded retries, lease fencing, reference checks, and safe cleanup. |
 | `app/services/knowledge_upload_metrics.py` | Provides the in-process metrics registry, bounded-label validation, redaction helpers, and structured event logging. |
 | `app/cli/recover_knowledge_uploads.py` | Provides operator-facing preview, execute, manual-review inspection, and single-operation requeue modes. |
@@ -202,7 +206,7 @@ Useful read-only commands from the backend directory:
 uv run alembic current -v
 uv run alembic heads
 ```
-The repository's current Alembic script head is `b0fe967a6e3e`. Always inspect the applied revision independently for each database environment.
+Always inspect the repository script head (`uv run alembic heads`) and the applied revision (`uv run alembic current -v`) independently for each database environment.
 12. Incident handling
 Database unavailable or schema error
 Stop execute-mode recovery.
@@ -229,19 +233,21 @@ Verify object presence through the approved storage interface.
 Record the investigation reason and operator.
 Requeue only one verified, unreferenced operation using the explicit guarded CLI path.
 
-13. Retention and archival — writing, verification, and lease recovery implemented; restore and purge pending
+13. Retention and archival — restoration and purge services implemented; production purge CLI, scheduler, and retention policy pending
 
 Archive lifecycle currently supports:
-- Eligibility selection of resolved terminal upload operations.
+- Eligibility selection of resolved terminal upload operations (`UPLOAD_ARCHIVE_SELECTION_ENABLED=false` by default).
 - Canonical snapshot serialization and SHA256 checksum generation.
 - Persistence of `PREPARED` archive batches and their associated items.
 - Writing prepared archive snapshots to the configured storage backend and independent stored-byte verification (`VERIFIED`).
-- Expired archive writer/verifier lease recovery, `manual_review` escalation, and read-only inspection via `python -m app.cli.inspect_knowledge_upload_archives` (see `docs/operations/knowledge-archive-recovery.md` and `docs/operations/knowledge-archive-worker.md`).
+- Expired archive writer/verifier lease recovery, `manual_review` escalation, and read-only inspection via `python -m app.cli.inspect_knowledge_upload_archives` (see [Knowledge Archive Batch Recovery Runbook](knowledge-archive-recovery.md) and [Knowledge Archive Worker Operations](knowledge-archive-worker.md)).
+- Pure snapshot validation and transactional database restoration of missing `KnowledgeDocumentUploadOperation` rows from verified `purged` archive batches via `app/services/knowledge_document_upload_archive_restoration_service.py` and the operator-controlled CLI `python -m app.cli.restore_knowledge_upload_archives` (dry-run by default; execution requires `UPLOAD_ARCHIVE_RESTORATION_ENABLED=true`, `--execute`, and matching `--confirm-batch-id`; does not restore physical document files).
+- Read-only purge preview (`preview_upload_archive_purge_candidates`) and transactional source-operation purge (`purge_verified_upload_archive_batch`) in `app/services/knowledge_document_upload_archive_purge.py`. Purge is disabled by default (`UploadArchivePurgeConfig(enabled=False, retention_days=None)`), requires explicit positive `retention_days`, re-verifies the physical archive and locked database rows, deletes only eligible `COMPLETED`/`CLEANED` source operations, and preserves the physical archive object, archive batch (`status='purged'`), archive items, and append-only audit events (`purge_completed`) so restoration remains possible.
 
-The following capabilities are not yet implemented:
-- Archive restoration from durable archive artifacts.
-- An approved production retention duration and execution policy.
-- Purging verified source upload-operation rows.
+The following production-operations capabilities are not yet implemented:
+- A dedicated operator-controlled purge CLI.
+- A production scheduler for archival or purge execution.
+- An approved production retention duration, policy, and authorization process.
 
 A PREPARED archive batch in PostgreSQL must not be treated as proof that a durable external archive exists or has been verified.
 
@@ -267,7 +273,7 @@ Required future archival safeguards:
 - Keep original Knowledge Document and Version rows and original stored document files untouched.
 - Make archive creation and purge retries idempotent because object storage and PostgreSQL do not share an atomic transaction.
 
-No verified restore path, source-operation purge workflow, or approved retention duration is assumed to exist. Do not execute a purge until the complete archival restore path, retention policy, audit trail, and authorization process are implemented and tested.
+No dedicated purge CLI, scheduler, approved production retention duration, or production purge authorization exists yet. Do not enable or execute source-operation purging in production until an approved retention policy, purge CLI/scheduler, and authorization process are in place.
 
 14. Scheduling and deployment
 The recovery CLI is a bounded one-shot command per invocation; no continuous recovery daemon or scheduler is assumed to exist.
