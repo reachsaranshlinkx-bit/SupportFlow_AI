@@ -28,6 +28,7 @@ from app.models.knowledge_upload_archive import (
     KnowledgeDocumentUploadArchiveEventType,
     KnowledgeDocumentUploadArchiveItem,
 )
+from app.models.user import User
 from app.services.knowledge_document_upload_archive_batch import (
     build_archive_storage_key,
     validate_archive_storage_key,
@@ -246,6 +247,7 @@ async def purge_verified_upload_archive_batch(
     storage: StorageBackend,
     batch_id: UUID,
     config: UploadArchivePurgeConfig,
+    actor_user_id: UUID | None = None,
     now: Callable[[], datetime] | None = None,
 ) -> UploadArchivePurgeResult:
     """Verify and transactionally purge source operations for one verified batch."""
@@ -549,6 +551,19 @@ async def purge_verified_upload_archive_batch(
                     error_code="ArchiveSnapshotConsistencyMismatch",
                 )
 
+            if actor_user_id is not None:
+                actor_exists = await session.scalar(
+                    select(User.id).where(User.id == actor_user_id)
+                )
+                if actor_exists is None:
+                    return UploadArchivePurgeResult(
+                        outcome=UploadArchivePurgeOutcome.CONFLICT,
+                        batch_id=batch_id,
+                        status=locked_status,
+                        total_item_count=locked_batch.item_count,
+                        error_code="InvalidActorUserId",
+                    )
+
             delete_result = await session.execute(
                 delete(KnowledgeDocumentUploadOperation).where(
                     KnowledgeDocumentUploadOperation.id.in_(
@@ -582,6 +597,7 @@ async def purge_verified_upload_archive_batch(
             session.add(
                 KnowledgeDocumentUploadArchiveEvent(
                     batch_id=batch_id,
+                    actor_user_id=actor_user_id,
                     event_type=(
                         KnowledgeDocumentUploadArchiveEventType.PURGE_COMPLETED.value
                     ),

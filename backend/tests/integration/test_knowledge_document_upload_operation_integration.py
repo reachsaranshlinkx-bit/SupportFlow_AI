@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from alembic.config import Config
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from alembic import command
 from app.models.knowledge import (
     KnowledgeBase,
     KnowledgeDocument,
@@ -29,11 +26,6 @@ from app.models.user import User
 from app.models.workspace import Workspace
 
 pytestmark = pytest.mark.integration
-
-BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-ALEMBIC_INI_PATH = BACKEND_DIR / "alembic.ini"
-PREVIOUS_REVISION = "0bf299112fa2"
-NEW_REVISION = "b0fe967a6e3e"
 
 
 async def create_workspace_and_kb(
@@ -562,134 +554,3 @@ async def test_partial_indexes_exist_in_postgres(db_session: AsyncSession) -> No
         and "'stored'" in index_defs["ix_kdoc_upload_ops_recovery_claim"]
         and "'cleanup_pending'" in index_defs["ix_kdoc_upload_ops_recovery_claim"]
     )
-
-
-@pytest.mark.asyncio
-async def test_migration_upgrade_downgrade_and_manual_review_guard_on_test_db(
-    test_engine: AsyncEngine,
-) -> None:
-    """Verify downgrade aborts on MANUAL_REVIEW and round-trips safely inside a rolled-back tx."""
-
-    async with test_engine.connect() as conn:
-        trans = await conn.begin()
-        try:
-
-            def _verify_migration_cycle(sync_conn) -> None:
-                current_db = sync_conn.execute(
-                    text("SELECT current_database();")
-                ).scalar()
-                assert current_db == "supportflow_test"
-
-                cfg = Config(str(ALEMBIC_INI_PATH))
-                cfg.attributes["connection"] = sync_conn
-
-                head_rev = sync_conn.execute(
-                    text("SELECT version_num FROM alembic_version;")
-                ).scalar_one()
-                assert head_rev == NEW_REVISION
-
-                # Seed a workspace, KB, and MANUAL_REVIEW operation inside a savepoint.
-                ws_id = uuid4()
-                kb_id = uuid4()
-                op_id = uuid4()
-                suffix = uuid4().hex[:10]
-
-                sync_conn.execute(
-                    text(
-                        "INSERT INTO workspaces (id, name, slug) "
-                        "VALUES (:id, 'Mig Guard WS', :slug)"
-                    ),
-                    {"id": ws_id, "slug": f"mig-ws-{suffix}"},
-                )
-                sync_conn.execute(
-                    text(
-                        "INSERT INTO knowledge_bases (id, workspace_id, name, slug) "
-                        "VALUES (:id, :ws_id, 'Mig Guard KB', :slug)"
-                    ),
-                    {"id": kb_id, "ws_id": ws_id, "slug": f"mig-kb-{suffix}"},
-                )
-                sync_conn.execute(
-                    text(
-                        "INSERT INTO knowledge_document_upload_operations "
-                        "(id, workspace_id, knowledge_base_id, storage_key, "
-                        "original_filename, mime_type, size_bytes, status) "
-                        "VALUES (:id, :ws_id, :kb_id, :key, 'doc.pdf', "
-                        "'application/pdf', 128, 'manual_review')"
-                    ),
-                    {
-                        "id": op_id,
-                        "ws_id": ws_id,
-                        "kb_id": kb_id,
-                        "key": f"knowledge-documents/{op_id.hex}",
-                    },
-                )
-
-                # Downgrade must refuse to discard MANUAL_REVIEW rows.
-                sp = sync_conn.begin_nested()
-                with pytest.raises(RuntimeError, match="manual_review"):
-                    command.downgrade(cfg, PREVIOUS_REVISION)
-                sp.rollback()
-
-                # Verify the MANUAL_REVIEW row survived intact.
-                status_val = sync_conn.execute(
-                    text(
-                        "SELECT status FROM knowledge_document_upload_operations "
-                        "WHERE id = :id"
-                    ),
-                    {"id": op_id},
-                ).scalar_one()
-                assert status_val == "manual_review"
-
-                # Explicitly remove the test MANUAL_REVIEW row, then round-trip downgrade/upgrade.
-                sync_conn.execute(
-                    text(
-                        "DELETE FROM knowledge_document_upload_operations WHERE id = :id"
-                    ),
-                    {"id": op_id},
-                )
-
-                command.downgrade(cfg, PREVIOUS_REVISION)
-                downgraded_rev = sync_conn.execute(
-                    text("SELECT version_num FROM alembic_version;")
-                ).scalar_one()
-                assert downgraded_rev == PREVIOUS_REVISION
-
-                cols_after_down = {
-                    row[0]
-                    for row in sync_conn.execute(
-                        text(
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_schema = 'public' "
-                            "AND table_name = 'knowledge_document_upload_operations'"
-                        )
-                    ).fetchall()
-                }
-                assert "upload_lease_token" not in cols_after_down
-                assert "recovery_lease_token" not in cols_after_down
-
-                command.upgrade(cfg, NEW_REVISION)
-                upgraded_rev = sync_conn.execute(
-                    text("SELECT version_num FROM alembic_version;")
-                ).scalar_one()
-                assert upgraded_rev == NEW_REVISION
-
-                cols_after_up = {
-                    row[0]
-                    for row in sync_conn.execute(
-                        text(
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_schema = 'public' "
-                            "AND table_name = 'knowledge_document_upload_operations'"
-                        )
-                    ).fetchall()
-                }
-                assert {
-                    "upload_lease_token",
-                    "upload_lease_expires_at",
-                    "recovery_lease_token",
-                    "recovery_lease_expires_at",
-                }.issubset(cols_after_up)
-
-            await conn.run_sync(_verify_migration_cycle)
-        finally:
-            await trans.rollback()

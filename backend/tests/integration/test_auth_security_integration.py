@@ -6,41 +6,24 @@ and privacy-safe audit logging against real PostgreSQL (supportflow_test) and re
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
 import json
 import logging
-from typing import Any
 import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
 
-from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, text
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.api.auth import (
-    CSRF_COOKIE_NAME,
-    CSRF_HEADER_NAME,
-    REFRESH_COOKIE_NAME,
-    create_csrf_token,
-    login_account_limiter,
-    login_ip_limiter,
-    refresh_ip_limiter,
-    register_ip_limiter,
-)
 from app.core.audit import AuditEventType, AuditOutcome
-from app.core.config import settings
-from app.core.rate_limit import RateLimitPolicy, hash_account_identifier
+from app.core.rate_limit import hash_account_identifier
 from app.core.security import get_password_hash
-from app.core.token import create_access_token, hash_refresh_token
 from app.db.session import get_db_session
 from app.main import app
-from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
-from app.models.token import RefreshToken
 from app.models.user import User
-from app.models.workspace import Workspace
 
 pytestmark = pytest.mark.integration
 
@@ -60,8 +43,8 @@ class InMemoryAuditLogHandler(logging.Handler):
         self.raw_messages.append(msg)
         try:
             self.records.append(json.loads(msg))
-        except Exception:
-            pass
+        except json.JSONDecodeError:
+            return
 
 
 @pytest.fixture
@@ -76,17 +59,32 @@ def audit_capture() -> AsyncGenerator[InMemoryAuditLogHandler, None]:
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[None, None]:
+async def cleanup_database_tables(
+    test_engine: AsyncEngine,
+) -> AsyncGenerator[None, None]:
     """Ensure database tables are completely clean before and after every integration test."""
     async with test_engine.begin() as conn:
         db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
         if db_name != "supportflow_test":
-            raise RuntimeError(f"Safety violation: integration tests connected to '{db_name}'!")
+            raise RuntimeError(
+                f"Safety violation: integration tests connected to '{db_name}'!"
+            )
 
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
         await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(text("DELETE FROM users;"))
+        await conn.execute(
+            text(
+                """
+                DELETE FROM users AS u
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM knowledge_document_upload_archive_events AS e
+                    WHERE e.actor_user_id = u.id
+                );
+                """
+            )
+        )
 
     yield
 
@@ -94,11 +92,24 @@ async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[No
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
         await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(text("DELETE FROM users;"))
+        await conn.execute(
+            text(
+                """
+                DELETE FROM users AS u
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM knowledge_document_upload_archive_events AS e
+                    WHERE e.actor_user_id = u.id
+                );
+                """
+            )
+        )
 
 
 @pytest_asyncio.fixture
-async def integration_sessionmaker(test_engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+async def integration_sessionmaker(
+    test_engine: AsyncEngine,
+) -> async_sessionmaker[AsyncSession]:
     """Provide an async session factory bound strictly to supportflow_test."""
     return async_sessionmaker(
         bind=test_engine,
@@ -205,7 +216,9 @@ async def test_registration_rate_limiting_and_audit(
     print("DEBUG RAW:", audit_capture.raw_messages)
     print("DEBUG RECORDS:", audit_capture.records)
     rl_records = [
-        r for r in audit_capture.records if r["event_type"] == AuditEventType.RATE_LIMIT_EXCEEDED
+        r
+        for r in audit_capture.records
+        if r["event_type"] == AuditEventType.RATE_LIMIT_EXCEEDED
     ]
     assert len(rl_records) >= 1
     rec = rl_records[-1]
@@ -240,7 +253,9 @@ async def test_registration_duplicate_email_anti_enumeration_privacy(
 
     # No AUTH_REGISTER_SUCCESS event should be emitted on collision
     reg_records = [
-        r for r in audit_capture.records if r["event_type"] == AuditEventType.AUTH_REGISTER_SUCCESS
+        r
+        for r in audit_capture.records
+        if r["event_type"] == AuditEventType.AUTH_REGISTER_SUCCESS
     ]
     assert len(reg_records) == 0
 
@@ -259,7 +274,9 @@ async def test_login_account_lockout_on_failed_attempts_and_reset(
     """Verify account-based lockout triggers after repeated bad credentials and resets on success."""
     email = "lockout_target@example.com"
     valid_password = "CorrectPassword123!"
-    await _create_test_user(integration_sessionmaker, email=email, password=valid_password)
+    await _create_test_user(
+        integration_sessionmaker, email=email, password=valid_password
+    )
 
     # 1. Submit 5 invalid passwords (limit is 5)
     for _ in range(5):
@@ -297,7 +314,9 @@ async def test_login_account_lockout_on_failed_attempts_and_reset(
     ]
     assert len(acct_rl_records) >= 1
     assert acct_rl_records[0]["outcome"] == AuditOutcome.RATE_LIMITED
-    assert acct_rl_records[0]["metadata"]["target_identifier_hash"] == hash_account_identifier(email)
+    assert acct_rl_records[0]["metadata"][
+        "target_identifier_hash"
+    ] == hash_account_identifier(email)
 
 
 @pytest.mark.asyncio
@@ -309,7 +328,9 @@ async def test_login_successful_login_clears_failure_counter(
     """Verify successful login clears accumulated failure counter."""
     email = "clear_counter@example.com"
     valid_password = "ValidPassword123!"
-    await _create_test_user(integration_sessionmaker, email=email, password=valid_password)
+    await _create_test_user(
+        integration_sessionmaker, email=email, password=valid_password
+    )
 
     # 2 failed attempts
     for _ in range(2):
@@ -331,7 +352,9 @@ async def test_login_successful_login_clears_failure_counter(
 
     # Verify AUTH_LOGIN_SUCCESS audit record
     login_success_records = [
-        r for r in audit_capture.records if r["event_type"] == AuditEventType.AUTH_LOGIN_SUCCESS
+        r
+        for r in audit_capture.records
+        if r["event_type"] == AuditEventType.AUTH_LOGIN_SUCCESS
     ]
     assert len(login_success_records) >= 1
     assert login_success_records[0]["outcome"] == AuditOutcome.SUCCESS
@@ -353,7 +376,7 @@ async def test_refresh_token_replay_revocation_family_and_audit(
 ) -> None:
     """Verify refresh token replay triggers family-wide revocation and emits AUTH_TOKEN_REPLAY_DETECTED."""
     email = "replay_user@example.com"
-    user = await _create_test_user(integration_sessionmaker, email=email)
+    await _create_test_user(integration_sessionmaker, email=email)
 
     # 1. Log in via CLI to get initial tokens
     login_resp = await client.post(
@@ -389,7 +412,9 @@ async def test_refresh_token_replay_revocation_family_and_audit(
 
     # Verify AUTH_TOKEN_REPLAY_DETECTED event was emitted with reason_code="replay_detected"
     replay_records = [
-        r for r in audit_capture.records if r["event_type"] == AuditEventType.AUTH_TOKEN_REPLAY_DETECTED
+        r
+        for r in audit_capture.records
+        if r["event_type"] == AuditEventType.AUTH_TOKEN_REPLAY_DETECTED
     ]
     assert len(replay_records) == 1
     assert replay_records[0]["outcome"] == AuditOutcome.REPLAY_DETECTED
