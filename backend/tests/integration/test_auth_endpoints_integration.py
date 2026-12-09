@@ -18,10 +18,10 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
-from datetime import datetime, timedelta, timezone
 import time
 import uuid
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -57,18 +57,33 @@ UNTRUSTED_ORIGIN = "http://evil.com"
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[None, None]:
+async def cleanup_database_tables(
+    test_engine: AsyncEngine,
+) -> AsyncGenerator[None, None]:
     """Ensure database tables are completely clean before and after every integration test."""
     async with test_engine.begin() as conn:
         # Verify connection safety
         db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
         if db_name != "supportflow_test":
-            raise RuntimeError(f"Safety violation: integration tests connected to '{db_name}'!")
+            raise RuntimeError(
+                f"Safety violation: integration tests connected to '{db_name}'!"
+            )
 
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
         await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(text("DELETE FROM users;"))
+        await conn.execute(
+            text(
+                """
+                DELETE FROM users AS u
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM knowledge_document_upload_archive_events AS e
+                    WHERE e.actor_user_id = u.id
+                );
+                """
+            )
+        )
 
     yield
 
@@ -76,11 +91,24 @@ async def cleanup_database_tables(test_engine: AsyncEngine) -> AsyncGenerator[No
         await conn.execute(text("DELETE FROM refresh_tokens;"))
         await conn.execute(text("DELETE FROM workspace_memberships;"))
         await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(text("DELETE FROM users;"))
+        await conn.execute(
+            text(
+                """
+                DELETE FROM users AS u
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM knowledge_document_upload_archive_events AS e
+                    WHERE e.actor_user_id = u.id
+                );
+                """
+            )
+        )
 
 
 @pytest_asyncio.fixture
-async def integration_sessionmaker(test_engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+async def integration_sessionmaker(
+    test_engine: AsyncEngine,
+) -> async_sessionmaker[AsyncSession]:
     """Provide an async session factory bound strictly to supportflow_test."""
     return async_sessionmaker(
         bind=test_engine,
@@ -183,7 +211,11 @@ async def test_registration_existing_email_anti_enumeration(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Submitting an existing email returns the exact same neutral response and creates no duplicate."""
-    await _create_user_in_db(integration_sessionmaker, email="existing@supportflow.io", full_name="Original Name")
+    await _create_user_in_db(
+        integration_sessionmaker,
+        email="existing@supportflow.io",
+        full_name="Original Name",
+    )
 
     payload = {
         "email": "existing@supportflow.io",
@@ -234,8 +266,16 @@ async def test_registration_weak_password_rejected(client: AsyncClient) -> None:
     """Registration requests with weak passwords fail validation with 422."""
     weak_payloads = [
         {"email": "user1@sf.io", "password": "short1!", "full_name": "Short Pass"},
-        {"email": "user2@sf.io", "password": "NoDigitsOrSpecialPass", "full_name": "No Digits"},
-        {"email": "user3@sf.io", "password": "1234567890!@#$", "full_name": "No Letters"},
+        {
+            "email": "user2@sf.io",
+            "password": "NoDigitsOrSpecialPass",
+            "full_name": "No Digits",
+        },
+        {
+            "email": "user3@sf.io",
+            "password": "1234567890!@#$",
+            "full_name": "No Letters",
+        },
     ]
     for p in weak_payloads:
         resp = await client.post("/api/v1/auth/register", json=p)
@@ -267,7 +307,9 @@ async def test_browser_login_success(
         "client_type": "browser",
     }
     headers = {"Origin": ALLOWED_ORIGIN}
-    response = await client.post("/api/v1/auth/login", json=login_payload, headers=headers)
+    response = await client.post(
+        "/api/v1/auth/login", json=login_payload, headers=headers
+    )
 
     assert response.status_code == 200
     body = response.json()
@@ -306,21 +348,42 @@ async def test_browser_login_untrusted_origin_rejected(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Login with an untrusted Origin header is rejected with 403 Forbidden."""
-    await _create_user_in_db(integration_sessionmaker, email="test_origin@sf.io", password="ValidPassword123!")
+    await _create_user_in_db(
+        integration_sessionmaker,
+        email="test_origin@sf.io",
+        password="ValidPassword123!",
+    )
 
-    payload = {"email": "test_origin@sf.io", "password": "ValidPassword123!", "client_type": "browser"}
-    resp = await client.post("/api/v1/auth/login", json=payload, headers={"Origin": UNTRUSTED_ORIGIN})
+    payload = {
+        "email": "test_origin@sf.io",
+        "password": "ValidPassword123!",
+        "client_type": "browser",
+    }
+    resp = await client.post(
+        "/api/v1/auth/login", json=payload, headers={"Origin": UNTRUSTED_ORIGIN}
+    )
     assert resp.status_code == 403
     assert resp.json()["error"]["message"] == "Untrusted origin or referer"
 
 
 @pytest.mark.asyncio
-async def test_browser_login_origin_with_mobile_client_type_rejected(client: AsyncClient) -> None:
+async def test_browser_login_origin_with_mobile_client_type_rejected(
+    client: AsyncClient,
+) -> None:
     """Request carrying browser Origin but claiming client_type='mobile' is rejected with 400."""
-    payload = {"email": "test@sf.io", "password": "Password123!", "client_type": "mobile"}
-    resp = await client.post("/api/v1/auth/login", json=payload, headers={"Origin": ALLOWED_ORIGIN})
+    payload = {
+        "email": "test@sf.io",
+        "password": "Password123!",
+        "client_type": "mobile",
+    }
+    resp = await client.post(
+        "/api/v1/auth/login", json=payload, headers={"Origin": ALLOWED_ORIGIN}
+    )
     assert resp.status_code == 400
-    assert "Browser requests cannot specify mobile or CLI" in resp.json()["error"]["message"]
+    assert (
+        "Browser requests cannot specify mobile or CLI"
+        in resp.json()["error"]["message"]
+    )
 
 
 @pytest.mark.asyncio
@@ -329,12 +392,20 @@ async def test_browser_login_credential_failures(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Invalid password and nonexistent user return identical generic 401."""
-    await _create_user_in_db(integration_sessionmaker, email="user_fail@sf.io", password="CorrectPassword123!")
+    await _create_user_in_db(
+        integration_sessionmaker,
+        email="user_fail@sf.io",
+        password="CorrectPassword123!",
+    )
 
     # 1. Invalid password
     resp1 = await client.post(
         "/api/v1/auth/login",
-        json={"email": "user_fail@sf.io", "password": "WrongPassword123!", "client_type": "browser"},
+        json={
+            "email": "user_fail@sf.io",
+            "password": "WrongPassword123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     assert resp1.status_code == 401
@@ -343,7 +414,11 @@ async def test_browser_login_credential_failures(
     # 2. Nonexistent user
     resp2 = await client.post(
         "/api/v1/auth/login",
-        json={"email": "nonexistent@sf.io", "password": "AnyPassword123!", "client_type": "browser"},
+        json={
+            "email": "nonexistent@sf.io",
+            "password": "AnyPassword123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     assert resp2.status_code == 401
@@ -365,7 +440,11 @@ async def test_browser_login_inactive_user_returns_403(
 
     resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "inactive@sf.io", "password": "CorrectPassword123!", "client_type": "browser"},
+        json={
+            "email": "inactive@sf.io",
+            "password": "CorrectPassword123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     assert resp.status_code == 403
@@ -382,12 +461,16 @@ async def test_browser_login_soft_deleted_user_returns_401(
         integration_sessionmaker,
         email="deleted@sf.io",
         password="CorrectPassword123!",
-        deleted_at=datetime.now(timezone.utc),
+        deleted_at=datetime.now(UTC),
     )
 
     resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "deleted@sf.io", "password": "CorrectPassword123!", "client_type": "browser"},
+        json={
+            "email": "deleted@sf.io",
+            "password": "CorrectPassword123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     assert resp.status_code == 401
@@ -407,11 +490,17 @@ async def test_mobile_cli_login_success(
     """Mobile/CLI login without Origin delivers raw refresh token in JSON without cookies."""
     for client_type in ("mobile", "cli"):
         email = f"{client_type}_user@sf.io"
-        await _create_user_in_db(integration_sessionmaker, email=email, password="ValidPassword123!")
+        await _create_user_in_db(
+            integration_sessionmaker, email=email, password="ValidPassword123!"
+        )
 
         resp = await client.post(
             "/api/v1/auth/login",
-            json={"email": email, "password": "ValidPassword123!", "client_type": client_type},
+            json={
+                "email": email,
+                "password": "ValidPassword123!",
+                "client_type": client_type,
+            },
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -435,12 +524,18 @@ async def test_browser_refresh_success(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Valid cookie refresh rotates single-use refresh token and renews CSRF token."""
-    await _create_user_in_db(integration_sessionmaker, email="refresh_user@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="refresh_user@sf.io", password="Password123!"
+    )
 
     # 1. Login
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "refresh_user@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "refresh_user@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     initial_csrf = login_resp.json()["csrf_token"]
@@ -474,10 +569,16 @@ async def test_browser_refresh_origin_validation(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Cookie refresh without Origin or with untrusted Origin returns 403."""
-    await _create_user_in_db(integration_sessionmaker, email="orig_chk@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="orig_chk@sf.io", password="Password123!"
+    )
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "orig_chk@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "orig_chk@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     csrf_tok = login_resp.json()["csrf_token"]
@@ -485,7 +586,9 @@ async def test_browser_refresh_origin_validation(
     client.cookies.set(CSRF_COOKIE_NAME, csrf_tok)
 
     # Missing Origin
-    resp1 = await client.post("/api/v1/auth/refresh", headers={CSRF_HEADER_NAME: csrf_tok})
+    resp1 = await client.post(
+        "/api/v1/auth/refresh", headers={CSRF_HEADER_NAME: csrf_tok}
+    )
     assert resp1.status_code == 403
 
     # Untrusted Origin
@@ -502,10 +605,16 @@ async def test_browser_refresh_csrf_token_validations(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """CSRF header missing, mismatched, tampered, expired, or future-dated returns 403."""
-    await _create_user_in_db(integration_sessionmaker, email="csrf_fail@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="csrf_fail@sf.io", password="Password123!"
+    )
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "csrf_fail@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "csrf_fail@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     valid_csrf = login_resp.json()["csrf_token"]
@@ -573,10 +682,16 @@ async def test_browser_refresh_cookie_takes_precedence_over_json_body(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Cookie transport takes precedence; any conflicting refresh token in JSON body is ignored."""
-    await _create_user_in_db(integration_sessionmaker, email="precedence@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="precedence@sf.io", password="Password123!"
+    )
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "precedence@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "precedence@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     csrf_tok = login_resp.json()["csrf_token"]
@@ -598,12 +713,18 @@ async def test_browser_refresh_replay_attack_invalidates_family_and_commits(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Replaying a revoked refresh token returns 401 and persists family-wide revocation to database."""
-    await _create_user_in_db(integration_sessionmaker, email="replay_test@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="replay_test@sf.io", password="Password123!"
+    )
 
     # 1. Login
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "replay_test@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "replay_test@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     token1_raw = login_resp.cookies[REFRESH_COOKIE_NAME]
@@ -623,8 +744,12 @@ async def test_browser_refresh_replay_attack_invalidates_family_and_commits(
     async with integration_sessionmaker() as db:
         h1 = hash_refresh_token(token1_raw)
         h2 = hash_refresh_token(token2_raw)
-        r1 = (await db.execute(select(RefreshToken).where(RefreshToken.token_hash == h1))).scalar_one()
-        r2 = (await db.execute(select(RefreshToken).where(RefreshToken.token_hash == h2))).scalar_one()
+        r1 = (
+            await db.execute(select(RefreshToken).where(RefreshToken.token_hash == h1))
+        ).scalar_one()
+        r2 = (
+            await db.execute(select(RefreshToken).where(RefreshToken.token_hash == h2))
+        ).scalar_one()
         assert r1.is_revoked is True
         assert r2.is_revoked is False
         family_id = r1.family_id
@@ -642,8 +767,14 @@ async def test_browser_refresh_replay_attack_invalidates_family_and_commits(
     # 4. Verify in an independent database session that entire family is revoked
     async with integration_sessionmaker() as db:
         family_tokens = (
-            await db.execute(select(RefreshToken).where(RefreshToken.family_id == family_id))
-        ).scalars().all()
+            (
+                await db.execute(
+                    select(RefreshToken).where(RefreshToken.family_id == family_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
         assert len(family_tokens) == 2
         for t in family_tokens:
             assert t.is_revoked is True
@@ -655,12 +786,18 @@ async def test_browser_refresh_expired_and_unknown_tokens(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Expired tokens and unknown tokens return 401."""
-    await _create_user_in_db(integration_sessionmaker, email="expired_tok@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="expired_tok@sf.io", password="Password123!"
+    )
 
     # 1. Login and artificially expire token in DB
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "expired_tok@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "expired_tok@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     raw_tok = login_resp.cookies[REFRESH_COOKIE_NAME]
@@ -668,8 +805,12 @@ async def test_browser_refresh_expired_and_unknown_tokens(
 
     async with integration_sessionmaker() as db:
         tok_hash = hash_refresh_token(raw_tok)
-        rec = (await db.execute(select(RefreshToken).where(RefreshToken.token_hash == tok_hash))).scalar_one()
-        rec.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        rec = (
+            await db.execute(
+                select(RefreshToken).where(RefreshToken.token_hash == tok_hash)
+            )
+        ).scalar_one()
+        rec.expires_at = datetime.now(UTC) - timedelta(hours=1)
         await db.commit()
 
     # Attempt refresh on expired token
@@ -704,12 +845,18 @@ async def test_mobile_refresh_success_and_replay(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Mobile JSON refresh rotates successfully; replaying revoked token revokes family."""
-    await _create_user_in_db(integration_sessionmaker, email="mobile_ref@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="mobile_ref@sf.io", password="Password123!"
+    )
 
     # 1. Mobile login
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "mobile_ref@sf.io", "password": "Password123!", "client_type": "mobile"},
+        json={
+            "email": "mobile_ref@sf.io",
+            "password": "Password123!",
+            "client_type": "mobile",
+        },
     )
     raw_tok1 = login_resp.json()["refresh_token"]
 
@@ -743,11 +890,17 @@ async def test_browser_logout_success(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Browser logout revokes refresh token in database and clears session cookies."""
-    await _create_user_in_db(integration_sessionmaker, email="logout_user@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="logout_user@sf.io", password="Password123!"
+    )
 
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "logout_user@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "logout_user@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     raw_refresh = login_resp.cookies[REFRESH_COOKIE_NAME]
@@ -765,13 +918,19 @@ async def test_browser_logout_success(
 
     # Verify cookies deleted
     del_headers = logout_resp.headers.get_list("set-cookie")
-    assert any("max-age=0" in h.lower() and REFRESH_COOKIE_NAME in h for h in del_headers)
+    assert any(
+        "max-age=0" in h.lower() and REFRESH_COOKIE_NAME in h for h in del_headers
+    )
     assert any("max-age=0" in h.lower() and CSRF_COOKIE_NAME in h for h in del_headers)
 
     # Verify token revoked in DB
     async with integration_sessionmaker() as db:
         tok_hash = hash_refresh_token(raw_refresh)
-        rec = (await db.execute(select(RefreshToken).where(RefreshToken.token_hash == tok_hash))).scalar_one()
+        rec = (
+            await db.execute(
+                select(RefreshToken).where(RefreshToken.token_hash == tok_hash)
+            )
+        ).scalar_one()
         assert rec.is_revoked is True
 
 
@@ -781,10 +940,16 @@ async def test_browser_logout_security_checks(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Browser logout validates Origin, missing CSRF, tampered signature, and unknown tokens."""
-    await _create_user_in_db(integration_sessionmaker, email="logout_sec@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="logout_sec@sf.io", password="Password123!"
+    )
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "logout_sec@sf.io", "password": "Password123!", "client_type": "browser"},
+        json={
+            "email": "logout_sec@sf.io",
+            "password": "Password123!",
+            "client_type": "browser",
+        },
         headers={"Origin": ALLOWED_ORIGIN},
     )
     raw_refresh = login_resp.cookies[REFRESH_COOKIE_NAME]
@@ -798,7 +963,10 @@ async def test_browser_logout_security_checks(
     assert r1.status_code == 403
 
     # Untrusted Origin -> 403
-    r2 = await client.post("/api/v1/auth/logout", headers={"Origin": UNTRUSTED_ORIGIN, CSRF_HEADER_NAME: csrf})
+    r2 = await client.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": UNTRUSTED_ORIGIN, CSRF_HEADER_NAME: csrf},
+    )
     assert r2.status_code == 403
 
     # Missing CSRF header -> 403
@@ -828,11 +996,17 @@ async def test_mobile_logout_success(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Mobile logout revokes refresh token via JSON body without cookies."""
-    await _create_user_in_db(integration_sessionmaker, email="mob_logout@sf.io", password="Password123!")
+    await _create_user_in_db(
+        integration_sessionmaker, email="mob_logout@sf.io", password="Password123!"
+    )
 
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "mob_logout@sf.io", "password": "Password123!", "client_type": "mobile"},
+        json={
+            "email": "mob_logout@sf.io",
+            "password": "Password123!",
+            "client_type": "mobile",
+        },
     )
     raw_refresh = login_resp.json()["refresh_token"]
 
@@ -843,7 +1017,11 @@ async def test_mobile_logout_success(
 
     async with integration_sessionmaker() as db:
         tok_hash = hash_refresh_token(raw_refresh)
-        rec = (await db.execute(select(RefreshToken).where(RefreshToken.token_hash == tok_hash))).scalar_one()
+        rec = (
+            await db.execute(
+                select(RefreshToken).where(RefreshToken.token_hash == tok_hash)
+            )
+        ).scalar_one()
         assert rec.is_revoked is True
 
 
@@ -867,23 +1045,33 @@ async def test_access_token_remains_valid_until_expiry_following_logout(
 
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"email": "jwt_semantics@sf.io", "password": "Password123!", "client_type": "mobile"},
+        json={
+            "email": "jwt_semantics@sf.io",
+            "password": "Password123!",
+            "client_type": "mobile",
+        },
     )
     access_token = login_resp.json()["access_token"]
     refresh_token = login_resp.json()["refresh_token"]
 
     # Logout
     client.cookies.clear()
-    logout_resp = await client.post("/api/v1/auth/logout", json={"refresh_token": refresh_token})
+    logout_resp = await client.post(
+        "/api/v1/auth/logout", json={"refresh_token": refresh_token}
+    )
     assert logout_resp.status_code == 200
 
     # 1. Access token still accesses GET /me successfully
-    me_resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_token}"})
+    me_resp = await client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {access_token}"}
+    )
     assert me_resp.status_code == 200
     assert me_resp.json()["id"] == str(user.id)
 
     # 2. But refresh token is revoked and cannot be rotated
-    ref_resp = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_token})
+    ref_resp = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": refresh_token}
+    )
     assert ref_resp.status_code == 401
 
 
@@ -908,7 +1096,11 @@ async def test_get_me_verified_user_with_active_workspaces(
         )
         ws_active = Workspace(name="Active Workspace", slug="active-ws")
         ws_suspended = Workspace(name="Suspended Workspace", slug="suspended-ws")
-        ws_deleted = Workspace(name="Deleted Workspace", slug="deleted-ws", deleted_at=datetime.now(timezone.utc))
+        ws_deleted = Workspace(
+            name="Deleted Workspace",
+            slug="deleted-ws",
+            deleted_at=datetime.now(UTC),
+        )
 
         db.add_all([user, ws_active, ws_suspended, ws_deleted])
         await db.flush()
@@ -937,7 +1129,9 @@ async def test_get_me_verified_user_with_active_workspaces(
 
     token = create_access_token(user_id=user_id, settings_obj=settings)
 
-    resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    resp = await client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}
+    )
     assert resp.status_code == 200
     data = resp.json()
 
@@ -985,7 +1179,9 @@ async def test_get_me_unverified_active_user_returns_empty_workspaces(
 
     token = create_access_token(user_id=user_id, settings_obj=settings)
 
-    resp = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    resp = await client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}
+    )
     assert resp.status_code == 200
     data = resp.json()
     assert data["is_verified"] is False
@@ -1006,7 +1202,9 @@ async def test_get_me_inactive_and_auth_failure_cases(
         is_verified=True,
     )
     inact_token = create_access_token(user_id=inactive_user.id, settings_obj=settings)
-    r1 = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {inact_token}"})
+    r1 = await client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {inact_token}"}
+    )
     assert r1.status_code == 403
     assert r1.json()["error"]["message"] == "Inactive user account"
 
@@ -1016,7 +1214,9 @@ async def test_get_me_inactive_and_auth_failure_cases(
     assert "Bearer" in r2.headers.get("WWW-Authenticate", "")
 
     # 3. Invalid token signature -> 401
-    r3 = await client.get("/api/v1/auth/me", headers={"Authorization": "Bearer invalid.jwt.token"})
+    r3 = await client.get(
+        "/api/v1/auth/me", headers={"Authorization": "Bearer invalid.jwt.token"}
+    )
     assert r3.status_code == 401
     assert "Bearer" in r3.headers.get("WWW-Authenticate", "")
 
@@ -1026,9 +1226,11 @@ async def test_get_me_inactive_and_auth_failure_cases(
         email="me_del@sf.io",
         is_active=True,
         is_verified=True,
-        deleted_at=datetime.now(timezone.utc),
+        deleted_at=datetime.now(UTC),
     )
     del_token = create_access_token(user_id=del_user.id, settings_obj=settings)
-    r4 = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {del_token}"})
+    r4 = await client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {del_token}"}
+    )
     assert r4.status_code == 401
     assert "Bearer" in r4.headers.get("WWW-Authenticate", "")

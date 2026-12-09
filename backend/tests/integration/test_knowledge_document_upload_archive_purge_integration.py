@@ -31,6 +31,7 @@ from app.models.knowledge_upload_archive import (
     KnowledgeDocumentUploadArchiveEventType,
     KnowledgeDocumentUploadArchiveItem,
 )
+from app.models.user import User
 from app.models.workspace import Workspace
 from app.services import knowledge_document_upload_archive_purge as purge_svc
 from app.services.knowledge_document_upload_archive_batch import (
@@ -735,6 +736,16 @@ async def test_purge_executes_atomically_and_allows_post_purge_restoration_in_pg
         verified_at=FIXED_NOW - timedelta(days=30),
     )
     config = UploadArchivePurgeConfig(enabled=True, retention_days=30)
+    actor_user_id = uuid4()
+
+    async with session_factory() as session, session.begin():
+        session.add(
+            User(
+                id=actor_user_id,
+                email=f"purge-actor-{uuid4().hex}@example.com",
+                full_name="Purge Test Operator",
+            )
+        )
 
     try:
         result = await purge_verified_upload_archive_batch(
@@ -742,6 +753,7 @@ async def test_purge_executes_atomically_and_allows_post_purge_restoration_in_pg
             storage=storage,
             batch_id=seeded["batch_id"],
             config=config,
+            actor_user_id=actor_user_id,
             now=lambda: FIXED_NOW,
         )
 
@@ -789,6 +801,18 @@ async def test_purge_executes_atomically_and_allows_post_purge_restoration_in_pg
                     )
                 ).all()
             )
+            purge_event = next(
+                (
+                    event
+                    for event in events
+                    if event.event_type
+                    == KnowledgeDocumentUploadArchiveEventType.PURGE_COMPLETED.value
+                ),
+                None,
+            )
+
+            assert purge_event is not None
+            assert purge_event.actor_user_id == actor_user_id
             event_types = [e.event_type for e in events]
             assert (
                 KnowledgeDocumentUploadArchiveEventType.PURGE_STARTED.value
@@ -824,6 +848,88 @@ async def test_purge_executes_atomically_and_allows_post_purge_restoration_in_pg
                 or 0
             )
             assert restored_ops == 2
+    finally:
+        await _cleanup_workspace(
+            session_factory,
+            workspace_id=seeded["workspace_id"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_purge_rejects_unknown_actor_without_deleting_source_operations_in_pg(
+    test_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    session_factory = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+    storage = LocalStorage(tmp_path)
+
+    seeded = await _seed_verified_mixed_batch_with_storage(
+        session_factory,
+        storage,
+        suffix=uuid4().hex[:12],
+        verified_at=FIXED_NOW - timedelta(days=90),
+    )
+
+    unknown_actor_id = uuid4()
+
+    try:
+        result = await purge_verified_upload_archive_batch(
+            session_factory=session_factory,
+            storage=storage,
+            batch_id=seeded["batch_id"],
+            config=UploadArchivePurgeConfig(
+                enabled=True,
+                retention_days=30,
+            ),
+            actor_user_id=unknown_actor_id,
+            now=lambda: FIXED_NOW,
+        )
+
+        assert result.outcome == UploadArchivePurgeOutcome.CONFLICT
+        assert result.error_code == "InvalidActorUserId"
+
+        async with session_factory() as session:
+            remaining_ops = int(
+                (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(KnowledgeDocumentUploadOperation)
+                        .where(
+                            KnowledgeDocumentUploadOperation.workspace_id
+                            == seeded["workspace_id"]
+                        )
+                    )
+                )
+                or 0
+            )
+
+            batch = await session.get(
+                KnowledgeDocumentUploadArchiveBatch,
+                seeded["batch_id"],
+            )
+
+            purge_events = list(
+                (
+                    await session.scalars(
+                        select(KnowledgeDocumentUploadArchiveEvent).where(
+                            KnowledgeDocumentUploadArchiveEvent.batch_id
+                            == seeded["batch_id"],
+                            KnowledgeDocumentUploadArchiveEvent.event_type
+                            == KnowledgeDocumentUploadArchiveEventType.PURGE_COMPLETED.value,
+                        )
+                    )
+                ).all()
+            )
+
+        assert remaining_ops == 2
+        assert batch is not None
+        assert batch.status == KnowledgeDocumentUploadArchiveBatchStatus.VERIFIED.value
+        assert batch.purged_at is None
+        assert purge_events == []
+
     finally:
         await _cleanup_workspace(
             session_factory,

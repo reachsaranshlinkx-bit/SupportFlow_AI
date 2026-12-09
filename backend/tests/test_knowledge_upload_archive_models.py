@@ -209,6 +209,7 @@ def test_event_has_expected_types() -> None:
         "archive_written",
         "archive_verified",
         "purge_started",
+        "restore_completed",
         "purge_completed",
         "manual_review_required",
         "batch_failed",

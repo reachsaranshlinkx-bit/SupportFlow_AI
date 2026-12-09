@@ -70,7 +70,18 @@ async def cleanup_database_tables(
 
         await conn.execute(text("DELETE FROM knowledge_bases;"))
         await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(text("DELETE FROM users;"))
+        await conn.execute(
+            text(
+                """
+                DELETE FROM users AS u
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM knowledge_document_upload_archive_events AS e
+                    WHERE e.actor_user_id = u.id
+                );
+                """
+            )
+        )
     yield
 
     async with test_engine.begin() as conn:
@@ -89,7 +100,18 @@ async def cleanup_database_tables(
 
         await conn.execute(text("DELETE FROM knowledge_bases;"))
         await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(text("DELETE FROM users;"))
+        await conn.execute(
+            text(
+                """
+                DELETE FROM users AS u
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM knowledge_document_upload_archive_events AS e
+                    WHERE e.actor_user_id = u.id
+                );
+                """
+            )
+        )
 
 
 @pytest_asyncio.fixture
@@ -1435,7 +1457,7 @@ async def test_soft_deletion_behaviour(
 
 
 @pytest.mark.asyncio
-async def test_database_cleanup_all_tables_zero(
+async def test_database_cleanup_preserves_archive_event_actors(
     test_engine: AsyncEngine,
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1448,7 +1470,6 @@ async def test_database_cleanup_all_tables_zero(
 
     async with integration_sessionmaker() as db:
         # At start of this test, previous test cleanup has run
-        user_count = (await db.execute(select(func.count(User.id)))).scalar_one()
         ws_count = (await db.execute(select(func.count(Workspace.id)))).scalar_one()
         mem_count = (
             await db.execute(select(func.count(WorkspaceMembership.id)))
@@ -1456,8 +1477,25 @@ async def test_database_cleanup_all_tables_zero(
         token_count = (
             await db.execute(select(func.count(RefreshToken.id)))
         ).scalar_one()
+        orphan_user_count = (
+            await db.execute(
+                text(
+                    """
+                    SELECT COUNT(*)
+                    FROM users AS u
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM knowledge_document_upload_archive_events AS e
+                        WHERE e.actor_user_id = u.id
+                    );
+                    """
+                )
+            )
+        ).scalar_one()
 
-        assert user_count == 0, f"Expected 0 users, found {user_count}"
+        assert orphan_user_count == 0, (
+            f"Expected no unreferenced users, found {orphan_user_count}"
+        )
         assert ws_count == 0, f"Expected 0 workspaces, found {ws_count}"
         assert mem_count == 0, f"Expected 0 memberships, found {mem_count}"
         assert token_count == 0, f"Expected 0 refresh tokens, found {token_count}"
