@@ -68,11 +68,6 @@ def test_platform_oidc_enabled_requires_audience() -> None:
 def test_platform_oidc_rejects_invalid_issuer(issuer: str) -> None:
     with pytest.raises(ValidationError):
         make_settings(PLATFORM_OIDC_ISSUER=issuer)
-        ("https://identity .example.com",)
-        ("https://identity.example.com/path with space",)
-        ("https://identity.example.com?",)
-        ("https://identity.example.com#",)
-        (r"https://identity.example.com\tenant",)
 
 
 def test_platform_oidc_accepts_issuer_with_path() -> None:
