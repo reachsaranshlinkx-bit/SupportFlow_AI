@@ -105,7 +105,7 @@ def test_platform_oidc_rejects_duplicate_algorithms() -> None:
 )
 def test_platform_oidc_rejects_invalid_numeric_settings(
     field: str,
-    value: int | float | bool,
+    value: float | bool,
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
