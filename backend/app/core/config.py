@@ -2,6 +2,7 @@ import ipaddress
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -61,6 +62,21 @@ ALLOWED_JWT_ALGORITHMS: Final[frozenset[str]] = frozenset(
     }
 )
 
+ALLOWED_PLATFORM_OIDC_ALGORITHMS: Final[frozenset[str]] = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "PS256",
+        "PS384",
+        "PS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "EdDSA",
+    }
+)
+
 
 class Settings(BaseSettings):
     """Application settings using Pydantic Settings (Pydantic v2)."""
@@ -97,6 +113,18 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     JWT_ISSUER: str = "supportflow"
     JWT_AUDIENCE: str = "supportflow:api"
+
+    # Platform Operator OIDC Authentication Settings
+    PLATFORM_OIDC_ENABLED: bool = False
+
+    PLATFORM_OIDC_ISSUER: str | None = None
+    PLATFORM_OIDC_AUDIENCE: str | None = None
+
+    PLATFORM_OIDC_ALLOWED_ALGORITHMS: tuple[str, ...] = ("RS256",)
+
+    PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS: float = 5.0
+    PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS: int = 300
+    PLATFORM_OIDC_CLOCK_SKEW_SECONDS: int = 30
 
     # Redis & Rate Limiting Settings
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
@@ -684,6 +712,125 @@ class Settings(BaseSettings):
                     f"Production configuration error: JWT_SECRET_KEY must be at least 32 characters long, "
                     f"got {len(clean_secret)} characters."
                 )
+
+    @field_validator(
+        "PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS",
+        "PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS",
+        "PLATFORM_OIDC_CLOCK_SKEW_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def reject_boolean_platform_oidc_numeric_settings(
+        cls,
+        value: Any,
+        info: ValidationInfo,
+    ) -> Any:
+        """Reject Boolean values for numeric OIDC configuration."""
+        if isinstance(value, bool):
+            raise ValueError(f"{info.field_name} must be numeric, not a Boolean.")  # noqa: TRY004
+
+        return value
+
+    @model_validator(mode="after")
+    def validate_platform_oidc_security(self) -> "Settings":
+        """Validate the isolated platform-operator OIDC configuration."""
+
+        issuer = self.PLATFORM_OIDC_ISSUER
+        audience = self.PLATFORM_OIDC_AUDIENCE
+        algorithms = self.PLATFORM_OIDC_ALLOWED_ALGORITHMS
+
+        # A trusted issuer must be an absolute HTTPS URL.
+        if issuer is not None:
+            if not isinstance(issuer, str) or not issuer or issuer != issuer.strip():
+                raise ValueError(
+                    "PLATFORM_OIDC_ISSUER must be a non-empty URL without surrounding whitespace."
+                )
+
+            try:
+                parsed_issuer = urlsplit(issuer)
+                hostname = parsed_issuer.hostname
+                port = parsed_issuer.port
+            except ValueError as exc:
+                raise ValueError(
+                    "PLATFORM_OIDC_ISSUER must be a valid HTTPS URL."
+                ) from exc
+
+            if (
+                parsed_issuer.scheme != "https"
+                or not parsed_issuer.netloc
+                or not hostname
+                or port == 0
+                or parsed_issuer.username is not None
+                or parsed_issuer.password is not None
+                or parsed_issuer.query
+                or parsed_issuer.fragment
+            ):
+                raise ValueError(
+                    "PLATFORM_OIDC_ISSUER must be an absolute HTTPS URL "
+                    "without credentials, query parameters, or fragments."
+                )
+
+        # Require the issuer and API audience when OIDC is enabled.
+        if self.PLATFORM_OIDC_ENABLED:
+            if not issuer:
+                raise ValueError(
+                    "PLATFORM_OIDC_ISSUER is required when PLATFORM_OIDC_ENABLED is true."
+                )
+
+            if (
+                not isinstance(audience, str)
+                or not audience
+                or audience != audience.strip()
+            ):
+                raise ValueError(
+                    "PLATFORM_OIDC_AUDIENCE must be explicitly configured "
+                    "when PLATFORM_OIDC_ENABLED is true."
+                )
+
+        elif audience is not None and (
+            not isinstance(audience, str)
+            or not audience
+            or audience != audience.strip()
+        ):
+            raise ValueError(
+                "PLATFORM_OIDC_AUDIENCE must be a non-empty value "
+                "without surrounding whitespace."
+            )
+
+        # Never permit an empty, duplicated, or unsafe algorithm allow-list.
+        if (
+            not algorithms
+            or len(set(algorithms)) != len(algorithms)
+            or any(
+                not isinstance(algorithm, str)
+                or algorithm not in ALLOWED_PLATFORM_OIDC_ALGORITHMS
+                for algorithm in algorithms
+            )
+        ):
+            raise ValueError(
+                "PLATFORM_OIDC_ALLOWED_ALGORITHMS must contain unique "
+                "supported asymmetric signing algorithms."
+            )
+
+        timeout = self.PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS
+        if not 0 < timeout <= 30:
+            raise ValueError(
+                "PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS must be greater than 0 and at most 30."
+            )
+
+        cache_ttl = self.PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS
+        if not 1 <= cache_ttl <= 86400:
+            raise ValueError(
+                "PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS must be between 1 and 86400."
+            )
+
+        clock_skew = self.PLATFORM_OIDC_CLOCK_SKEW_SECONDS
+        if not 0 <= clock_skew <= 120:
+            raise ValueError(
+                "PLATFORM_OIDC_CLOCK_SKEW_SECONDS must be between 0 and 120."
+            )
+
+        return self
 
     def get_database_url(self) -> URL:
         """Construct safe SQLAlchemy URL object for postgresql+asyncpg."""

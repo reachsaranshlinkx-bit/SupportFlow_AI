@@ -1,0 +1,111 @@
+"""Tests for platform operator OIDC configuration."""
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings
+
+
+def make_settings(**overrides: object) -> Settings:
+    """Create isolated settings without reading the local .env file."""
+    return Settings(_env_file=None, **overrides)
+
+
+def test_platform_oidc_is_disabled_by_default() -> None:
+    settings = make_settings()
+
+    assert settings.PLATFORM_OIDC_ENABLED is False
+    assert settings.PLATFORM_OIDC_ISSUER is None
+    assert settings.PLATFORM_OIDC_AUDIENCE is None
+
+
+def test_platform_oidc_accepts_valid_configuration() -> None:
+    settings = make_settings(
+        PLATFORM_OIDC_ENABLED=True,
+        PLATFORM_OIDC_ISSUER="https://identity.example.com",
+        PLATFORM_OIDC_AUDIENCE="supportflow:platform-api",
+    )
+
+    assert settings.PLATFORM_OIDC_ENABLED is True
+    assert settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS == ("RS256",)
+
+
+def test_platform_oidc_enabled_requires_issuer() -> None:
+    with pytest.raises(ValidationError, match="PLATFORM_OIDC_ISSUER"):
+        make_settings(
+            PLATFORM_OIDC_ENABLED=True,
+            PLATFORM_OIDC_AUDIENCE="supportflow:platform-api",
+        )
+
+
+def test_platform_oidc_enabled_requires_audience() -> None:
+    with pytest.raises(ValidationError, match="PLATFORM_OIDC_AUDIENCE"):
+        make_settings(
+            PLATFORM_OIDC_ENABLED=True,
+            PLATFORM_OIDC_ISSUER="https://identity.example.com",
+        )
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "http://identity.example.com",
+        "identity.example.com",
+        "https://",
+        "https://user:password@identity.example.com",
+        "https://identity.example.com?tenant=other",
+        "https://identity.example.com#fragment",
+        "https://identity.example.com:abc",
+        "https://identity.example.com:65536",
+        "https://identity.example.com:0",
+    ],
+)
+def test_platform_oidc_rejects_invalid_issuer(issuer: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(PLATFORM_OIDC_ISSUER=issuer)
+
+
+@pytest.mark.parametrize(
+    "algorithm",
+    [
+        "HS256",
+        "HS384",
+        "none",
+        "NONE",
+        "INVALID",
+    ],
+)
+def test_platform_oidc_rejects_unsafe_algorithms(algorithm: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(
+            PLATFORM_OIDC_ALLOWED_ALGORITHMS=(algorithm,),
+        )
+
+
+def test_platform_oidc_rejects_duplicate_algorithms() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(
+            PLATFORM_OIDC_ALLOWED_ALGORITHMS=("RS256", "RS256"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS", 0),
+        ("PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS", 31),
+        ("PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS", 0),
+        ("PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS", 86401),
+        ("PLATFORM_OIDC_CLOCK_SKEW_SECONDS", -1),
+        ("PLATFORM_OIDC_CLOCK_SKEW_SECONDS", 121),
+        ("PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS", True),
+        ("PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS", True),
+        ("PLATFORM_OIDC_CLOCK_SKEW_SECONDS", True),
+    ],
+)
+def test_platform_oidc_rejects_invalid_numeric_settings(
+    field: str,
+    value: int | float | bool,
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**{field: value})
