@@ -756,18 +756,17 @@ class Settings(BaseSettings):
                 ) from exc
 
             if (
-                parsed_issuer.scheme != "https"
-                or not parsed_issuer.netloc
-                or not hostname
-                or port == 0
-                or parsed_issuer.username is not None
-                or parsed_issuer.password is not None
-                or parsed_issuer.query
-                or parsed_issuer.fragment
+                not isinstance(issuer, str)
+                or not issuer
+                or issuer != issuer.strip()
+                or any(character.isspace() for character in issuer)
+                or "?" in issuer
+                or "#" in issuer
+                or "\\" in issuer
             ):
                 raise ValueError(
-                    "PLATFORM_OIDC_ISSUER must be an absolute HTTPS URL "
-                    "without credentials, query parameters, or fragments."
+                    "PLATFORM_OIDC_ISSUER must be a non-empty absolute URL "
+                    "without whitespace, query parameters, or fragments."
                 )
 
         # Require the issuer and API audience when OIDC is enabled.
