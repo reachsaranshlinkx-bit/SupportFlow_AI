@@ -77,7 +77,32 @@ def build_discovery_url(issuer: str) -> str:
     return f"{base_issuer}/.well-known/openid-configuration"
 
 
-def validate_jwks_uri(value: Any) -> str:
+def _origin_key(value: str) -> tuple[str, str, int]:
+    """Return a normalized HTTPS origin key for exact origin comparison."""
+
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise OIDCDiscoveryError("Invalid HTTPS origin.") from exc
+
+    if not hostname:
+        raise OIDCDiscoveryError("Invalid HTTPS origin.")
+
+    return (
+        parsed.scheme.lower(),
+        hostname.lower().rstrip("."),
+        port,
+    )
+
+
+def validate_jwks_uri(
+    value: Any,
+    *,
+    issuer: str,
+    allowed_origins: tuple[str, ...] = (),
+) -> str:
     """Validate that the advertised JWKS endpoint is an HTTPS URL."""
 
     if (
@@ -89,6 +114,16 @@ def validate_jwks_uri(value: Any) -> str:
         or "#" in value
     ):
         raise OIDCDiscoveryError("Provider returned an invalid JWKS URI.")
+
+    # Trust the issuer's origin and explicitly approved additional origins.
+    trusted_origins = {_origin_key(issuer)}
+    trusted_origins.update(_origin_key(origin) for origin in allowed_origins)
+
+    # Compare scheme, hostname and effective port, not just hostname.
+    if _origin_key(value) not in trusted_origins:
+        raise OIDCDiscoveryError(
+            "Provider JWKS URI origin is not in the configured trust allow-list."
+        )
 
     try:
         parsed = urlsplit(value)
@@ -195,7 +230,11 @@ class OIDCDiscoveryClient:
                 "Provider discovery issuer does not match configured issuer."
             )
 
-        jwks_uri = validate_jwks_uri(payload.get("jwks_uri"))
+        jwks_uri = validate_jwks_uri(
+            payload.get("jwks_uri"),
+            issuer=issuer,
+            allowed_origins=(self._settings.PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS),
+        )
 
         return OIDCProviderMetadata(
             issuer=issuer,

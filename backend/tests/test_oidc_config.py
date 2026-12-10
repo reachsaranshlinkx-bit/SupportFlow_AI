@@ -126,3 +126,58 @@ def test_platform_oidc_rejects_invalid_numeric_settings(
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
+
+
+def test_platform_oidc_jwks_origins_are_empty_by_default() -> None:
+    settings = make_settings()
+
+    assert settings.PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS == ()
+
+
+def test_platform_oidc_accepts_and_normalizes_jwks_origins() -> None:
+    settings = make_settings(
+        PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS=(
+            "https://keys.example.net/",
+            "https://keys.example.org:443",
+            "https://keys.example.com:8443",
+        ),
+    )
+
+    assert settings.PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS == (
+        "https://keys.example.net",
+        "https://keys.example.org",
+        "https://keys.example.com:8443",
+    )
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://keys.example.net",
+        "https://",
+        "https://user:password@keys.example.net",
+        "https://keys.example.net/path",
+        "https://keys.example.net?tenant=other",
+        "https://keys.example.net#fragment",
+        "https://keys.example.net:0",
+        "https://keys.example.net:65536",
+        "https://keys .example.net",
+    ],
+)
+def test_platform_oidc_rejects_invalid_jwks_origins(
+    origin: str,
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(
+            PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS=(origin,),
+        )
+
+
+def test_platform_oidc_rejects_duplicate_normalized_jwks_origins() -> None:
+    with pytest.raises(ValidationError, match="duplicates"):
+        make_settings(
+            PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS=(
+                "https://keys.example.net",
+                "https://keys.example.net:443",
+            ),
+        )

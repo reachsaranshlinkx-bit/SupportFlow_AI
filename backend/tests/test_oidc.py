@@ -276,3 +276,67 @@ async def test_discover_rejects_oversized_response() -> None:
 
         with pytest.raises(OIDCDiscoveryError, match="size limit"):
             await discovery.discover()
+
+
+async def test_discover_rejects_untrusted_jwks_origin() -> None:
+    settings = make_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "issuer": settings.PLATFORM_OIDC_ISSUER,
+                "jwks_uri": "https://untrusted.example.net/jwks",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        discovery = OIDCDiscoveryClient(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError, match="allow-list"):
+            await discovery.discover()
+
+
+async def test_discover_accepts_explicitly_trusted_jwks_origin() -> None:
+    settings = make_settings(
+        PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS=("https://keys.example.net",),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "issuer": settings.PLATFORM_OIDC_ISSUER,
+                "jwks_uri": "https://keys.example.net/jwks",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        metadata = await OIDCDiscoveryClient(settings, http_client).discover()
+
+    assert metadata.jwks_uri == "https://keys.example.net/jwks"
+
+
+async def test_discover_rejects_untrusted_jwks_port() -> None:
+    settings = make_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "issuer": settings.PLATFORM_OIDC_ISSUER,
+                "jwks_uri": "https://identity.example.com:8443/jwks",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        discovery = OIDCDiscoveryClient(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError, match="allow-list"):
+            await discovery.discover()

@@ -120,6 +120,10 @@ class Settings(BaseSettings):
     PLATFORM_OIDC_ISSUER: str | None = None
     PLATFORM_OIDC_AUDIENCE: str | None = None
 
+    # Additional explicitly trusted HTTPS origins for provider JWKS endpoints.
+    # The configured issuer origin is trusted automatically.
+    PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS: tuple[str, ...] = ()
+
     PLATFORM_OIDC_ALLOWED_ALGORITHMS: tuple[str, ...] = ("RS256",)
 
     PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS: float = 5.0
@@ -206,6 +210,73 @@ class Settings(BaseSettings):
             )
 
         return normalized
+
+    @field_validator("PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS")
+    @classmethod
+    def validate_platform_oidc_allowed_jwks_origins(
+        cls,
+        value: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Validate and normalize explicitly trusted JWKS HTTPS origins."""
+
+        normalized: list[str] = []
+
+        for origin in value:
+            if (
+                not isinstance(origin, str)
+                or not origin
+                or origin != origin.strip()
+                or any(character.isspace() for character in origin)
+                or "\\" in origin
+                or "?" in origin
+                or "#" in origin
+            ):
+                raise ValueError(
+                    "PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS contains an invalid origin."
+                )
+
+            try:
+                parsed = urlsplit(origin)
+                hostname = parsed.hostname
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError(
+                    "PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS must contain valid HTTPS origins."
+                ) from exc
+
+            if (
+                parsed.scheme != "https"
+                or not parsed.netloc
+                or not hostname
+                or port == 0
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    "Each allowed JWKS origin must be an HTTPS origin "
+                    "without credentials, paths, queries, or fragments."
+                )
+
+            display_host = f"[{hostname}]" if ":" in hostname else hostname
+
+            normalized_origin = f"https://{display_host}"
+
+            if port is not None and port != 443:
+                normalized_origin += f":{port}"
+
+            normalized_origin = normalized_origin.lower()
+
+            if normalized_origin in normalized:
+                raise ValueError(
+                    "PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS must not contain duplicates."
+                )
+
+            normalized.append(normalized_origin)
+
+        return tuple(normalized)
 
     @field_validator("DOCUMENT_STORAGE_ROOT", mode="before")
     @classmethod
