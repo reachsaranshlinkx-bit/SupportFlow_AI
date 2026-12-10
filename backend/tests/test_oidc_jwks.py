@@ -1,5 +1,6 @@
 """Unit tests for OIDC JWKS public-key validation."""
 
+import asyncio
 import json
 
 import httpx
@@ -442,3 +443,269 @@ async def test_jwks_manager_rejects_invalid_key_document() -> None:
 
         with pytest.raises(OIDCDiscoveryError, match="keys array"):
             await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_reuses_cached_keys() -> None:
+    settings = make_jwks_settings()
+    jwk = make_rsa_jwk()
+
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+
+        return httpx.Response(
+            200,
+            json={"keys": [jwk]},
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+        metadata = make_provider_metadata()
+
+        first_key = await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+        second_key = await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+    assert first_key is second_key
+    assert request_count == 1
+
+
+async def test_jwks_manager_refreshes_after_cache_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_jwks_settings(
+        PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS=30,
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        "app.security.oidc._monotonic",
+        lambda: clock[0],
+    )
+
+    jwk = make_rsa_jwk()
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+
+        return httpx.Response(
+            200,
+            json={"keys": [jwk]},
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+        metadata = make_provider_metadata()
+
+        await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+        assert request_count == 1
+
+        clock[0] += 31
+
+        await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+    assert request_count == 2
+
+
+async def test_jwks_manager_does_not_use_expired_cache_on_refresh_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_jwks_settings(
+        PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS=30,
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        "app.security.oidc._monotonic",
+        lambda: clock[0],
+    )
+
+    jwk = make_rsa_jwk()
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+
+        if request_count == 1:
+            return httpx.Response(
+                200,
+                json={"keys": [jwk]},
+                headers={"Content-Type": "application/json"},
+            )
+
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+        metadata = make_provider_metadata()
+
+        await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+        clock[0] += 31
+
+        with pytest.raises(OIDCDiscoveryError):
+            await manager.get_key(
+                metadata,
+                kid="rsa-key-1",
+                algorithm="RS256",
+            )
+
+    assert request_count == 2
+
+
+async def test_jwks_manager_refreshes_once_for_concurrent_requests() -> None:
+    settings = make_jwks_settings()
+    jwk = make_rsa_jwk()
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+
+        return httpx.Response(
+            200,
+            json={"keys": [jwk]},
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+        metadata = make_provider_metadata()
+
+        results = await asyncio.gather(
+            *(
+                manager.get_key(
+                    metadata,
+                    kid="rsa-key-1",
+                    algorithm="RS256",
+                )
+                for _ in range(10)
+            )
+        )
+
+    assert request_count == 1
+    assert all(key is results[0] for key in results)
+
+
+async def test_jwks_manager_refreshes_for_unknown_kid() -> None:
+    settings = make_jwks_settings()
+
+    first_jwk = make_rsa_jwk(kid="rsa-key-1")
+    second_jwk = make_rsa_jwk(kid="rsa-key-2")
+
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+
+        keys = [first_jwk] if request_count == 1 else [first_jwk, second_jwk]
+
+        return httpx.Response(
+            200,
+            json={"keys": keys},
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+        metadata = make_provider_metadata()
+
+        first_key = await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+        new_key = await manager.get_key(
+            metadata,
+            kid="rsa-key-2",
+            algorithm="RS256",
+        )
+
+    assert new_key.algorithm_name == "RS256"
+    assert new_key.key is not first_key.key
+    assert request_count == 2
+
+
+async def test_jwks_manager_limits_unknown_kid_refreshes() -> None:
+    settings = make_jwks_settings()
+    jwk = make_rsa_jwk()
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+
+        return httpx.Response(
+            200,
+            json={"keys": [jwk]},
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+        metadata = make_provider_metadata()
+
+        await manager.get_key(
+            metadata,
+            kid="rsa-key-1",
+            algorithm="RS256",
+        )
+
+        for unknown_kid in ("unknown-1", "unknown-2"):
+            with pytest.raises(OIDCDiscoveryError, match="not found"):
+                await manager.get_key(
+                    metadata,
+                    kid=unknown_kid,
+                    algorithm="RS256",
+                )
+
+    # Initial fetch + one controlled unknown-kid refresh.
+    assert request_count == 2

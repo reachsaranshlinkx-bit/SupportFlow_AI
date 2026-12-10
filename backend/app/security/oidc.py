@@ -6,7 +6,9 @@ user-session token service.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,6 +21,7 @@ from app.core.config import Settings
 MAX_DISCOVERY_RESPONSE_BYTES = 64 * 1024
 MAX_JWKS_RESPONSE_BYTES = 256 * 1024
 MIN_RSA_KEY_SIZE_BITS = 2048
+UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS = 10
 
 _PRIVATE_JWK_PARAMETERS = frozenset(
     {
@@ -51,6 +54,11 @@ _EC_JWK_ALGORITHMS = {
 }
 
 _OKP_JWK_CURVES = frozenset({"Ed25519", "Ed448"})
+
+
+def _monotonic() -> float:
+    """Return monotonic time for JWKS cache expiration."""
+    return time.monotonic()
 
 
 class OIDCError(Exception):
@@ -411,7 +419,7 @@ class OIDCDiscoveryClient:
 
 
 class OIDCJWKSManager:
-    """Fetch and validate public signing keys from an OIDC provider.
+    """Fetch, validate, cache and refresh OIDC public signing keys.
 
     The caller owns the HTTPX client and its lifecycle.
     """
@@ -424,11 +432,22 @@ class OIDCJWKSManager:
         self._settings = settings
         self._http_client = http_client
 
-    async def fetch_keys(
+        self._cached_keys: dict[str, dict[str, jwt.PyJWK]] | None = None
+        self._cache_identity: tuple[str, str, tuple[str, ...]] | None = None
+        self._cache_expires_at = 0.0
+        self._cache_generation = 0
+
+        self._last_unknown_kid_refresh: (
+            tuple[tuple[str, str, tuple[str, ...]], float] | None
+        ) = None
+
+        self._refresh_lock = asyncio.Lock()
+
+    def _validated_jwks_uri(
         self,
         metadata: OIDCProviderMetadata,
-    ) -> dict[str, dict[str, jwt.PyJWK]]:
-        """Fetch and validate the provider's public signing keys."""
+    ) -> str:
+        """Validate provider identity and JWKS URL."""
 
         if not self._settings.PLATFORM_OIDC_ENABLED:
             raise OIDCConfigurationError("Platform OIDC is disabled.")
@@ -443,12 +462,19 @@ class OIDCJWKSManager:
                 "JWKS metadata issuer does not match configured issuer."
             )
 
-        # Revalidate the JWKS URL immediately before making the request.
-        jwks_uri = validate_jwks_uri(
+        return validate_jwks_uri(
             metadata.jwks_uri,
             issuer=issuer,
-            allowed_origins=self._settings.PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS,
+            allowed_origins=(self._settings.PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS),
         )
+
+    async def fetch_keys(
+        self,
+        metadata: OIDCProviderMetadata,
+    ) -> dict[str, dict[str, jwt.PyJWK]]:
+        """Fetch and validate the provider's public signing keys."""
+
+        jwks_uri = self._validated_jwks_uri(metadata)
 
         try:
             async with self._http_client.stream(
@@ -457,7 +483,7 @@ class OIDCJWKSManager:
                 headers={
                     "Accept": "application/jwk-set+json, application/json",
                 },
-                timeout=self._settings.PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS,
+                timeout=(self._settings.PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS),
                 follow_redirects=False,
             ) as response:
                 response.raise_for_status()
@@ -502,5 +528,143 @@ class OIDCJWKSManager:
 
         return validate_jwks_document(
             payload,
-            allowed_algorithms=self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS,
+            allowed_algorithms=(self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS),
         )
+
+    def _get_cache_identity(
+        self,
+        metadata: OIDCProviderMetadata,
+        jwks_uri: str,
+    ) -> tuple[str, str, tuple[str, ...]]:
+        """Identify the provider and algorithm configuration."""
+
+        return (
+            metadata.issuer,
+            jwks_uri,
+            tuple(self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS),
+        )
+
+    def _store_keys(
+        self,
+        identity: tuple[str, str, tuple[str, ...]],
+        keys: dict[str, dict[str, jwt.PyJWK]],
+    ) -> None:
+        """Atomically replace the cache after successful validation."""
+
+        self._cached_keys = keys
+        self._cache_identity = identity
+
+        self._cache_expires_at = (
+            _monotonic() + self._settings.PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS
+        )
+
+        self._cache_generation += 1
+
+    async def _refresh_if_stale(
+        self,
+        metadata: OIDCProviderMetadata,
+        identity: tuple[str, str, tuple[str, ...]],
+    ) -> None:
+        """Refresh missing or expired cache entries."""
+
+        async with self._refresh_lock:
+            now = _monotonic()
+
+            if (
+                self._cached_keys is not None
+                and self._cache_identity == identity
+                and now < self._cache_expires_at
+            ):
+                return
+
+            # Never return an expired cache after a failed refresh.
+            keys = await self.fetch_keys(metadata)
+
+            self._store_keys(identity, keys)
+
+    async def _refresh_for_unknown_kid(
+        self,
+        metadata: OIDCProviderMetadata,
+        identity: tuple[str, str, tuple[str, ...]],
+        expected_generation: int,
+    ) -> None:
+        """Perform a controlled refresh for an unknown key ID."""
+
+        async with self._refresh_lock:
+            # Another request may already have refreshed this provider.
+            if (
+                self._cache_generation != expected_generation
+                and self._cache_identity == identity
+            ):
+                return
+
+            now = _monotonic()
+            last_refresh = self._last_unknown_kid_refresh
+
+            if last_refresh is not None:
+                previous_identity, previous_time = last_refresh
+
+                if (
+                    previous_identity == identity
+                    and now - previous_time < UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS
+                ):
+                    return
+
+            # Record before fetching to limit repeated failed attempts.
+            self._last_unknown_kid_refresh = (identity, now)
+
+            keys = await self.fetch_keys(metadata)
+
+            self._store_keys(identity, keys)
+
+    async def get_key(
+        self,
+        metadata: OIDCProviderMetadata,
+        *,
+        kid: str,
+        algorithm: str,
+    ) -> jwt.PyJWK:
+        """Return a validated public key, refreshing when necessary."""
+
+        if algorithm not in self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS:
+            raise OIDCDiscoveryError("Requested JWKS algorithm is not allowed.")
+
+        if not isinstance(kid, str) or not kid or kid != kid.strip() or len(kid) > 256:
+            raise OIDCDiscoveryError("Requested key identifier is invalid.")
+
+        # Validate identity and URL even when the cache is populated.
+        jwks_uri = self._validated_jwks_uri(metadata)
+
+        identity = self._get_cache_identity(metadata, jwks_uri)
+
+        await self._refresh_if_stale(metadata, identity)
+
+        cached_keys = self._cached_keys
+
+        if cached_keys is None or self._cache_identity != identity:
+            raise OIDCDiscoveryError("JWKS cache is unavailable for this provider.")
+
+        key = cached_keys.get(kid, {}).get(algorithm)
+
+        if key is not None:
+            return key
+
+        expected_generation = self._cache_generation
+
+        await self._refresh_for_unknown_kid(
+            metadata,
+            identity,
+            expected_generation,
+        )
+
+        cached_keys = self._cached_keys
+
+        if cached_keys is None or self._cache_identity != identity:
+            raise OIDCDiscoveryError("JWKS cache is unavailable for this provider.")
+
+        key = cached_keys.get(kid, {}).get(algorithm)
+
+        if key is None:
+            raise OIDCDiscoveryError("Requested JWKS key identifier was not found.")
+
+        return key
