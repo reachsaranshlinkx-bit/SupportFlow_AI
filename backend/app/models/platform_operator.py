@@ -228,8 +228,8 @@ class PlatformOperatorAuditEvent(
     """Record platform operator administration and authorization events.
 
     Audit records intentionally have no updated_at column.
-    Database-level append-only enforcement will be added in a later
-    migration/security implementation step.
+    PostgreSQL triggers installed by the Alembic migration reject
+    UPDATE, DELETE, and TRUNCATE operations.
     """
 
     __tablename__ = "platform_operator_audit_events"
