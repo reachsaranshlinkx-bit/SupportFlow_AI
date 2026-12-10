@@ -58,6 +58,11 @@ def test_platform_oidc_enabled_requires_audience() -> None:
         "https://identity.example.com:abc",
         "https://identity.example.com:65536",
         "https://identity.example.com:0",
+        "https://identity .example.com",
+        "https://identity.example.com/path with space",
+        "https://identity.example.com?",
+        "https://identity.example.com#",
+        r"https://identity.example.com\tenant",
     ],
 )
 def test_platform_oidc_rejects_invalid_issuer(issuer: str) -> None:
