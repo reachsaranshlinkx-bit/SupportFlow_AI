@@ -5,6 +5,7 @@ import pytest
 
 from app.core.config import Settings
 from app.security.oidc import (
+    MAX_DISCOVERY_RESPONSE_BYTES,
     OIDCConfigurationError,
     OIDCDiscoveryClient,
     OIDCDiscoveryError,
