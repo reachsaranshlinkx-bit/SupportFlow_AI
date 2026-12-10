@@ -12,10 +12,45 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import jwt
 
 from app.core.config import Settings
 
 MAX_DISCOVERY_RESPONSE_BYTES = 64 * 1024
+MAX_JWKS_RESPONSE_BYTES = 256 * 1024
+MIN_RSA_KEY_SIZE_BITS = 2048
+
+_PRIVATE_JWK_PARAMETERS = frozenset(
+    {
+        "d",
+        "p",
+        "q",
+        "dp",
+        "dq",
+        "qi",
+        "oth",
+        "k",
+    }
+)
+
+_RSA_JWK_ALGORITHMS = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "PS256",
+        "PS384",
+        "PS512",
+    }
+)
+
+_EC_JWK_ALGORITHMS = {
+    "ES256": "P-256",
+    "ES384": "P-384",
+    "ES512": "P-521",
+}
+
+_OKP_JWK_CURVES = frozenset({"Ed25519", "Ed448"})
 
 
 class OIDCError(Exception):
@@ -36,6 +71,139 @@ class OIDCProviderMetadata:
 
     issuer: str
     jwks_uri: str
+
+
+def _algorithm_matches_jwk(
+    algorithm: str,
+    key_data: dict[str, Any],
+) -> bool:
+    """Check whether a JWK type and curve support an algorithm."""
+
+    key_type = key_data.get("kty")
+
+    if algorithm in _RSA_JWK_ALGORITHMS:
+        return key_type == "RSA"
+
+    if algorithm in _EC_JWK_ALGORITHMS:
+        return key_type == "EC" and key_data.get("crv") == _EC_JWK_ALGORITHMS[algorithm]
+
+    if algorithm == "EdDSA":
+        return key_type == "OKP" and key_data.get("crv") in _OKP_JWK_CURVES
+
+    return False
+
+
+def validate_jwks_document(
+    payload: Any,
+    *,
+    allowed_algorithms: tuple[str, ...],
+) -> dict[str, dict[str, jwt.PyJWK]]:
+    """Validate a JWKS document and build public verification keys."""
+
+    if not isinstance(payload, dict):
+        raise OIDCDiscoveryError("Provider JWKS response must be a JSON object.")
+
+    keys = payload.get("keys")
+
+    if not isinstance(keys, list) or not keys:
+        raise OIDCDiscoveryError("Provider JWKS must contain a non-empty keys array.")
+
+    configured_algorithms = frozenset(allowed_algorithms)
+
+    if not configured_algorithms:
+        raise OIDCConfigurationError(
+            "No platform OIDC signing algorithms are configured."
+        )
+
+    validated_keys: dict[str, dict[str, jwt.PyJWK]] = {}
+
+    for key_data in keys:
+        if not isinstance(key_data, dict):
+            raise OIDCDiscoveryError("Provider JWKS contains an invalid key entry.")
+
+        kid = key_data.get("kid")
+
+        if not isinstance(kid, str) or not kid or kid != kid.strip() or len(kid) > 256:
+            raise OIDCDiscoveryError("Every provider JWKS key must have a valid kid.")
+
+        if kid in validated_keys:
+            raise OIDCDiscoveryError("Provider JWKS contains duplicate kid values.")
+
+        key_type = key_data.get("kty")
+
+        if not isinstance(key_type, str) or key_type not in {"RSA", "EC", "OKP"}:
+            raise OIDCDiscoveryError("Provider JWKS contains an unsupported key type.")
+
+        if _PRIVATE_JWK_PARAMETERS.intersection(key_data):
+            raise OIDCDiscoveryError("Provider JWKS must contain public keys only.")
+
+        if "use" in key_data and key_data["use"] != "sig":
+            raise OIDCDiscoveryError(
+                "Provider JWKS contains a key not intended for signatures."
+            )
+
+        if "key_ops" in key_data:
+            key_ops = key_data["key_ops"]
+
+            if (
+                not isinstance(key_ops, list)
+                or not key_ops
+                or any(not isinstance(operation, str) for operation in key_ops)
+                or set(key_ops) != {"verify"}
+            ):
+                raise OIDCDiscoveryError(
+                    "Provider JWKS key operations must permit verification only."
+                )
+
+        if "alg" in key_data:
+            advertised_algorithm = key_data["alg"]
+
+            if (
+                not isinstance(advertised_algorithm, str)
+                or advertised_algorithm not in configured_algorithms
+            ):
+                raise OIDCDiscoveryError(
+                    "Provider JWKS key advertises an unapproved algorithm."
+                )
+
+            candidate_algorithms = (advertised_algorithm,)
+        else:
+            candidate_algorithms = tuple(sorted(configured_algorithms))
+
+        public_keys: dict[str, jwt.PyJWK] = {}
+
+        for algorithm in candidate_algorithms:
+            if not _algorithm_matches_jwk(algorithm, key_data):
+                continue
+
+            try:
+                candidate_key = jwt.PyJWK.from_dict(
+                    key_data,
+                    algorithm=algorithm,
+                )
+
+                if algorithm in _RSA_JWK_ALGORITHMS:
+                    key_size = getattr(candidate_key.key, "key_size", 0)
+
+                    if key_size < MIN_RSA_KEY_SIZE_BITS:
+                        raise OIDCDiscoveryError(
+                            "Provider RSA public key must be at least 2048 bits."
+                        )
+
+                public_keys[algorithm] = candidate_key
+            except (jwt.PyJWTError, TypeError, ValueError, KeyError) as exc:
+                raise OIDCDiscoveryError(
+                    "Provider JWKS contains an invalid public key."
+                ) from exc
+
+        if not public_keys:
+            raise OIDCDiscoveryError(
+                "Provider JWKS key is incompatible with configured algorithms."
+            )
+
+        validated_keys[kid] = public_keys
+
+    return validated_keys
 
 
 def build_discovery_url(issuer: str) -> str:
