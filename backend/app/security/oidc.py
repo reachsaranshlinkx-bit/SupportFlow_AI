@@ -408,3 +408,99 @@ class OIDCDiscoveryClient:
             issuer=issuer,
             jwks_uri=jwks_uri,
         )
+
+
+class OIDCJWKSManager:
+    """Fetch and validate public signing keys from an OIDC provider.
+
+    The caller owns the HTTPX client and its lifecycle.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        http_client: httpx.AsyncClient,
+    ) -> None:
+        self._settings = settings
+        self._http_client = http_client
+
+    async def fetch_keys(
+        self,
+        metadata: OIDCProviderMetadata,
+    ) -> dict[str, dict[str, jwt.PyJWK]]:
+        """Fetch and validate the provider's public signing keys."""
+
+        if not self._settings.PLATFORM_OIDC_ENABLED:
+            raise OIDCConfigurationError("Platform OIDC is disabled.")
+
+        issuer = self._settings.PLATFORM_OIDC_ISSUER
+
+        if not issuer:
+            raise OIDCConfigurationError("PLATFORM_OIDC_ISSUER is not configured.")
+
+        if metadata.issuer != issuer:
+            raise OIDCConfigurationError(
+                "JWKS metadata issuer does not match configured issuer."
+            )
+
+        # Revalidate the JWKS URL immediately before making the request.
+        jwks_uri = validate_jwks_uri(
+            metadata.jwks_uri,
+            issuer=issuer,
+            allowed_origins=self._settings.PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS,
+        )
+
+        try:
+            async with self._http_client.stream(
+                "GET",
+                jwks_uri,
+                headers={
+                    "Accept": "application/jwk-set+json, application/json",
+                },
+                timeout=self._settings.PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS,
+                follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+
+                content_type = (
+                    response.headers.get("content-type", "")
+                    .split(";", maxsplit=1)[0]
+                    .strip()
+                    .lower()
+                )
+
+                if content_type not in {
+                    "application/json",
+                    "application/jwk-set+json",
+                }:
+                    raise OIDCDiscoveryError(
+                        "Provider JWKS response must use a supported JSON content type."
+                    )
+
+                body = bytearray()
+
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+
+                    if len(body) > MAX_JWKS_RESPONSE_BYTES:
+                        raise OIDCDiscoveryError(
+                            "Provider JWKS response exceeds the size limit."
+                        )
+
+            payload = json.loads(body)
+
+        except OIDCDiscoveryError:
+            raise
+        except (
+            httpx.HTTPError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
+            raise OIDCDiscoveryError(
+                "Unable to retrieve or parse provider JWKS."
+            ) from exc
+
+        return validate_jwks_document(
+            payload,
+            allowed_algorithms=self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS,
+        )

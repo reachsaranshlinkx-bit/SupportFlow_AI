@@ -2,12 +2,18 @@
 
 import json
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
+from app.core.config import Settings
 from app.security.oidc import (
+    MAX_JWKS_RESPONSE_BYTES,
+    OIDCConfigurationError,
     OIDCDiscoveryError,
+    OIDCJWKSManager,
+    OIDCProviderMetadata,
     validate_jwks_document,
 )
 
@@ -223,3 +229,216 @@ def test_rejects_non_string_key_type() -> None:
             {"keys": [jwk]},
             allowed_algorithms=("RS256",),
         )
+
+
+def make_jwks_settings(**overrides: object) -> Settings:
+    """Create isolated settings for JWKS retrieval tests."""
+
+    defaults: dict[str, object] = {
+        "PLATFORM_OIDC_ENABLED": True,
+        "PLATFORM_OIDC_ISSUER": "https://identity.example.com",
+        "PLATFORM_OIDC_AUDIENCE": "supportflow:platform-api",
+        "PLATFORM_OIDC_ALLOWED_ALGORITHMS": ("RS256",),
+    }
+
+    defaults.update(overrides)
+
+    return Settings(_env_file=None, **defaults)
+
+
+def make_provider_metadata(
+    jwks_uri: str = "https://identity.example.com/jwks",
+) -> OIDCProviderMetadata:
+    """Create validated-provider metadata for manager tests."""
+
+    return OIDCProviderMetadata(
+        issuer="https://identity.example.com",
+        jwks_uri=jwks_uri,
+    )
+
+
+async def test_jwks_manager_fetches_and_validates_public_keys() -> None:
+    settings = make_jwks_settings()
+    jwk = make_rsa_jwk()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == ("https://identity.example.com/jwks")
+        assert "application/jwk-set+json" in request.headers["accept"]
+
+        return httpx.Response(
+            200,
+            json={"keys": [jwk]},
+            headers={"Content-Type": "application/jwk-set+json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        keys = await manager.fetch_keys(make_provider_metadata())
+
+    assert "rsa-key-1" in keys
+    assert "RS256" in keys["rsa-key-1"]
+
+
+async def test_jwks_manager_rejects_untrusted_url() -> None:
+    settings = make_jwks_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Untrusted JWKS URL must not be requested.")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError, match="allow-list"):
+            await manager.fetch_keys(
+                make_provider_metadata("https://attacker.example.net/jwks")
+            )
+
+
+async def test_jwks_manager_rejects_issuer_mismatch() -> None:
+    settings = make_jwks_settings()
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        metadata = OIDCProviderMetadata(
+            issuer="https://attacker.example.net",
+            jwks_uri="https://identity.example.com/jwks",
+        )
+
+        with pytest.raises(OIDCConfigurationError, match="issuer"):
+            await manager.fetch_keys(metadata)
+
+
+async def test_jwks_manager_rejects_when_oidc_is_disabled() -> None:
+    settings = make_jwks_settings(PLATFORM_OIDC_ENABLED=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCConfigurationError, match="disabled"):
+            await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_rejects_http_error() -> None:
+    settings = make_jwks_settings()
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503)),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError):
+            await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_rejects_redirect() -> None:
+    settings = make_jwks_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"Location": "https://attacker.example.net/jwks"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError):
+            await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_rejects_non_json_response() -> None:
+    settings = make_jwks_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"not json",
+            headers={"Content-Type": "text/plain"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError, match="content type"):
+            await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_rejects_malformed_json() -> None:
+    settings = make_jwks_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"{invalid-json",
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError):
+            await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_rejects_oversized_response() -> None:
+    settings = make_jwks_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"x" * (MAX_JWKS_RESPONSE_BYTES + 1),
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError, match="size limit"):
+            await manager.fetch_keys(make_provider_metadata())
+
+
+async def test_jwks_manager_rejects_invalid_key_document() -> None:
+    settings = make_jwks_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"keys": []},
+            headers={"Content-Type": "application/json"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ) as http_client:
+        manager = OIDCJWKSManager(settings, http_client)
+
+        with pytest.raises(OIDCDiscoveryError, match="keys array"):
+            await manager.fetch_keys(make_provider_metadata())
