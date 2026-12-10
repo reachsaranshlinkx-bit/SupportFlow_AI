@@ -10,6 +10,11 @@ from app.models.knowledge import (
     KnowledgeProcessingStatus,
     KnowledgeSourceType,
 )
+from app.models.knowledge_archive_purge_approval import (
+    KnowledgeArchivePurgeApproval,
+    KnowledgeArchivePurgeApprovalStatus,
+    KnowledgeArchivePurgeOperation,
+)
 from app.models.knowledge_upload import (
     KnowledgeDocumentUploadOperation,
     KnowledgeDocumentUploadOperationStatus,
@@ -27,6 +32,13 @@ from app.models.order import (
     OrderFulfillmentStatus,
     OrderItem,
     ShippingCarrier,
+)
+from app.models.platform_operator import (
+    PlatformOperatorAuditEvent,
+    PlatformOperatorAuditEventType,
+    PlatformOperatorGrant,
+    PlatformOperatorIdentity,
+    PlatformOperatorPermission,
 )
 from app.models.ticket import (
     CommunicationChannel,
@@ -48,6 +60,9 @@ __all__ = [
     "Customer",
     "CustomerTier",
     "DocumentChunk",
+    "KnowledgeArchivePurgeApproval",
+    "KnowledgeArchivePurgeApprovalStatus",
+    "KnowledgeArchivePurgeOperation",
     "KnowledgeBase",
     "KnowledgeDocument",
     "KnowledgeDocumentStatus",
@@ -67,6 +82,11 @@ __all__ = [
     "Order",
     "OrderFulfillmentStatus",
     "OrderItem",
+    "PlatformOperatorAuditEvent",
+    "PlatformOperatorAuditEventType",
+    "PlatformOperatorGrant",
+    "PlatformOperatorIdentity",
+    "PlatformOperatorPermission",
     "RefreshToken",
     "ShippingCarrier",
     "Ticket",

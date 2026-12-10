@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from alembic.config import Config
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -19,10 +20,17 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "cf16c92fba45"
+EXPECTED_HEAD_REVISION: Final[str] = "bbdce7e96984"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 UPLOAD_OPERATION_PREVIOUS_REVISION: Final[str] = "0bf299112fa2"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
+
+EXPECTED_PLATFORM_OPERATOR_AUDIT_TRIGGERS: Final[frozenset[str]] = frozenset(
+    {
+        "trg_platform_operator_audit_events_no_update_delete",
+        "trg_platform_operator_audit_events_no_truncate",
+    }
+)
 
 EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
@@ -35,6 +43,10 @@ EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "orders",
         "order_items",
         "tickets",
+        "platform_operator_identities",
+        "platform_operator_grants",
+        "platform_operator_audit_events",
+        "knowledge_archive_purge_approvals",
         "ticket_messages",
         "knowledge_document_upload_operations",
         "knowledge_document_upload_archive_batches",
@@ -113,6 +125,14 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
         "ix_knowledge_documents_knowledge_base_id",
         "ix_knowledge_documents_workspace_id",
         "ix_knowledge_documents_workspace_id_category",
+        "ix_platform_operator_identities_user_id",
+        "ix_platform_operator_grants_expiry",
+        "ix_platform_operator_audit_events_actor_created",
+        "ix_platform_operator_audit_events_target_created",
+        "ix_platform_operator_audit_events_event_created",
+        "ix_knowledge_archive_purge_approvals_requester_created",
+        "ix_knowledge_archive_purge_approvals_status_expiry",
+        "uq_knowledge_archive_purge_approvals_active_batch_op",
         "ix_knowledge_documents_workspace_id_status",
         "uq_knowledge_documents_workspace_id_lower_slug",
         "ix_knowledge_document_versions_author_user_id",
@@ -314,6 +334,47 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "fk_knowledge_document_upload_archive_events_batch_id_kn_05c0",
         "uq_kdoc_upload_archive_batches_archive_key",
         "uq_kdoc_upload_archive_items_operation_id",
+        # Platform operator primary keys
+        "pk_platform_operator_identities",
+        "pk_platform_operator_grants",
+        "pk_platform_operator_audit_events",
+        "pk_knowledge_archive_purge_approvals",
+        # Identity constraints
+        "uq_platform_operator_identities_issuer_subject",
+        "ck_platform_operator_identities_issuer_not_empty",
+        "ck_platform_operator_identities_subject_not_empty",
+        "fk_platform_operator_identities_user_id_users",
+        # Grant constraints
+        "uq_platform_operator_grants_user_permission",
+        "ck_platform_operator_grants_permission_valid",
+        "ck_platform_operator_grants_expiry_after_grant",
+        "ck_platform_operator_grants_revocation_fields_consistent",
+        "ck_platform_operator_grants_revocation_after_grant",
+        "fk_platform_operator_grants_user_id_users",
+        "fk_platform_operator_grants_granted_by_user_id_users",
+        "fk_platform_operator_grants_revoked_by_user_id_users",
+        # Audit constraints
+        "ck_platform_operator_audit_events_event_type_valid",
+        "ck_platform_operator_audit_events_details_must_be_object",
+        "fk_platform_operator_audit_events_actor_user_id_users",
+        "fk_platform_operator_audit_events_target_user_id_users",
+        # Approval constraints
+        "ck_knowledge_archive_purge_approvals_operation_valid",
+        "ck_knowledge_archive_purge_approvals_status_valid",
+        "ck_knowledge_archive_purge_approvals_request_reason_not_empty",
+        "ck_knowledge_archive_purge_approvals_approval_fields_consistent",
+        "ck_knowledge_archive_purge_approvals_rejection_fields_c_5c80",
+        "ck_knowledge_archive_purge_approvals_revocation_fields__f71e",
+        "ck_knowledge_archive_purge_approvals_consumption_fields_0152",
+        "ck_knowledge_archive_purge_approvals_expiration_fields__50db",
+        "ck_knowledge_archive_purge_approvals_approver_executor__8370",
+        "ck_knowledge_archive_purge_approvals_status_fields_consistent",
+        "fk_knowledge_archive_purge_approvals_batch_id_knowledge_58a6",
+        "fk_knowledge_archive_purge_approvals_requested_by_user_id_users",
+        "fk_knowledge_archive_purge_approvals_approved_by_user_id_users",
+        "fk_knowledge_archive_purge_approvals_rejected_by_user_id_users",
+        "fk_knowledge_archive_purge_approvals_revoked_by_user_id_users",
+        "fk_knowledge_archive_purge_approvals_consumed_by_user_id_users",
     }
 )
 
@@ -402,6 +463,62 @@ async def get_public_constraints(conn) -> set[str]:
     return {row[0] for row in res.fetchall()}
 
 
+async def get_platform_operator_constraints(conn) -> list[str]:
+    """Return actual constraints on the four new platform authorization tables."""
+    result = await conn.execute(
+        text("""
+            SELECT
+                table_row.relname,
+                constraint_row.conname
+            FROM pg_constraint AS constraint_row
+            JOIN pg_class AS table_row
+                ON table_row.oid = constraint_row.conrelid
+            JOIN pg_namespace AS schema_row
+                ON schema_row.oid = table_row.relnamespace
+            WHERE schema_row.nspname = 'public'
+              AND table_row.relname IN (
+                  'platform_operator_identities',
+                  'platform_operator_grants',
+                  'platform_operator_audit_events',
+                  'knowledge_archive_purge_approvals'
+              )
+            ORDER BY table_row.relname, constraint_row.conname;
+        """)
+    )
+
+    return [f"{row[0]}.{row[1]}" for row in result.fetchall()]
+
+
+async def get_platform_operator_audit_triggers(conn) -> set[str]:
+    """Return user-defined triggers attached to the platform audit table."""
+    result = await conn.execute(
+        text("""
+            SELECT trigger_row.tgname
+            FROM pg_trigger AS trigger_row
+            JOIN pg_class AS table_row
+                ON table_row.oid = trigger_row.tgrelid
+            JOIN pg_namespace AS schema_row
+                ON schema_row.oid = table_row.relnamespace
+            WHERE schema_row.nspname = 'public'
+              AND table_row.relname = 'platform_operator_audit_events'
+              AND NOT trigger_row.tgisinternal;
+        """)
+    )
+    return {row[0] for row in result.fetchall()}
+
+
+async def platform_operator_audit_function_exists(conn) -> bool:
+    """Check whether the append-only audit trigger function exists."""
+    result = await conn.execute(
+        text("""
+            SELECT to_regprocedure(
+                'public.supportflow_reject_platform_operator_audit_event_mutation()'
+            ) IS NOT NULL;
+        """)
+    )
+    return bool(result.scalar_one())
+
+
 @pytest_asyncio.fixture(scope="function")
 async def migration_engine() -> AsyncGenerator[AsyncEngine, None]:
     """Provide an AsyncEngine connected strictly to supportflow_migration_test with NullPool.
@@ -483,12 +600,21 @@ async def test_migration_downgrade_to_base(migration_engine: AsyncEngine):
             "knowledge_documents",
             "knowledge_document_versions",
             "document_chunks",
+            "platform_operator_identities",
+            "platform_operator_grants",
+            "platform_operator_audit_events",
+            "knowledge_archive_purge_approvals",
             "knowledge_document_upload_operations",
             "knowledge_document_upload_archive_batches",
             "knowledge_document_upload_archive_items",
             "knowledge_document_upload_archive_events",
         }
         assert phase6_tables.isdisjoint(tables)
+
+        audit_triggers = await get_platform_operator_audit_triggers(conn)
+
+        assert not (EXPECTED_PLATFORM_OPERATOR_AUDIT_TRIGGERS & audit_triggers)
+        assert not await platform_operator_audit_function_exists(conn)
 
 
 @pytest.mark.asyncio
@@ -521,7 +647,21 @@ async def test_migration_upgrade_from_base_to_head(migration_engine: AsyncEngine
 
         # Verify all constraints exist (PK, FK, unique, check constraints)
         constraints = await get_public_constraints(conn)
-        assert EXPECTED_CONSTRAINTS.issubset(constraints)
+        missing_constraints = EXPECTED_CONSTRAINTS - constraints
+
+        if missing_constraints:
+            actual_platform_constraints = await get_platform_operator_constraints(conn)
+
+            pytest.fail(
+                "Missing expected constraints:\n"
+                + "\n".join(sorted(missing_constraints))
+                + "\n\nActual constraints on new authorization tables:\n"
+                + "\n".join(actual_platform_constraints)
+            )
+        audit_triggers = await get_platform_operator_audit_triggers(conn)
+
+        assert EXPECTED_PLATFORM_OPERATOR_AUDIT_TRIGGERS.issubset(audit_triggers)
+        assert await platform_operator_audit_function_exists(conn)
 
 
 @pytest.mark.asyncio
@@ -696,9 +836,6 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
         assert EXPECTED_TABLES.difference({"alembic_version"}).isdisjoint(
             tables_at_base
         )
-        assert EXPECTED_TABLES.difference({"alembic_version"}).isdisjoint(
-            tables_at_base
-        )
 
     # Step 3: Full upgrade back to head
     await run_alembic_command(migration_engine, "upgrade", "head")
@@ -715,7 +852,21 @@ async def test_migration_full_lifecycle(migration_engine: AsyncEngine):
         assert EXPECTED_INDEXES.issubset(final_indexes)
 
         final_constraints = await get_public_constraints(conn)
-        assert EXPECTED_CONSTRAINTS.issubset(final_constraints)
+        missing_constraints = EXPECTED_CONSTRAINTS - final_constraints
+
+        if missing_constraints:
+            actual_platform_constraints = await get_platform_operator_constraints(conn)
+
+            pytest.fail(
+                "Missing expected constraints:\n"
+                + "\n".join(sorted(missing_constraints))
+                + "\n\nActual constraints on new authorization tables:\n"
+                + "\n".join(actual_platform_constraints)
+            )
+        audit_triggers = await get_platform_operator_audit_triggers(conn)
+
+        assert EXPECTED_PLATFORM_OPERATOR_AUDIT_TRIGGERS.issubset(audit_triggers)
+        assert await platform_operator_audit_function_exists(conn)
 
         # Verify newly restored schema is fully writable and operational
         insert_res = await conn.execute(
@@ -994,3 +1145,140 @@ async def test_migration_upgrade_downgrade_and_manual_review_guard_on_test_db(
         finally:
             # Roll back test data and transactional schema changes.
             await trans.rollback()
+
+
+@pytest.mark.asyncio
+async def test_platform_operator_audit_events_are_append_only(
+    migration_engine: AsyncEngine,
+) -> None:
+    """Verify PostgreSQL rejects UPDATE, DELETE, and TRUNCATE on audit events."""
+
+    await run_alembic_command(
+        migration_engine,
+        "upgrade",
+        EXPECTED_HEAD_REVISION,
+    )
+
+    actor_user_id = uuid4()
+    audit_event_id = uuid4()
+    test_email = f"audit-trigger-{uuid4().hex}@example.com"
+
+    async with migration_engine.connect() as conn:
+        transaction = await conn.begin()
+
+        try:
+            await assert_migration_database(conn)
+
+            # Create a temporary actor user for the audit event.
+            await conn.execute(
+                text("""
+                    INSERT INTO users (
+                        id,
+                        email,
+                        full_name,
+                        hashed_password,
+                        is_active,
+                        is_verified
+                    )
+                    VALUES (
+                        :id,
+                        :email,
+                        :full_name,
+                        :hashed_password,
+                        TRUE,
+                        TRUE
+                    );
+                """),
+                {
+                    "id": actor_user_id,
+                    "email": test_email,
+                    "full_name": "Audit Trigger Test User",
+                    "hashed_password": (
+                        "$argon2id$v=19$m=65536,t=3,p=1$"
+                        "unusable_password_hash_placeholder"
+                    ),
+                },
+            )
+
+            # INSERT must be allowed.
+            await conn.execute(
+                text("""
+                    INSERT INTO platform_operator_audit_events (
+                        id,
+                        actor_user_id,
+                        event_type,
+                        details
+                    )
+                    VALUES (
+                        :id,
+                        :actor_user_id,
+                        'identity_linked',
+                        CAST(:details AS jsonb)
+                    );
+                """),
+                {
+                    "id": audit_event_id,
+                    "actor_user_id": actor_user_id,
+                    "details": '{"purpose": "append-only-test"}',
+                },
+            )
+
+            # Each failed operation is isolated inside a savepoint.
+            async def assert_mutation_rejected(
+                statement: str,
+                params: dict[str, object] | None = None,
+            ) -> None:
+                with pytest.raises(DBAPIError) as exc_info:
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(statement),
+                            params or {},
+                        )
+
+                assert "platform_operator_audit_events is append-only" in str(
+                    exc_info.value.orig
+                )
+
+            # UPDATE must be rejected.
+            await assert_mutation_rejected(
+                """
+                UPDATE platform_operator_audit_events
+                SET details = '{"tampered": true}'::jsonb
+                WHERE id = :event_id;
+                """,
+                {"event_id": audit_event_id},
+            )
+
+            # DELETE must be rejected.
+            await assert_mutation_rejected(
+                """
+                DELETE FROM platform_operator_audit_events
+                WHERE id = :event_id;
+                """,
+                {"event_id": audit_event_id},
+            )
+
+            # TRUNCATE must be rejected.
+            await assert_mutation_rejected(
+                "TRUNCATE TABLE platform_operator_audit_events;"
+            )
+
+            # Verify the original audit record remains unchanged.
+            result = await conn.execute(
+                text("""
+                    SELECT actor_user_id, event_type, details
+                    FROM platform_operator_audit_events
+                    WHERE id = :event_id;
+                """),
+                {"event_id": audit_event_id},
+            )
+
+            event = result.mappings().one()
+
+            assert event["actor_user_id"] == actor_user_id
+            assert event["event_type"] == "identity_linked"
+            assert event["details"] == {"purpose": "append-only-test"}
+
+        finally:
+            # Roll back both the temporary user and audit event.
+            await transaction.rollback()
