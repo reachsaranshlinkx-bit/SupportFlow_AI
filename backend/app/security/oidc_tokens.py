@@ -7,10 +7,16 @@ Cryptographic verification is implemented separately.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import jwt
 
-from app.security.oidc import OIDCError
+from app.security.oidc import (
+    OIDCConfigurationError,
+    OIDCError,
+    OIDCJWKSManager,
+    OIDCProviderMetadata,
+)
 
 MAX_PLATFORM_JWT_SIZE_BYTES = 32 * 1024
 
@@ -95,3 +101,73 @@ def parse_unverified_jwt_header(
         kid=kid,
         algorithm=algorithm,
     )
+
+
+class PlatformAccessTokenVerifier:
+    """Verify platform operator JWT signatures using trusted OIDC keys.
+
+    This stage verifies cryptographic signatures only. Claims such as
+    issuer, audience, expiration and not-before are validated separately.
+    """
+
+    def __init__(
+        self,
+        settings: Any,
+        jwks_manager: OIDCJWKSManager,
+        metadata: OIDCProviderMetadata,
+    ) -> None:
+        self._settings = settings
+        self._jwks_manager = jwks_manager
+        self._metadata = metadata
+
+    async def verify_signature(
+        self,
+        token: str,
+    ) -> dict[str, Any]:
+        """Verify the JWT signature and return its signed payload."""
+
+        if not self._settings.PLATFORM_OIDC_ENABLED:
+            raise OIDCConfigurationError("Platform OIDC is disabled.")
+
+        issuer = self._settings.PLATFORM_OIDC_ISSUER
+
+        if not issuer or self._metadata.issuer != issuer:
+            raise OIDCConfigurationError(
+                "JWT verifier metadata does not match configured issuer."
+            )
+
+        header = parse_unverified_jwt_header(
+            token,
+            allowed_algorithms=(self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS),
+        )
+
+        # The key must come from the trusted JWKS manager.
+        public_jwk = await self._jwks_manager.get_key(
+            self._metadata,
+            kid=header.kid,
+            algorithm=header.algorithm,
+        )
+
+        try:
+            payload = jwt.decode(
+                token,
+                key=public_jwk.key,
+                algorithms=[header.algorithm],
+                options={
+                    "verify_signature": True,
+                    "verify_exp": False,
+                    "verify_nbf": False,
+                    "verify_iat": False,
+                    "verify_aud": False,
+                    "verify_iss": False,
+                    "verify_sub": False,
+                    "verify_jti": False,
+                },
+            )
+        except (jwt.PyJWTError, TypeError, ValueError) as exc:
+            raise OIDCTokenError("Platform JWT signature verification failed.") from exc
+
+        if not isinstance(payload, dict):
+            raise OIDCTokenError("Platform JWT payload must be a JSON object.")
+
+        return payload

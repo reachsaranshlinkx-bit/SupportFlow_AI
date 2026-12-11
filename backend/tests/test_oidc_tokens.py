@@ -2,12 +2,23 @@
 
 import base64
 import json
+from unittest.mock import AsyncMock
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
+from app.core.config import Settings
+from app.security.oidc import (
+    OIDCConfigurationError,
+    OIDCJWKSManager,
+    OIDCProviderMetadata,
+)
 from app.security.oidc_tokens import (
     MAX_PLATFORM_JWT_SIZE_BYTES,
     OIDCTokenError,
+    PlatformAccessTokenVerifier,
     parse_unverified_jwt_header,
 )
 
@@ -191,3 +202,185 @@ def test_rejects_missing_algorithm() -> None:
             token,
             allowed_algorithms=("RS256",),
         )
+
+
+def make_rsa_signing_material():
+    """Generate an RSA signing key and its public PyJWK."""
+
+    private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+    )
+
+    public_jwk_data = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
+
+    public_jwk_data.update(
+        {
+            "kid": "operator-key-1",
+            "use": "sig",
+            "alg": "RS256",
+        }
+    )
+
+    public_jwk = jwt.PyJWK.from_dict(
+        public_jwk_data,
+        algorithm="RS256",
+    )
+
+    return private_key, public_jwk
+
+
+def make_verifier_settings(
+    **overrides: object,
+) -> Settings:
+    """Create settings for platform JWT verification tests."""
+
+    defaults: dict[str, object] = {
+        "PLATFORM_OIDC_ENABLED": True,
+        "PLATFORM_OIDC_ISSUER": "https://identity.example.com",
+        "PLATFORM_OIDC_AUDIENCE": "supportflow:platform-api",
+        "PLATFORM_OIDC_ALLOWED_ALGORITHMS": ("RS256",),
+    }
+
+    defaults.update(overrides)
+
+    return Settings(_env_file=None, **defaults)
+
+
+def make_signed_token(
+    private_key: rsa.RSAPrivateKey,
+) -> str:
+    """Create a test JWT signed with RS256."""
+
+    return jwt.encode(
+        {
+            "sub": "operator-123",
+            "test_claim": "signature-verified",
+        },
+        private_key,
+        algorithm="RS256",
+        headers={
+            "kid": "operator-key-1",
+            "typ": "JWT",
+        },
+    )
+
+
+async def test_verifier_accepts_valid_signature() -> None:
+    settings = make_verifier_settings()
+    private_key, public_jwk = make_rsa_signing_material()
+
+    manager = AsyncMock(spec=OIDCJWKSManager)
+    manager.get_key.return_value = public_jwk
+
+    metadata = OIDCProviderMetadata(
+        issuer=settings.PLATFORM_OIDC_ISSUER,
+        jwks_uri="https://identity.example.com/jwks",
+    )
+
+    verifier = PlatformAccessTokenVerifier(
+        settings,
+        manager,
+        metadata,
+    )
+
+    token = make_signed_token(private_key)
+
+    payload = await verifier.verify_signature(token)
+
+    assert payload["sub"] == "operator-123"
+    assert payload["test_claim"] == "signature-verified"
+
+    manager.get_key.assert_awaited_once_with(
+        metadata,
+        kid="operator-key-1",
+        algorithm="RS256",
+    )
+
+
+async def test_verifier_rejects_invalid_signature() -> None:
+    settings = make_verifier_settings()
+
+    _trusted_private_key, trusted_public_jwk = make_rsa_signing_material()
+
+    untrusted_private_key, _ = make_rsa_signing_material()
+
+    manager = AsyncMock(spec=OIDCJWKSManager)
+    manager.get_key.return_value = trusted_public_jwk
+
+    metadata = OIDCProviderMetadata(
+        issuer=settings.PLATFORM_OIDC_ISSUER,
+        jwks_uri="https://identity.example.com/jwks",
+    )
+
+    verifier = PlatformAccessTokenVerifier(
+        settings,
+        manager,
+        metadata,
+    )
+
+    token = make_signed_token(untrusted_private_key)
+
+    with pytest.raises(
+        OIDCTokenError,
+        match="signature verification failed",
+    ):
+        await verifier.verify_signature(token)
+
+    manager.get_key.assert_awaited_once()
+
+
+async def test_verifier_rejects_hmac_algorithm() -> None:
+    settings = make_verifier_settings()
+
+    manager = AsyncMock(spec=OIDCJWKSManager)
+
+    metadata = OIDCProviderMetadata(
+        issuer=settings.PLATFORM_OIDC_ISSUER,
+        jwks_uri="https://identity.example.com/jwks",
+    )
+
+    verifier = PlatformAccessTokenVerifier(
+        settings,
+        manager,
+        metadata,
+    )
+
+    token = jwt.encode(
+        {"sub": "operator-123"},
+        "test-secret-value-that-is-at-least-32-bytes-long",
+        algorithm="HS256",
+        headers={"kid": "operator-key-1"},
+    )
+
+    with pytest.raises(OIDCTokenError, match="unapproved"):
+        await verifier.verify_signature(token)
+
+    manager.get_key.assert_not_awaited()
+
+
+async def test_verifier_rejects_when_oidc_is_disabled() -> None:
+    settings = make_verifier_settings(
+        PLATFORM_OIDC_ENABLED=False,
+    )
+
+    manager = AsyncMock(spec=OIDCJWKSManager)
+
+    metadata = OIDCProviderMetadata(
+        issuer=settings.PLATFORM_OIDC_ISSUER,
+        jwks_uri="https://identity.example.com/jwks",
+    )
+
+    verifier = PlatformAccessTokenVerifier(
+        settings,
+        manager,
+        metadata,
+    )
+
+    with pytest.raises(
+        OIDCConfigurationError,
+        match="disabled",
+    ):
+        await verifier.verify_signature("any-token")
+
+    manager.get_key.assert_not_awaited()
