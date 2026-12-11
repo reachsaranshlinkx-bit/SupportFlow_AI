@@ -1,16 +1,19 @@
-"""Platform operator JWT access-token validation utilities.
+"""Platform operator JWT verification utilities.
 
-Header parsing in this module does not establish token authenticity.
-Cryptographic verification is implemented separately.
+Unverified header parsing does not establish token authenticity.
+Use PlatformAccessTokenVerifier for signature and claims validation.
 """
 
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
 import jwt
 
+from app.core.config import Settings
 from app.security.oidc import (
     OIDCConfigurationError,
     OIDCError,
@@ -103,16 +106,116 @@ def parse_unverified_jwt_header(
     )
 
 
-class PlatformAccessTokenVerifier:
-    """Verify platform operator JWT signatures using trusted OIDC keys.
+def _read_numeric_date(
+    payload: dict[str, Any],
+    claim_name: str,
+) -> float:
+    """Read a valid JWT NumericDate claim."""
 
-    This stage verifies cryptographic signatures only. Claims such as
-    issuer, audience, expiration and not-before are validated separately.
+    value = payload.get(claim_name)
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OIDCTokenError(f"Platform JWT requires a valid {claim_name} claim.")
+
+    try:
+        numeric_value = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise OIDCTokenError(
+            f"Platform JWT contains an invalid {claim_name} claim."
+        ) from exc
+
+    if not math.isfinite(numeric_value):
+        raise OIDCTokenError(f"Platform JWT contains an invalid {claim_name} claim.")
+
+    return numeric_value
+
+
+def _validate_standard_jwt_claims(
+    payload: dict[str, Any],
+    *,
+    expected_issuer: str,
+    expected_audience: str,
+    current_time: float,
+    clock_skew_seconds: int,
+) -> dict[str, Any]:
+    """Validate standard claims after successful signature verification."""
+
+    if not expected_issuer:
+        raise OIDCConfigurationError("Platform OIDC issuer is not configured.")
+
+    if not expected_audience:
+        raise OIDCConfigurationError("Platform OIDC audience is not configured.")
+
+    if (
+        isinstance(clock_skew_seconds, bool)
+        or not isinstance(clock_skew_seconds, int)
+        or clock_skew_seconds < 0
+    ):
+        raise OIDCConfigurationError(
+            "Platform OIDC clock skew configuration is invalid."
+        )
+
+    if payload.get("iss") != expected_issuer:
+        raise OIDCTokenError(
+            "Platform JWT issuer does not match the configured issuer."
+        )
+
+    subject = payload.get("sub")
+
+    if not isinstance(subject, str) or not subject.strip():
+        raise OIDCTokenError("Platform JWT requires a valid subject.")
+
+    audience = payload.get("aud")
+
+    if isinstance(audience, str):
+        audiences = (audience,)
+    elif (
+        isinstance(audience, list)
+        and audience
+        and all(isinstance(item, str) and item for item in audience)
+    ):
+        audiences = tuple(audience)
+    else:
+        raise OIDCTokenError("Platform JWT contains an invalid audience.")
+
+    if expected_audience not in audiences:
+        raise OIDCTokenError(
+            "Platform JWT audience does not match the configured audience."
+        )
+
+    expiration = _read_numeric_date(payload, "exp")
+    issued_at = _read_numeric_date(payload, "iat")
+
+    not_before = None
+
+    if "nbf" in payload:
+        not_before = _read_numeric_date(payload, "nbf")
+
+    leeway = float(clock_skew_seconds)
+
+    if current_time >= expiration + leeway:
+        raise OIDCTokenError("Platform JWT has expired.")
+
+    if issued_at > current_time + leeway:
+        raise OIDCTokenError("Platform JWT issued-at time is in the future.")
+
+    if not_before is not None and current_time + leeway < not_before:
+        raise OIDCTokenError("Platform JWT is not yet valid.")
+
+    return payload
+
+
+class PlatformAccessTokenVerifier:
+    """Verify platform operator JWT signatures and standard claims.
+
+    verify_signature() checks the signature only.
+    verify_standard_claims() checks the signature and standard claims.
+    Access-token profile validation is a separate requirement.
     """
 
     def __init__(
         self,
-        settings: Any,
+        settings: Settings,
         jwks_manager: OIDCJWKSManager,
         metadata: OIDCProviderMetadata,
     ) -> None:
@@ -171,3 +274,34 @@ class PlatformAccessTokenVerifier:
             raise OIDCTokenError("Platform JWT payload must be a JSON object.")
 
         return payload
+
+    async def verify_standard_claims(
+        self,
+        token: str,
+    ) -> dict[str, Any]:
+        """Verify the signature and validate standard JWT claims."""
+
+        # This returns a payload only after signature verification.
+        payload = await self.verify_signature(token)
+
+        issuer = self._settings.PLATFORM_OIDC_ISSUER
+        audience = self._settings.PLATFORM_OIDC_AUDIENCE
+
+        if not issuer:
+            raise OIDCConfigurationError("Platform OIDC issuer is not configured.")
+
+        if not audience:
+            raise OIDCConfigurationError("Platform OIDC audience is not configured.")
+
+        return _validate_standard_jwt_claims(
+            payload,
+            expected_issuer=issuer,
+            expected_audience=audience,
+            current_time=_unix_time(),
+            clock_skew_seconds=(self._settings.PLATFORM_OIDC_CLOCK_SKEW_SECONDS),
+        )
+
+
+def _unix_time() -> float:
+    """Return the current Unix timestamp."""
+    return time.time()
