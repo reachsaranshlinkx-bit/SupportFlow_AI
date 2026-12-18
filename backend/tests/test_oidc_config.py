@@ -182,6 +182,7 @@ def test_platform_oidc_rejects_duplicate_normalized_jwks_origins() -> None:
             ),
         )
 
+
 @pytest.fixture(autouse=True)
 def clear_platform_oidc_environment(
     monkeypatch: pytest.MonkeyPatch,
