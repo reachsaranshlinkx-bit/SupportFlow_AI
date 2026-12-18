@@ -560,6 +560,7 @@ async def test_execute_bootstrap_rejects_declined_identity_link(
     service.assert_not_awaited()
     dispose.assert_awaited_once()
 
+
 @pytest.mark.asyncio
 async def test_execute_bootstrap_dry_run_never_provisions(
     monkeypatch,
@@ -602,6 +603,7 @@ async def test_execute_bootstrap_dry_run_never_provisions(
     assert "fake-test-access-token" not in output.out
     assert "fake-test-id-token" not in output.out
 
+
 def test_cli_passes_dry_run_flag(
     monkeypatch,
     capsys,
@@ -637,6 +639,7 @@ def test_cli_passes_dry_run_flag(
 
     assert "No operator was provisioned" in output.out
 
+
 def test_non_ascii_incorrect_bootstrap_secret_is_rejected(
     monkeypatch,
     capsys,
@@ -669,6 +672,7 @@ def test_non_ascii_incorrect_bootstrap_secret_is_rejected(
     output = capsys.readouterr()
 
     assert "authorization failed" in output.err
+
 
 def test_cli_accepts_bootstrap_secret_from_stdin(
     monkeypatch,
@@ -703,9 +707,7 @@ def test_cli_accepts_bootstrap_secret_from_stdin(
         execute,
     )
 
-    result = cli.main(
-        _arguments() + ["--dry-run", "--secret-stdin"]
-    )
+    result = cli.main(_arguments() + ["--dry-run", "--secret-stdin"])
 
     assert result == 0
     execute.assert_awaited_once()

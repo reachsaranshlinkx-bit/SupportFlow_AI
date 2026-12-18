@@ -85,6 +85,7 @@ def _build_cli_oidc_settings() -> Settings:
             "The isolated CLI OIDC configuration is invalid."
         ) from exc
 
+
 async def _execute_bootstrap(
     *,
     user_id: UUID,
@@ -292,9 +293,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
         else:
-            supplied_secret = getpass.getpass(
-                "Bootstrap authorization secret: "
-            )
+            supplied_secret = getpass.getpass("Bootstrap authorization secret: ")
 
         expected_secret = configured_secret.get_secret_value()
 
@@ -321,9 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if result is None:
-            raise BootstrapCLIError(
-                "Bootstrap returned no provisioning result."
-            )
+            raise BootstrapCLIError("Bootstrap returned no provisioning result.")
 
         identity_id, grant_id = result
 

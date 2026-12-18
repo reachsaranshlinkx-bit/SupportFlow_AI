@@ -1,4 +1,3 @@
-
 """Static regression tests for runtime database permission provisioning."""
 
 from __future__ import annotations
@@ -31,8 +30,7 @@ def test_protected_tables_are_excluded_from_blanket_crud_grants(
     """Migration history and audit events must not receive blanket CRUD grants."""
     assert (
         "and c.relname not in "
-        "( 'alembic_version', 'platform_operator_audit_events' )"
-        in provisioning_sql
+        "( 'alembic_version', 'platform_operator_audit_events' )" in provisioning_sql
     )
 
 
@@ -42,13 +40,11 @@ def test_audit_table_receives_only_select_and_insert(
     """The audit table must have explicit restrictive permissions."""
     assert (
         "revoke all privileges on table "
-        "public.platform_operator_audit_events from supportflow_app"
-        in provisioning_sql
+        "public.platform_operator_audit_events from supportflow_app" in provisioning_sql
     )
     assert (
         "grant select, insert on table "
-        "public.platform_operator_audit_events to supportflow_app"
-        in provisioning_sql
+        "public.platform_operator_audit_events to supportflow_app" in provisioning_sql
     )
 
 
@@ -56,8 +52,7 @@ def test_alembic_table_privileges_are_revoked(provisioning_sql: str) -> None:
     """The runtime role must not access migration history."""
     assert (
         "revoke all privileges on table public.alembic_version "
-        "from supportflow_app"
-        in provisioning_sql
+        "from supportflow_app" in provisioning_sql
     )
 
 
