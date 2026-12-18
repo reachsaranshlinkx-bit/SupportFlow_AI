@@ -181,3 +181,20 @@ def test_platform_oidc_rejects_duplicate_normalized_jwks_origins() -> None:
                 "https://keys.example.net:443",
             ),
         )
+
+@pytest.fixture(autouse=True)
+def clear_platform_oidc_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep OIDC configuration tests independent of host environment."""
+    for name in (
+        "PLATFORM_OIDC_ENABLED",
+        "PLATFORM_OIDC_ISSUER",
+        "PLATFORM_OIDC_AUDIENCE",
+        "PLATFORM_OIDC_ALLOWED_JWKS_ORIGINS",
+        "PLATFORM_OIDC_ALLOWED_ALGORITHMS",
+        "PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS",
+        "PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS",
+        "PLATFORM_OIDC_CLOCK_SKEW_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
