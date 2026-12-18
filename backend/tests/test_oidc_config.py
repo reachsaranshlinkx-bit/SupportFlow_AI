@@ -24,6 +24,7 @@ def test_platform_oidc_accepts_valid_configuration() -> None:
         PLATFORM_OIDC_ENABLED=True,
         PLATFORM_OIDC_ISSUER="https://identity.example.com",
         PLATFORM_OIDC_AUDIENCE="supportflow:platform-api",
+        PLATFORM_OIDC_CLIENT_ID="test-supportflow-client-id",
     )
 
     assert settings.PLATFORM_OIDC_ENABLED is True
@@ -77,6 +78,7 @@ def test_platform_oidc_accepts_issuer_with_path() -> None:
         PLATFORM_OIDC_ENABLED=True,
         PLATFORM_OIDC_ISSUER=issuer,
         PLATFORM_OIDC_AUDIENCE="supportflow:platform-api",
+        PLATFORM_OIDC_CLIENT_ID="test-supportflow-client-id",
     )
 
     assert settings.PLATFORM_OIDC_ISSUER == issuer

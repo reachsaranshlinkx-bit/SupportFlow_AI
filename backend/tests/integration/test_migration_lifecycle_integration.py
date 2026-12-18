@@ -20,7 +20,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "bbdce7e96984"
+EXPECTED_HEAD_REVISION: Final[str] = "2716fb578ab5"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 UPLOAD_OPERATION_PREVIOUS_REVISION: Final[str] = "0bf299112fa2"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"

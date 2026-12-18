@@ -7,12 +7,12 @@ and anti-IDOR/RBAC audit trails across Authentication and Workspace endpoints.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import logging
+import uuid
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
-import uuid
 
 import pytest
 from fastapi import HTTPException, Request, Response, status
@@ -28,26 +28,23 @@ from app.api.auth import (
     register,
     register_ip_limiter,
 )
-from app.api.deps import WorkspaceContext, require_workspace_permission
+from app.api.deps import WorkspaceContext
 from app.api.workspaces import (
     invite_workspace_member,
-    remove_workspace_member,
     update_member_role,
     workspace_invite_limiter,
 )
 from app.core.audit import AuditEventType, AuditOutcome
-from app.core.permissions import WorkspacePermission
 from app.core.rate_limit import (
+    RateLimiter,
     RateLimitExceededException,
     RateLimitPolicy,
     RateLimitResult,
-    RateLimiter,
     hash_account_identifier,
 )
 from app.core.security import get_password_hash
 from app.core.token import TokenReplayError
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
-from app.models.token import RefreshToken
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.schemas.auth import (
@@ -112,7 +109,7 @@ def sample_user() -> User:
         hashed_password=get_password_hash("ValidPass123!"),
         is_active=True,
         is_verified=True,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
 
@@ -123,7 +120,7 @@ def sample_workspace(sample_user: User) -> tuple[Workspace, WorkspaceMembership]
         id=uuid.uuid4(),
         name="Test Tenant",
         slug="test-tenant",
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     mem = WorkspaceMembership(
         id=uuid.uuid4(),
@@ -131,7 +128,7 @@ def sample_workspace(sample_user: User) -> tuple[Workspace, WorkspaceMembership]
         user_id=sample_user.id,
         role=WorkspaceRole.OWNER,
         status=MembershipStatus.ACTIVE,
-        joined_at=datetime.now(timezone.utc),
+        joined_at=datetime.now(UTC),
     )
     mem.user = sample_user
     mem.workspace = ws
@@ -162,7 +159,7 @@ class TestRegistrationEndpointSecurity:
             limit=5,
             remaining=0,
             retry_after=45,
-            reset=int(datetime.now(timezone.utc).timestamp()) + 45,
+            reset=int(datetime.now(UTC).timestamp()) + 45,
         )
 
         with patch.object(register_ip_limiter, "check_ip", return_value=throttled_result):
@@ -269,7 +266,7 @@ class TestLoginEndpointSecurity:
             limit=10,
             remaining=0,
             retry_after=30,
-            reset=int(datetime.now(timezone.utc).timestamp()) + 30,
+            reset=int(datetime.now(UTC).timestamp()) + 30,
         )
 
         with patch.object(login_ip_limiter, "check_ip", return_value=ip_throttled):
@@ -424,7 +421,7 @@ class TestLoginEndpointSecurity:
             limit=5,
             remaining=0,
             retry_after=600,
-            reset=int(datetime.now(timezone.utc).timestamp()) + 600,
+            reset=int(datetime.now(UTC).timestamp()) + 600,
         )
 
         with (
@@ -480,7 +477,7 @@ class TestRefreshAndLogoutSecurity:
             limit=30,
             remaining=0,
             retry_after=60,
-            reset=int(datetime.now(timezone.utc).timestamp()) + 60,
+            reset=int(datetime.now(UTC).timestamp()) + 60,
         )
 
         with patch.object(refresh_ip_limiter, "check_ip", return_value=ip_throttled):
@@ -602,7 +599,7 @@ class TestWorkspaceEndpointSecurity:
             limit=20,
             remaining=0,
             retry_after=40,
-            reset=int(datetime.now(timezone.utc).timestamp()) + 40,
+            reset=int(datetime.now(UTC).timestamp()) + 40,
         )
 
         with patch.object(workspace_invite_limiter, "check_ip", return_value=throttled):

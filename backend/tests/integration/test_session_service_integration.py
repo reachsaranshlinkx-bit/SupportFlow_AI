@@ -5,8 +5,8 @@ replay attack detection, family revocation, and active session management.
 """
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import delete, select, update
@@ -79,7 +79,7 @@ async def test_create_token_session_success(db_session: AsyncSession):
     assert record.is_revoked is False
     assert record.user_agent == "Mozilla/5.0 TestBrowser"
     assert record.ip_address == "192.168.1.50"
-    assert record.expires_at > datetime.now(timezone.utc)
+    assert record.expires_at > datetime.now(UTC)
     # Ensure raw token was never stored in database
     assert record.token_hash != pair.refresh_token
 
@@ -185,7 +185,7 @@ async def test_rotate_expired_refresh_token_rejected(db_session: AsyncSession):
     token_hash = hash_refresh_token(pair.refresh_token)
 
     # Manually backdate the expiration timestamp to the past
-    past_time = datetime.now(timezone.utc) - timedelta(days=2)
+    past_time = datetime.now(UTC) - timedelta(days=2)
     await db_session.execute(
         update(RefreshToken)
         .where(RefreshToken.token_hash == token_hash)
@@ -307,7 +307,7 @@ async def test_list_active_sessions_filtering(db_session: AsyncSession):
 
     # Session 3: Expired
     s3 = await create_token_session(db_session, user_id=user.id, user_agent="ExpiredAgent")
-    past = datetime.now(timezone.utc) - timedelta(days=1)
+    past = datetime.now(UTC) - timedelta(days=1)
     await db_session.execute(
         update(RefreshToken)
         .where(RefreshToken.token_hash == hash_refresh_token(s3.refresh_token))
@@ -338,7 +338,7 @@ async def test_cleanup_expired_tokens(db_session: AsyncSession):
 
     # Expired session (should be purged)
     s_exp = await create_token_session(db_session, user_id=user.id)
-    past = datetime.now(timezone.utc) - timedelta(days=1)
+    past = datetime.now(UTC) - timedelta(days=1)
     await db_session.execute(
         update(RefreshToken)
         .where(RefreshToken.token_hash == hash_refresh_token(s_exp.refresh_token))

@@ -52,10 +52,17 @@ def audit_capture() -> AsyncGenerator[InMemoryAuditLogHandler, None]:
     """Capture all records emitted by supportflow.audit logger."""
     handler = InMemoryAuditLogHandler()
     logger = logging.getLogger("supportflow.audit")
+    previous_level = logger.level
+
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
-    yield handler
-    logger.removeHandler(handler)
+
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+        handler.close()
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -81,6 +88,12 @@ async def cleanup_database_tables(
                     SELECT 1
                     FROM knowledge_document_upload_archive_events AS e
                     WHERE e.actor_user_id = u.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM platform_operator_audit_events AS e
+                    WHERE e.actor_user_id = u.id
+                    OR e.target_user_id = u.id
                 );
                 """
             )
@@ -100,6 +113,12 @@ async def cleanup_database_tables(
                     SELECT 1
                     FROM knowledge_document_upload_archive_events AS e
                     WHERE e.actor_user_id = u.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM platform_operator_audit_events AS e
+                    WHERE e.actor_user_id = u.id
+                    OR e.target_user_id = u.id
                 );
                 """
             )
@@ -213,8 +232,6 @@ async def test_registration_rate_limiting_and_audit(
     assert int(resp_blocked.headers["Retry-After"]) >= 1
 
     # Verify RATE_LIMIT_EXCEEDED audit record
-    print("DEBUG RAW:", audit_capture.raw_messages)
-    print("DEBUG RECORDS:", audit_capture.records)
     rl_records = [
         r
         for r in audit_capture.records

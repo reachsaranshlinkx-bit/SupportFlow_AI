@@ -20,6 +20,7 @@ from app.security.oidc_tokens import (
     MAX_PLATFORM_JWT_SIZE_BYTES,
     OIDCTokenError,
     PlatformAccessTokenVerifier,
+    PlatformIDTokenVerifier,
     parse_unverified_jwt_header,
 )
 
@@ -240,6 +241,7 @@ def make_verifier_settings(
         "PLATFORM_OIDC_ENABLED": True,
         "PLATFORM_OIDC_ISSUER": "https://identity.example.com",
         "PLATFORM_OIDC_AUDIENCE": "supportflow:platform-api",
+        "PLATFORM_OIDC_CLIENT_ID": "test-supportflow-client-id",
         "PLATFORM_OIDC_ALLOWED_ALGORITHMS": ("RS256",),
     }
 
@@ -288,11 +290,35 @@ def make_standard_claims(
     return claims
 
 
+def make_access_token_claims(
+    **overrides: object,
+) -> dict[str, object]:
+    """Create valid SupportFlow RFC 9068 access-token claims."""
+
+    now = int(time.time())
+
+    claims: dict[str, object] = {
+        "iss": "https://identity.example.com",
+        "sub": "operator-123",
+        "aud": "supportflow:platform-api",
+        "iat": now,
+        "exp": now + 300,
+        "client_id": "test-supportflow-client-id",
+        "jti": "test-token-id-123",
+        "scope": "openid profile email platform:access",
+    }
+
+    claims.update(overrides)
+    return claims
+
+
 def make_claims_token(
     private_key: rsa.RSAPrivateKey,
     claims: dict[str, object] | None = None,
+    *,
+    token_type: str | None = "JWT",
 ) -> str:
-    """Create a signed test token with standard claims."""
+    """Create a signed test token with configurable JWT type."""
 
     now = int(time.time())
 
@@ -306,14 +332,18 @@ def make_claims_token(
 
     payload = default_claims if claims is None else claims
 
+    headers: dict[str, str] = {
+        "kid": "operator-key-1",
+    }
+
+    if token_type is not None:
+        headers["typ"] = token_type
+
     return jwt.encode(
         payload,
         private_key,
         algorithm="RS256",
-        headers={
-            "kid": "operator-key-1",
-            "typ": "JWT",
-        },
+        headers=headers,
     )
 
 
@@ -726,3 +756,209 @@ async def test_verifier_rejects_expiration_at_clock_skew_boundary(
 
     with pytest.raises(OIDCTokenError, match="expired"):
         await verifier.verify_standard_claims(token)
+
+
+@pytest.mark.parametrize(
+    "token_type",
+    ["at+jwt", "application/at+jwt"],
+)
+async def test_verifier_accepts_rfc9068_access_token(
+    token_type: str,
+) -> None:
+    verifier, _, private_key = make_claims_verifier()
+
+    token = make_claims_token(
+        private_key,
+        make_access_token_claims(),
+        token_type=token_type,
+    )
+
+    payload = await verifier.verify_access_token_profile(token)
+
+    assert payload["sub"] == "operator-123"
+    assert payload["client_id"] == "test-supportflow-client-id"
+    assert "platform:access" in payload["scope"].split()
+
+
+@pytest.mark.parametrize(
+    "token_type",
+    [None, "JWT", "application/jwt", "invalid"],
+)
+async def test_verifier_rejects_invalid_access_token_type(
+    token_type: str | None,
+) -> None:
+    verifier, _, private_key = make_claims_verifier()
+
+    token = make_claims_token(
+        private_key,
+        make_access_token_claims(),
+        token_type=token_type,
+    )
+
+    with pytest.raises(OIDCTokenError, match="typ"):
+        await verifier.verify_access_token_profile(token)
+
+
+@pytest.mark.parametrize(
+    ("claim_name", "invalid_value"),
+    [
+        ("client_id", None),
+        ("client_id", ""),
+        ("client_id", "another-client"),
+        ("jti", None),
+        ("jti", ""),
+        ("scope", None),
+        ("scope", 123),
+        ("scope", "openid profile email"),
+    ],
+)
+async def test_verifier_rejects_invalid_access_token_claims(
+    claim_name: str,
+    invalid_value: object,
+) -> None:
+    verifier, _, private_key = make_claims_verifier()
+
+    claims = make_access_token_claims()
+
+    if invalid_value is None:
+        claims.pop(claim_name)
+    else:
+        claims[claim_name] = invalid_value
+
+    token = make_claims_token(
+        private_key,
+        claims,
+        token_type="at+jwt",
+    )
+
+    with pytest.raises(OIDCTokenError):
+        await verifier.verify_access_token_profile(token)
+
+
+def make_id_token_verifier():
+    """Create an ID token verifier with an isolated RSA test key."""
+
+    settings = make_verifier_settings()
+
+    private_key, public_jwk = make_rsa_signing_material()
+
+    manager = AsyncMock(spec=OIDCJWKSManager)
+    manager.get_key.return_value = public_jwk
+
+    metadata = OIDCProviderMetadata(
+        issuer=settings.PLATFORM_OIDC_ISSUER,
+        jwks_uri="https://identity.example.com/jwks",
+    )
+
+    verifier = PlatformIDTokenVerifier(
+        settings,
+        manager,
+        metadata,
+    )
+
+    return verifier, manager, private_key
+
+
+def make_id_token_claims(**overrides):
+    """Create a valid ID token claim set."""
+
+    now = int(time.time())
+
+    claims = {
+        "iss": "https://identity.example.com",
+        "sub": "auth0|operator-123",
+        "aud": "test-supportflow-client-id",
+        "iat": now,
+        "exp": now + 300,
+        "email": "operator@example.com",
+        "email_verified": True,
+    }
+
+    claims.update(overrides)
+
+    return claims
+
+
+@pytest.mark.asyncio
+async def test_id_token_verifier_accepts_verified_identity():
+    verifier, manager, private_key = make_id_token_verifier()
+
+    token = make_claims_token(
+        private_key,
+        make_id_token_claims(),
+    )
+
+    claims = await verifier.verify_id_token(token)
+
+    assert claims["sub"] == "auth0|operator-123"
+    assert claims["email"] == "operator@example.com"
+    assert claims["email_verified"] is True
+
+    manager.get_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_id_token_verifier_rejects_wrong_audience():
+    verifier, _, private_key = make_id_token_verifier()
+
+    token = make_claims_token(
+        private_key,
+        make_id_token_claims(
+            aud="wrong-native-client",
+        ),
+    )
+
+    with pytest.raises(OIDCTokenError, match="audience"):
+        await verifier.verify_id_token(token)
+
+
+@pytest.mark.asyncio
+async def test_id_token_verifier_rejects_unverified_email():
+    verifier, _, private_key = make_id_token_verifier()
+
+    token = make_claims_token(
+        private_key,
+        make_id_token_claims(
+            email_verified=False,
+        ),
+    )
+
+    with pytest.raises(OIDCTokenError, match="email must be verified"):
+        await verifier.verify_id_token(token)
+
+
+@pytest.mark.asyncio
+async def test_id_token_verifier_rejects_wrong_authorized_party():
+    verifier, _, private_key = make_id_token_verifier()
+
+    token = make_claims_token(
+        private_key,
+        make_id_token_claims(
+            aud=[
+                "test-supportflow-client-id",
+                "another-client",
+            ],
+            azp="another-client",
+        ),
+    )
+
+    with pytest.raises(OIDCTokenError, match="authorized party"):
+        await verifier.verify_id_token(token)
+
+
+@pytest.mark.asyncio
+async def test_id_token_verifier_rejects_access_token_type():
+    verifier, _, private_key = make_id_token_verifier()
+
+    token = jwt.encode(
+        make_id_token_claims(),
+        private_key,
+        algorithm="RS256",
+        headers={
+            "kid": "operator-key-1",
+            "typ": "at+jwt",
+        },
+    )
+
+    with pytest.raises(OIDCTokenError, match="access token"):
+        await verifier.verify_id_token(token)

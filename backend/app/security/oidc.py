@@ -617,6 +617,24 @@ class OIDCJWKSManager:
 
             self._store_keys(identity, keys)
 
+    async def warm_cache(
+        self,
+        metadata: OIDCProviderMetadata,
+    ) -> None:
+        """Fetch and validate signing keys during application startup."""
+
+        jwks_uri = self._validated_jwks_uri(metadata)
+
+        identity = self._get_cache_identity(
+            metadata,
+            jwks_uri,
+        )
+
+        await self._refresh_if_stale(
+            metadata,
+            identity,
+        )
+
     async def get_key(
         self,
         metadata: OIDCProviderMetadata,

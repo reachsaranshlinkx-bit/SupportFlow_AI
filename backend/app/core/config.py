@@ -4,7 +4,12 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from pydantic import ValidationInfo, field_validator, model_validator
+from pydantic import (
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 
@@ -119,6 +124,16 @@ class Settings(BaseSettings):
 
     PLATFORM_OIDC_ISSUER: str | None = None
     PLATFORM_OIDC_AUDIENCE: str | None = None
+    PLATFORM_OIDC_CLIENT_ID: str | None = None
+
+    # First Platform Operator Bootstrap
+
+    # Dedicated public Native application Client ID for CLI Device Authorization.
+    # The CLI uses this as its isolated PLATFORM_OIDC_CLIENT_ID.
+    PLATFORM_OPERATOR_BOOTSTRAP_CLIENT_ID: str | None = None
+
+    # Authorization secret for the one-time bootstrap CLI.
+    PLATFORM_OPERATOR_BOOTSTRAP_SECRET: SecretStr | None = None
 
     # Additional explicitly trusted HTTPS origins for provider JWKS endpoints.
     # The configured issuer origin is trusted automatically.
@@ -866,7 +881,17 @@ class Settings(BaseSettings):
                     "PLATFORM_OIDC_AUDIENCE must be explicitly configured "
                     "when PLATFORM_OIDC_ENABLED is true."
                 )
+            client_id = self.PLATFORM_OIDC_CLIENT_ID
 
+            if (
+                not isinstance(client_id, str)
+                or not client_id
+                or client_id != client_id.strip()
+            ):
+                raise ValueError(
+                    "PLATFORM_OIDC_CLIENT_ID is required "
+                    "when PLATFORM_OIDC_ENABLED is true."
+                )
         elif audience is not None and (
             not isinstance(audience, str)
             or not audience
@@ -876,7 +901,15 @@ class Settings(BaseSettings):
                 "PLATFORM_OIDC_AUDIENCE must be a non-empty value "
                 "without surrounding whitespace."
             )
-
+        elif self.PLATFORM_OIDC_CLIENT_ID is not None and (
+            not isinstance(self.PLATFORM_OIDC_CLIENT_ID, str)
+            or not self.PLATFORM_OIDC_CLIENT_ID
+            or self.PLATFORM_OIDC_CLIENT_ID != self.PLATFORM_OIDC_CLIENT_ID.strip()
+        ):
+            raise ValueError(
+                "PLATFORM_OIDC_CLIENT_ID must be a non-empty value "
+                "without surrounding whitespace."
+            )
         # Never permit an empty, duplicated, or unsafe algorithm allow-list.
         if (
             not algorithms
@@ -891,39 +924,32 @@ class Settings(BaseSettings):
                 "PLATFORM_OIDC_ALLOWED_ALGORITHMS must contain unique "
                 "supported asymmetric signing algorithms."
             )
-
         timeout = self.PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS
         if not 0 < timeout <= 30:
             raise ValueError(
                 "PLATFORM_OIDC_DISCOVERY_TIMEOUT_SECONDS must be greater than 0 and at most 30."
             )
-
         cache_ttl = self.PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS
         if not 1 <= cache_ttl <= 86400:
             raise ValueError(
                 "PLATFORM_OIDC_JWKS_CACHE_TTL_SECONDS must be between 1 and 86400."
             )
-
         clock_skew = self.PLATFORM_OIDC_CLOCK_SKEW_SECONDS
         if not 0 <= clock_skew <= 120:
             raise ValueError(
                 "PLATFORM_OIDC_CLOCK_SKEW_SECONDS must be between 0 and 120."
             )
-
         return self
 
     def get_database_url(self) -> URL:
         """Construct safe SQLAlchemy URL object for postgresql+asyncpg."""
         if self.is_production:
             self.validate_production_database_security()
-
         if self.DATABASE_URL:
             return self._normalize_database_url(self.DATABASE_URL)
-
         query_params: dict[str, str] = {}
         if self.POSTGRES_SSL_MODE and self.POSTGRES_SSL_MODE != "disable":
             query_params["ssl"] = self.POSTGRES_SSL_MODE
-
         return URL.create(
             drivername="postgresql+asyncpg",
             username=self.POSTGRES_USER,
@@ -954,7 +980,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "MIGRATION_DATABASE_URL must be explicitly configured for database migrations."
             )
-
         raw_url = self.MIGRATION_DATABASE_URL.strip()
         try:
             url = self._normalize_database_url(raw_url)
@@ -964,28 +989,22 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Failed to parse MIGRATION_DATABASE_URL as a valid SQLAlchemy database URL."
             ) from None
-
         if url.drivername != "postgresql+asyncpg":
             raise ValueError(
                 f"MIGRATION_DATABASE_URL must use a PostgreSQL driver, got '{url.drivername}'."
             )
-
         if not url.host or not url.host.strip():
             raise ValueError(
                 "MIGRATION_DATABASE_URL must include a non-empty database host."
             )
-
         if not url.database or not url.database.strip():
             raise ValueError("MIGRATION_DATABASE_URL must specify a target database.")
-
         if not url.username or not url.username.strip():
             raise ValueError("MIGRATION_DATABASE_URL must include a username.")
-
         if not url.password or not url.password.strip():
             raise ValueError(
                 "MIGRATION_DATABASE_URL must include a non-empty password."
             )
-
         if self.is_production:
             clean_db = url.database.strip().lower()
             if clean_db in DISALLOWED_PRODUCTION_DATABASES:
@@ -993,14 +1012,12 @@ class Settings(BaseSettings):
                     f"Production configuration error: Development/system database '{url.database}' "
                     "cannot be targeted in production. Explicitly configure a production database."
                 )
-
             clean_pass = url.password.strip().lower()
             if clean_pass in INSECURE_OR_PLACEHOLDER_PASSWORDS:
                 raise ValueError(
                     "Production configuration error: Insecure or placeholder password detected in "
                     "MIGRATION_DATABASE_URL. A secure production credential is required."
                 )
-
         return url
 
     @property
@@ -1028,7 +1045,6 @@ class Settings(BaseSettings):
     ) -> int:
         if isinstance(value, bool) or value <= 0:
             raise ValueError(f"{info.field_name} must be a positive integer.")
-
         if (
             info.field_name
             in {
@@ -1038,7 +1054,6 @@ class Settings(BaseSettings):
             and value > 500
         ):
             raise ValueError(f"{info.field_name} must not exceed 500.")
-
         return value
 
     @field_validator(
@@ -1053,6 +1068,31 @@ class Settings(BaseSettings):
     ) -> int | None:
         if value is not None and (isinstance(value, bool) or value <= 0):
             raise ValueError(f"{info.field_name} must be a positive integer.")
+
+        return value
+
+    @field_validator("PLATFORM_OPERATOR_BOOTSTRAP_SECRET")
+    @classmethod
+    def validate_platform_operator_bootstrap_secret(
+        cls,
+        value: SecretStr | None,
+    ) -> SecretStr | None:
+        """Require a strong, non-placeholder bootstrap authorization secret."""
+
+        if value is None:
+            return None
+
+        raw_secret = value.get_secret_value()
+
+        if (
+            len(raw_secret) < 32
+            or raw_secret != raw_secret.strip()
+            or raw_secret.lower() in INSECURE_OR_PLACEHOLDER_SECRETS
+        ):
+            raise ValueError(
+                "PLATFORM_OPERATOR_BOOTSTRAP_SECRET must contain "
+                "at least 32 characters and must not be a placeholder."
+            )
 
         return value
 

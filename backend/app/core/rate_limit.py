@@ -7,20 +7,20 @@ and RFC 6585 compliant HTTP 429 response handling.
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass
 import hashlib
 import hmac
 import ipaddress
 import logging
-from typing import Annotated, Any, Final
 import uuid
+from dataclasses import dataclass
+from typing import Annotated, Final
 
-from fastapi import Depends, HTTPException, Request, status
 import redis.asyncio as aioredis
+from fastapi import Depends, HTTPException, Request, status
 from redis.exceptions import RedisError
 
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
+from app.core.config import settings as default_settings
 from app.core.redis import get_redis_client, redis_manager
 
 logger = logging.getLogger("supportflow.rate_limit")
@@ -378,7 +378,7 @@ class RateLimiter:
                 retry_after=int(res[3]),
                 reset=int(res[4]),
             )
-        except (RedisError, OSError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, RedisError, OSError) as exc:
             if self.fail_open:
                 logger.warning(
                     "Redis rate limit check failed for namespace '%s' (limit=%d, window=%ds, error=%s); failing open.",
@@ -476,7 +476,7 @@ class RateLimiter:
         key = self.get_account_key(account_identifier)
         try:
             await client.delete(key)
-        except (RedisError, OSError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, RedisError, OSError) as exc:
             logger.warning(
                 "Failed to clear rate limit account counter for namespace '%s' (error=%s)",
                 self.namespace,
