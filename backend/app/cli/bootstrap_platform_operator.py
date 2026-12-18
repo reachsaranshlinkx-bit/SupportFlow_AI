@@ -307,11 +307,6 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-            print(
-                "Bootstrap authorization failed.",
-                file=sys.stderr,
-            )
-            return 1
 
         result = asyncio.run(
             _execute_bootstrap(
