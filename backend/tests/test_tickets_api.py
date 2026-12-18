@@ -12,6 +12,11 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import status
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.deps import WorkspaceContext, get_current_workspace_context
 from app.db.session import get_db_session
 from app.main import app
@@ -38,10 +43,6 @@ from app.services.ticket import (
     OrderNotFoundError,
     TicketNotFoundError,
 )
-from fastapi import status
-from fastapi.testclient import TestClient
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
 
 pytestmark = pytest.mark.unit
 

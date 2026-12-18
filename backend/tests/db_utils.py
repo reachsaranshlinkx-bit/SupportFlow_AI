@@ -7,6 +7,7 @@ strictly validated test databases and never fall back to development or system d
 import os
 from pathlib import Path
 from typing import Final
+
 import dotenv
 from sqlalchemy.engine import URL, make_url
 

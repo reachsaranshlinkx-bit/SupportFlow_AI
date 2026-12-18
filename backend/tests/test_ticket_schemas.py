@@ -14,6 +14,8 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from pydantic import ValidationError
+
 from app.models.ticket import (
     CommunicationChannel,
     MessageAuthorType,
@@ -40,7 +42,6 @@ from app.schemas.ticket import (
     TicketResponse,
     TicketUpdateRequest,
 )
-from pydantic import ValidationError
 
 pytestmark = pytest.mark.unit
 

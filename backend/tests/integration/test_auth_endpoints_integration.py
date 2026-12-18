@@ -80,6 +80,12 @@ async def cleanup_database_tables(
                     SELECT 1
                     FROM knowledge_document_upload_archive_events AS e
                     WHERE e.actor_user_id = u.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM platform_operator_audit_events AS e
+                    WHERE e.actor_user_id = u.id
+                    OR e.target_user_id = u.id
                 );
                 """
             )
@@ -99,6 +105,12 @@ async def cleanup_database_tables(
                     SELECT 1
                     FROM knowledge_document_upload_archive_events AS e
                     WHERE e.actor_user_id = u.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM platform_operator_audit_events AS e
+                    WHERE e.actor_user_id = u.id
+                    OR e.target_user_id = u.id
                 );
                 """
             )

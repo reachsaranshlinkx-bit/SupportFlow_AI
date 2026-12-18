@@ -239,6 +239,7 @@ def make_jwks_settings(**overrides: object) -> Settings:
         "PLATFORM_OIDC_ENABLED": True,
         "PLATFORM_OIDC_ISSUER": "https://identity.example.com",
         "PLATFORM_OIDC_AUDIENCE": "supportflow:platform-api",
+        "PLATFORM_OIDC_CLIENT_ID": "test-supportflow-client-id",
         "PLATFORM_OIDC_ALLOWED_ALGORITHMS": ("RS256",),
     }
 

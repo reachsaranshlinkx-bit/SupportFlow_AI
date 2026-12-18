@@ -2,13 +2,21 @@
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
+
 import pytest
 import pytest_asyncio
-from alembic import command
 from alembic.config import Config
+from redis.exceptions import RedisError
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
 
+from alembic import command
 from tests.db_utils import get_validated_test_database_url
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -110,6 +118,7 @@ async def isolate_and_cleanup_rate_limits() -> AsyncGenerator[None, None]:
     """
     import logging
     import uuid
+
     import redis.asyncio as aioredis
     from redis.asyncio.connection import ConnectionPool
 
@@ -146,6 +155,7 @@ async def isolate_and_cleanup_rate_limits() -> AsyncGenerator[None, None]:
         client = None
         try:
             from app.core.config import settings
+
             pool = ConnectionPool.from_url(
                 settings.REDIS_URL,
                 decode_responses=True,
@@ -158,7 +168,7 @@ async def isolate_and_cleanup_rate_limits() -> AsyncGenerator[None, None]:
                 keys_to_delete.append(key)
             if keys_to_delete:
                 await client.delete(*keys_to_delete)
-        except Exception as exc:
+        except (RedisError, OSError) as exc:
             # Report failure safely without logging key values or sensitive identifiers
             logging.getLogger("supportflow.test").warning(
                 "Redis rate limit cleanup failed for test prefix '%s': %s",
@@ -174,3 +184,185 @@ async def isolate_and_cleanup_rate_limits() -> AsyncGenerator[None, None]:
                 await client.aclose()
             if pool is not None:
                 await pool.disconnect()
+
+
+OPERATOR_BOOTSTRAP_TEST_DATABASE = "supportflow_operator_bootstrap_test"
+OPERATOR_BOOTSTRAP_TEST_USER = "supportflow_migrator"
+OPERATOR_BOOTSTRAP_EXPECTED_HEAD = "2716fb578ab5"
+
+async def _reset_operator_bootstrap_test_schema(
+    engine: AsyncEngine,
+) -> None:
+    """Reset public schema exclusively in the dedicated bootstrap test DB."""
+
+    async with engine.begin() as connection:
+        result = await connection.execute(
+            text(
+                """
+                SELECT
+                    current_database() AS database_name,
+                    current_user AS connected_user,
+                    (
+                        SELECT pg_get_userbyid(datdba)
+                        FROM pg_database
+                        WHERE datname = current_database()
+                    ) AS database_owner
+                """
+            )
+        )
+        info = result.mappings().one()
+
+        if info["database_name"] != OPERATOR_BOOTSTRAP_TEST_DATABASE:
+            raise RuntimeError("Refusing to reset an unexpected database.")
+
+        if info["connected_user"] != OPERATOR_BOOTSTRAP_TEST_USER:
+            raise RuntimeError("Refusing to reset with an unexpected database user.")
+
+        if info["database_owner"] != OPERATOR_BOOTSTRAP_TEST_USER:
+            raise RuntimeError("Refusing to reset a database with an unexpected owner.")
+
+        extensions = (
+            (
+                await connection.execute(
+                    text(
+                        """
+                    SELECT e.extname
+                    FROM pg_extension AS e
+                    JOIN pg_namespace AS n
+                        ON n.oid = e.extnamespace
+                    WHERE n.nspname = 'public'
+                    """
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        if extensions:
+            raise RuntimeError("Refusing to reset public schema containing extensions.")
+
+        # This operation is restricted to the dedicated test database.
+        await connection.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+
+        await connection.execute(
+            text("CREATE SCHEMA public AUTHORIZATION supportflow_migrator")
+        )
+
+        await connection.execute(text("GRANT USAGE ON SCHEMA public TO PUBLIC"))
+
+
+async def _upgrade_operator_bootstrap_test_schema(
+    engine: AsyncEngine,
+) -> None:
+    """Apply all Alembic migrations to the dedicated bootstrap test DB."""
+
+    async with engine.connect() as connection:
+        result = await connection.execute(
+            text("SELECT current_database(), current_user")
+        )
+        database_name, connected_user = result.one()
+
+        if database_name != OPERATOR_BOOTSTRAP_TEST_DATABASE:
+            raise RuntimeError("Unexpected database during migration.")
+
+        if connected_user != OPERATOR_BOOTSTRAP_TEST_USER:
+            raise RuntimeError("Unexpected user during migration.")
+
+        def upgrade_to_head(sync_connection) -> None:
+            config = Config(str(ALEMBIC_INI_PATH))
+            config.attributes["connection"] = sync_connection
+            command.upgrade(config, "head")
+
+        await connection.run_sync(upgrade_to_head)
+        await connection.commit()
+
+    async with engine.connect() as connection:
+        revisions = (
+            (await connection.execute(text("SELECT version_num FROM alembic_version")))
+            .scalars()
+            .all()
+        )
+
+        if revisions != [OPERATOR_BOOTSTRAP_EXPECTED_HEAD]:
+            raise RuntimeError(f"Unexpected migration revision: {revisions}")
+
+
+@pytest_asyncio.fixture(scope="function")
+async def operator_bootstrap_session_factory() -> AsyncGenerator[
+    async_sessionmaker[AsyncSession], None
+]:
+    """Provide independent sessions with safe dedicated-DB cleanup."""
+
+    database_url = get_validated_test_database_url(
+        "SUPPORTFLOW_OPERATOR_BOOTSTRAP_TEST_DATABASE_URL",
+        expected_db=OPERATOR_BOOTSTRAP_TEST_DATABASE,
+    )
+
+    engine = create_async_engine(
+        database_url,
+        poolclass=NullPool,
+        echo=False,
+    )
+
+    validated_database = False
+
+    try:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text(
+                    """
+                    SELECT
+                        current_database() AS database_name,
+                        current_user AS connected_user,
+                        pg_get_userbyid(d.datdba) AS database_owner,
+                        has_schema_privilege(
+                            current_user, 'public', 'USAGE'
+                        ) AS schema_usage,
+                        has_schema_privilege(
+                            current_user, 'public', 'CREATE'
+                        ) AS schema_create
+                    FROM pg_database AS d
+                    WHERE d.datname = current_database()
+                    """
+                )
+            )
+
+            info = result.mappings().one()
+
+        if info["database_name"] != OPERATOR_BOOTSTRAP_TEST_DATABASE:
+            raise RuntimeError("Incorrect bootstrap test database.")
+
+        if info["connected_user"] != OPERATOR_BOOTSTRAP_TEST_USER:
+            raise RuntimeError("Incorrect bootstrap database user.")
+
+        if info["database_owner"] != OPERATOR_BOOTSTRAP_TEST_USER:
+            raise RuntimeError("Incorrect bootstrap database owner.")
+
+        if not info["schema_usage"] or not info["schema_create"]:
+            raise RuntimeError("Insufficient public schema permissions.")
+
+        validated_database = True
+
+        # Start with a genuinely empty schema.
+        await _reset_operator_bootstrap_test_schema(engine)
+        await _upgrade_operator_bootstrap_test_schema(engine)
+
+        session_factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+
+        yield session_factory
+
+    finally:
+        try:
+            if validated_database:
+                # Remove committed test data without running destructive
+                # Alembic downgrades.
+                await _reset_operator_bootstrap_test_schema(engine)
+                await _upgrade_operator_bootstrap_test_schema(engine)
+        finally:
+            await engine.dispose()

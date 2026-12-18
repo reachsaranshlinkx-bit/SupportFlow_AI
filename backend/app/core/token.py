@@ -6,16 +6,17 @@ algorithm pinning, standard claims enforcement, and high-entropy refresh token h
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import secrets
-from typing import Any, Final
 import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
 
 import jwt
 
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
+from app.core.config import settings as default_settings
 
 logger = logging.getLogger("supportflow.token")
 
@@ -122,7 +123,7 @@ def create_access_token(
                     f"Cannot overwrite reserved JWT claim '{claim}' with extra_claims."
                 )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if expires_delta is not None:
         if expires_delta.total_seconds() <= 0:
             raise TokenInvalidError("expires_delta must be positive.")

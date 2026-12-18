@@ -29,6 +29,7 @@ class PlatformOperatorPermission(StrEnum):
     PURGE_PREVIEW = "knowledge_archive:purge_preview"
     PURGE_EXECUTE = "knowledge_archive:purge_execute"
     PURGE_APPROVE = "knowledge_archive:purge_approve"
+    OPERATORS_MANAGE = "platform:operators_manage"
 
 
 class PlatformOperatorAuditEventType(StrEnum):
@@ -182,7 +183,8 @@ class PlatformOperatorGrant(
             "permission IN "
             "('knowledge_archive:purge_preview', "
             "'knowledge_archive:purge_execute', "
-            "'knowledge_archive:purge_approve')",
+            "'knowledge_archive:purge_approve', "
+            "'platform:operators_manage')",
             name="permission_valid",
         ),
         CheckConstraint(

@@ -5,6 +5,7 @@ strict isolation between offline unit tests, integration tests, and migration te
 """
 
 from typing import Any
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 

@@ -5,21 +5,19 @@ from __future__ import annotations
 import asyncio
 import math
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
-from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
+from redis.exceptions import ConnectionError as RedisConnectionError
 
-from app.core.config import Settings
 from app.core.rate_limit import (
+    UNKNOWN_CLIENT_IDENTIFIER,
     RateLimiter,
     RateLimitExceededException,
     RateLimitPolicy,
     RateLimitResult,
     TrustedProxyResolver,
-    UNKNOWN_CLIENT_IDENTIFIER,
     hash_account_identifier,
 )
 
@@ -89,12 +87,13 @@ class MockRedisClient:
         if current_count >= limit:
             retry_after = 1
             reset_sec = now_sec + window
+
             if oldest_score is not None:
                 oldest_sec = oldest_score / 1000
-                reset_sec = int(math.ceil(oldest_sec + window))
+                reset_sec = math.ceil(oldest_sec + window)
                 retry_after = reset_sec - now_sec
-                if retry_after < 1:
-                    retry_after = 1
+                retry_after = max(retry_after, 1)
+
             return [0, limit, 0, retry_after, reset_sec]
         else:
             if consume == 1:
@@ -105,12 +104,12 @@ class MockRedisClient:
                     oldest_score = now_ms
 
             remaining = limit - current_count
-            if remaining < 0:
-                remaining = 0
+            remaining = max(remaining, 0)
 
             reset_sec = now_sec + window
+
             if oldest_score is not None:
-                reset_sec = int(math.ceil((oldest_score / 1000) + window))
+                reset_sec = math.ceil((oldest_score / 1000) + window)
 
             return [1, limit, remaining, 0, reset_sec]
 

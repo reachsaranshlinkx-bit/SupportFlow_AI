@@ -8,10 +8,9 @@ against the real Redis 7 service.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import logging
-import math
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 import redis.asyncio as aioredis
@@ -105,7 +104,7 @@ async def test_real_sliding_window_decisions_and_remaining(
         assert res.limit == 5
         assert res.remaining == 4 - i
         assert res.retry_after == 0
-        assert res.reset > int(datetime.now(timezone.utc).timestamp())
+        assert res.reset > int(datetime.now(UTC).timestamp())
 
     # Request 6 must be blocked (HTTP 429 semantics)
     blocked_res = await limiter.check_ip(test_ip, redis_client=redis_client)
