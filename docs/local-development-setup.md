@@ -354,7 +354,7 @@ PostgreSQL Docker containers only inspect `POSTGRES_PASSWORD` when initializing 
 
 #### Scenario 1: `volume "supportflow_pgvector_data" declared as external, but could not be found`
 - **Cause:** Fresh clone without the pre-existing external volume.
-- **Resolution:** See Section 6. Automated fresh-clone provisioning is a pending Phase 6 task. A verified volume or database restore is required.
+- **Resolution:** Follow **Section 11 (Fresh-Clone Provisioning)** to create `docker/postgres-vector.env`, validate credentials, create `supportflow_pgvector_data`, and initialize `postgres-vector`.
 
 #### Scenario 2: `open docker/postgres.env: no such file or directory`
 - **Cause:** `docker/postgres.env` was not created before running Compose commands targeting the `postgres` service.
@@ -373,3 +373,187 @@ PostgreSQL Docker containers only inspect `POSTGRES_PASSWORD` when initializing 
 - **Resolution:** Identify and stop the conflicting service:
   - Windows: `netstat -ano | findstr :5435`
   - Linux/macOS: `lsof -i :5435`
+
+
+---
+
+## 11. Fresh-Clone Provisioning (`postgres-vector`)
+
+On a brand-new clone (where `supportflow_pgvector_data` does not yet exist or is empty), `postgres-vector` initializes roles, databases, `pgvector`, and schema ownership automatically on **first volume startup only** via `docker/init-postgres-vector.sh`. Existing volumes are never modified or reset by `/docker-entrypoint-initdb.d/`.
+
+> [!CAUTION]
+> **Never delete `supportflow_pgvector_data`** (`docker compose down -v`, `docker volume rm supportflow_pgvector_data`, or `docker volume prune`).
+
+### Step 1 — Create Local Environment File & Run Credential Preflight
+
+**Windows PowerShell:**
+```powershell
+Copy-Item docker\postgres-vector.env.example docker\postgres-vector.env
+# Edit docker\postgres-vector.env and replace all REPLACE_WITH_* placeholders
+```
+
+**Linux / WSL:**
+```bash
+cp docker/postgres-vector.env.example docker/postgres-vector.env
+# Edit docker/postgres-vector.env and replace all REPLACE_WITH_* placeholders
+```
+
+**Preflight validation (must pass before initializing a fresh volume; never prints password values):**
+
+Use cryptographically random credentials (for example, 64-character hexadecimal passwords). All three passwords (`POSTGRES_PASSWORD`, `SUPPORTFLOW_MIGRATOR_PASSWORD`, and `SUPPORTFLOW_APP_PASSWORD`) must be non-empty, at least 32 characters long, free of `REPLACE_WITH_*` placeholders, and **unique** (no two roles may share the same password).
+
+**Windows PowerShell:**
+```powershell
+$envLines = Get-Content docker\postgres-vector.env
+$keys = @("POSTGRES_PASSWORD", "SUPPORTFLOW_MIGRATOR_PASSWORD", "SUPPORTFLOW_APP_PASSWORD")
+$seen = @{}
+foreach ($key in $keys) {
+  $line = $envLines | Where-Object { $_ -match "^${key}=" } | Select-Object -First 1
+  $val = if ($line) { ($line -split "=", 2)[1].Trim() } else { "" }
+  if ([string]::IsNullOrEmpty($val) -or $val -like "REPLACE_WITH_*" -or $val.Length -lt 32) {
+    Write-Error "ERROR: $key is missing, placeholder, or too short (<32 chars)."
+    exit 1
+  }
+  if ($seen.ContainsKey($val)) {
+    Write-Error "ERROR: All three passwords must be unique."
+    exit 1
+  }
+  $seen[$val] = $true
+}
+Write-Host "Credential preflight passed."
+```
+
+**Linux / WSL:**
+```bash
+seen_passwords=""
+for key in POSTGRES_PASSWORD SUPPORTFLOW_MIGRATOR_PASSWORD SUPPORTFLOW_APP_PASSWORD; do
+  val=$(grep -E "^${key}=" docker/postgres-vector.env | head -n1 | cut -d= -f2- | tr -d '\r')
+  if [ -z "$val" ] || [[ "$val" == REPLACE_WITH_* ]] || [ "${#val}" -lt 32 ]; then
+    echo "ERROR: $key is missing, placeholder, or too short (<32 chars)." >&2
+    exit 1
+  fi
+  if printf '%s\n' "$seen_passwords" | grep -Fqx "$val"; then
+    echo "ERROR: All three passwords must be unique." >&2
+    exit 1
+  fi
+  seen_passwords="${seen_passwords}${val}"$'\n'
+done
+echo "Credential preflight passed."
+```
+
+### Step 2 — Create External Volume (Fresh Clone Only) and Start `postgres-vector`
+
+```bash
+docker volume create supportflow_pgvector_data
+docker compose up -d postgres-vector
+```
+
+### Step 3 — Run Alembic Migrations as `supportflow_migrator`
+
+A single `alembic upgrade head` invocation migrates **only one** database. Run it separately for each of `supportflow_dev`, `supportflow_test`, and `supportflow_migration_test` using `MIGRATION_DATABASE_URL` with role `supportflow_migrator` on host port `5435`. Keep separate virtual environments for Windows and WSL (do not share `.venv` across OSes).
+
+**Windows PowerShell (using a Windows-only virtual environment outside the repo):**
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $env:LOCALAPPDATA "SupportFlow_AI\.venv-win"
+Push-Location backend
+try {
+  uv sync --locked
+  if ($LASTEXITCODE -ne 0) { throw "uv sync failed." }
+
+  $migratorLine = Get-Content ..\docker\postgres-vector.env | Where-Object { $_ -match "^SUPPORTFLOW_MIGRATOR_PASSWORD=" } | Select-Object -First 1
+  $migratorPw = if ($migratorLine) { ($migratorLine -split "=", 2)[1].Trim() } else { "" }
+  if ([string]::IsNullOrEmpty($migratorPw)) { throw "SUPPORTFLOW_MIGRATOR_PASSWORD is missing." }
+
+  $winPython = Join-Path $env:UV_PROJECT_ENVIRONMENT "Scripts\python.exe"
+  foreach ($db in @("supportflow_dev", "supportflow_test", "supportflow_migration_test")) {
+    $env:MIGRATION_DATABASE_URL = "postgresql+asyncpg://supportflow_migrator:${migratorPw}@127.0.0.1:5435/$db"
+    & $winPython -m alembic upgrade head
+    if ($LASTEXITCODE -ne 0) { throw "Alembic migration failed for $db." }
+  }
+} finally {
+  Remove-Item Env:MIGRATION_DATABASE_URL -ErrorAction SilentlyContinue
+  Remove-Variable migratorPw, migratorLine -ErrorAction SilentlyContinue
+  Pop-Location
+}
+```
+
+**Linux / WSL (using a Linux-only virtual environment outside the shared repo):**
+```bash
+set -Eeuo pipefail
+export UV_PROJECT_ENVIRONMENT="$HOME/.local/share/supportflow-ai/venv-linux"
+cleanup_env() {
+  unset MIGRATION_DATABASE_URL SUPPORTFLOW_MIGRATOR_PASSWORD
+}
+trap cleanup_env EXIT
+
+cd backend
+uv sync --locked
+
+linux_python="$UV_PROJECT_ENVIRONMENT/bin/python"
+if [ ! -x "$linux_python" ]; then
+  echo "ERROR: Linux Python executable not found at $linux_python." >&2
+  exit 1
+fi
+
+SUPPORTFLOW_MIGRATOR_PASSWORD=$(grep -E '^SUPPORTFLOW_MIGRATOR_PASSWORD=' ../docker/postgres-vector.env | head -n1 | cut -d= -f2- | tr -d '\r')
+if [ -z "$SUPPORTFLOW_MIGRATOR_PASSWORD" ]; then
+  echo "ERROR: SUPPORTFLOW_MIGRATOR_PASSWORD is missing." >&2
+  exit 1
+fi
+
+for db in supportflow_dev supportflow_test supportflow_migration_test; do
+  MIGRATION_DATABASE_URL="postgresql+asyncpg://supportflow_migrator:${SUPPORTFLOW_MIGRATOR_PASSWORD}@127.0.0.1:5435/${db}" \
+    "$linux_python" -m alembic upgrade head
+done
+```
+
+### Step 4 — Provision Runtime Permissions as `sf_restore`
+
+After migrations complete, execute `docker/provision-runtime-permissions.sql` as `sf_restore` in **each** of the three databases:
+
+```bash
+for db in supportflow_dev supportflow_test supportflow_migration_test; do
+  docker compose exec -T postgres-vector psql -U sf_restore -d "$db" -v ON_ERROR_STOP=1 < docker/provision-runtime-permissions.sql
+done
+```
+
+**Windows PowerShell:**
+```powershell
+docker compose cp docker\provision-runtime-permissions.sql postgres-vector:/tmp/provision-runtime-permissions.sql
+if ($LASTEXITCODE -ne 0) { throw "Failed to copy runtime permissions SQL into postgres-vector." }
+try {
+  foreach ($db in @("supportflow_dev", "supportflow_test", "supportflow_migration_test")) {
+    docker compose exec -T postgres-vector psql -X -U sf_restore -d $db -v ON_ERROR_STOP=1 -f /tmp/provision-runtime-permissions.sql
+    if ($LASTEXITCODE -ne 0) { throw "Runtime permission provisioning failed for $db." }
+  }
+} finally {
+  docker compose exec -T postgres-vector rm -f /tmp/provision-runtime-permissions.sql | Out-Null
+}
+```
+
+### Step 5 — Verify Roles, Extensions, and Permissions
+
+```bash
+docker compose exec -T postgres-vector psql -U sf_restore -d supportflow_dev -c "\du" -c "\dx" -c "\dn+"
+```
+
+### Step 6 — Safe Disposable Fresh-Volume Test (`supportflow_pgvector_bootstrap_test`)
+
+To test fresh-volume initialization without touching `supportflow_pgvector_data` or port `5435`, use a disposable volume and container on port `5439`:
+
+```bash
+docker volume create supportflow_pgvector_bootstrap_test
+docker run -d --name supportflow-pgvector-bootstrap-test \
+  --env-file docker/postgres-vector.env \
+  -p 127.0.0.1:5439:5432 \
+  -v supportflow_pgvector_bootstrap_test:/var/lib/postgresql/data \
+  -v "$(pwd)/docker/init-postgres-vector.sh:/docker-entrypoint-initdb.d/01-init-postgres-vector.sh:ro" \
+  pgvector/pgvector:0.8.7-pg16-bookworm
+```
+
+After verifying databases, roles, `vector`, `public` schema ownership, and post-migration `provision-runtime-permissions.sql`, clean up **only** the disposable test container and volume:
+
+```bash
+docker rm -f supportflow-pgvector-bootstrap-test
+docker volume rm supportflow_pgvector_bootstrap_test
+```

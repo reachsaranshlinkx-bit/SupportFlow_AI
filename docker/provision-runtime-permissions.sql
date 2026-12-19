@@ -52,6 +52,11 @@ BEGIN
             'alembic_version must exist before runtime permissions are provisioned';
     END IF;
 
+    IF to_regclass('public.platform_operator_audit_events') IS NULL THEN
+        RAISE EXCEPTION
+            'platform_operator_audit_events must exist before runtime permissions are provisioned';
+    END IF;
+
     -- Grant application CRUD access to existing application tables.
     -- Deliberately exclude Alembic's schema-version table.
     FOR target_table IN
@@ -61,7 +66,10 @@ BEGIN
             ON n.oid = c.relnamespace
         WHERE n.nspname = 'public'
           AND c.relkind IN ('r', 'p')
-          AND c.relname <> 'alembic_version'
+          AND c.relname NOT IN (
+            'alembic_version',
+            'platform_operator_audit_events'
+        )
         ORDER BY c.relname
     LOOP
         EXECUTE format(
@@ -73,6 +81,17 @@ BEGIN
     END LOOP;
 END
 $$;
+
+-- Audit history is readable and appendable, but never mutable.
+-- Remove any existing direct table privileges first.
+REVOKE ALL PRIVILEGES
+ON TABLE public.platform_operator_audit_events
+FROM supportflow_app;
+
+-- Runtime can read and append audit events only.
+GRANT SELECT, INSERT
+ON TABLE public.platform_operator_audit_events
+TO supportflow_app;
 -- Runtime needs schema access but must not create schema objects.
 GRANT USAGE ON SCHEMA public TO supportflow_app;
 -- Runtime application must never modify Alembic migration history.
