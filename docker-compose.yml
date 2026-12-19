@@ -23,7 +23,7 @@ services:
     container_name: supportflow-postgres-pgvector
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5435:5432"
+      - "127.0.0.1:${PGVECTOR_PORT:-5435}:5432"
     volumes:
       - pgvector_data:/var/lib/postgresql/data
     healthcheck:
@@ -32,13 +32,14 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
-
   redis:
     image: redis:7-alpine
     container_name: supportflow-redis
     restart: unless-stopped
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -84,6 +85,11 @@ services:
 volumes:
   postgres_data:
     name: supportflow_postgres_data
+
   pgvector_data:
     external: true
     name: supportflow_pgvector_data
+
+  redis_data:
+    external: true
+    name: supportflow_redis_data
