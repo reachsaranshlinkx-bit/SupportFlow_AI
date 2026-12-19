@@ -1,0 +1,83 @@
+
+name: Backend OIDC CI
+
+on:
+  pull_request:
+    branches:
+      - feature/phase-6-knowledge-base-rag
+      - feature/d3b-8-oidc-operator-authorization
+
+  push:
+    branches:
+      - feature/d3b-8-oidc-operator-authorization
+      - feat/platform-operator-bootstrap-dry-run
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-oidc-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oidc-tests:
+    name: OIDC and migration verification
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+          python-version: "3.12"
+          working-directory: backend
+          enable-cache: true
+          require-checksums: true
+
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Ruff lint
+        run: >
+          uv run ruff check
+          app/core/config.py
+          app/security/oidc.py
+          app/security/oidc_tokens.py
+          tests/test_oidc_config.py
+          tests/test_oidc.py
+          tests/test_oidc_jwks.py
+          tests/test_oidc_tokens.py
+          tests/test_migrations.py
+
+      - name: Ruff format verification
+        run: >
+          uv run ruff format --check
+          app/core/config.py
+          app/security/oidc.py
+          app/security/oidc_tokens.py
+          tests/test_oidc_config.py
+          tests/test_oidc.py
+          tests/test_oidc_jwks.py
+          tests/test_oidc_tokens.py
+          tests/test_migrations.py
+
+      - name: OIDC and migration tests
+        run: >
+          uv run pytest -q
+          tests/test_oidc_config.py
+          tests/test_oidc.py
+          tests/test_oidc_jwks.py
+          tests/test_oidc_tokens.py
+          tests/test_migrations.py

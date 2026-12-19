@@ -41,10 +41,13 @@ def test_migration_revision_metadata_is_valid():
     assert len(heads) == 1
     assert heads == ["bbdce7e96984"]
 
+    # The platform operator migration is the latest migration.
     platform_operator_rev = script_dir.get_revision(heads[0])
     assert platform_operator_rev is not None
     assert platform_operator_rev.down_revision == "cf16c92fba45"
+    assert "add platform operator purge authorization" in platform_operator_rev.doc
 
+    # Continue validating the existing archive migration chain.
     archive_restore_rev = script_dir.get_revision(platform_operator_rev.down_revision)
     assert archive_restore_rev is not None
     assert archive_restore_rev.down_revision == "b0fe967a6e3e"
