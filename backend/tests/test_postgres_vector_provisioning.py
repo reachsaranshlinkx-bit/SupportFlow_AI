@@ -129,3 +129,15 @@ def test_local_development_setup_docs_cover_migration_url_and_preflight():
         in doc
     )
     assert "$LASTEXITCODE -ne 0" in doc
+    assert "currently a pending task" not in doc
+    assert "pending task for Phase 6" not in doc
+    assert "Automated fresh-clone provisioning is a pending Phase 6 task" not in doc
+    assert "docker/init-postgres-vector.sh" in doc
+    assert "POSTGRES_USER" in doc
+
+
+def test_readme_reflects_completed_fresh_clone_provisioning():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "pending Phase 6 task" not in readme
+    assert "docker/init-postgres-vector.sh" in readme
+    assert "#11-fresh-clone-provisioning-postgres-vector" in readme

@@ -111,7 +111,7 @@ The active database instance enforces strict **least-privilege role separation**
 
 > [!IMPORTANT]
 > **Role Provisioning Status:**
-> A tested, automated role-provisioning script for fresh clones is **currently a pending task**. The existing repository does not include an automated script to provision `supportflow_app`, `supportflow_migrator`, and `sf_restore` on an empty volume. Do not execute unverified ad-hoc SQL grants that grant broad table access or inadvertently grant `supportflow_app` write access to `alembic_version`.
+> Fresh-clone role provisioning is automated on first volume initialization: the official PostgreSQL image initializes the `sf_restore` administrative account from `POSTGRES_USER` (configured in `docker/postgres-vector.env`), while `docker/init-postgres-vector.sh` creates `supportflow_app`, `supportflow_migrator`, the three databases, `vector`, and `public` schema ownership. After running Alembic migrations as `supportflow_migrator`, `docker/provision-runtime-permissions.sql` applies least-privilege runtime grants as `sf_restore`. Existing initialized volumes are never altered by `/docker-entrypoint-initdb.d/`. See **Section 11** for the full fresh-clone procedure.
 
 ---
 
@@ -195,21 +195,16 @@ On an existing developer workstation where the external named volume `supportflo
   docker compose up -d postgres-vector redis
   ```
 
-### 6.2 Fresh Clone (Prerequisite & Pending Provisioning)
+### 6.2 Fresh Clone (Automated First-Volume Provisioning)
 On a fresh clone on a new machine:
 - The external volume `supportflow_pgvector_data` **does not exist**.
-- Attempting to run `docker compose up` will fail because Compose expects `supportflow_pgvector_data` to already exist externally:
+- Attempting to run `docker compose up` before creating the volume will fail because Compose expects `supportflow_pgvector_data` to exist externally:
   ```text
   volume "supportflow_pgvector_data" declared as external, but could not be found
   ```
-- **Crucial Note:** Simply running `docker volume create supportflow_pgvector_data` creates an empty volume, but `docker-compose.yml` does **not** yet have an entrypoint initialization script attached to `postgres-vector`. An empty volume will **not** automatically create:
-  - The three required databases (`supportflow_dev`, `supportflow_test`, `supportflow_migration_test`).
-  - The `vector` extension on those databases.
-  - The least-privilege roles (`supportflow_app`, `supportflow_migrator`, `sf_restore`).
-- **Pending Task:** An end-to-end automated bootstrap and restore workflow (such as an automated volume initialization script or a seed restore container) is a **pending task for Phase 6**.
-- Until this automated workflow is implemented, fresh-clone setup requires either:
-  1. Restoring a verified `pg_dump` backup containing the database schemas and roles into the volume, OR
-  2. Coordinated manual database creation, extension installation, and role provisioning by a DBA/DevOps engineer before running migrations.
+- When you create `docker/postgres-vector.env`, run the credential preflight, create `supportflow_pgvector_data`, and start `postgres-vector`, the official PostgreSQL image initializes `sf_restore` from `POSTGRES_USER` and executes `docker/init-postgres-vector.sh` on the empty volume to create `supportflow_migrator`, `supportflow_app`, all three databases (`supportflow_dev`, `supportflow_test`, `supportflow_migration_test`), the `vector` extension, and `public` schema ownership.
+- Existing initialized volumes are **never** modified or reset by `docker/init-postgres-vector.sh`. Never delete `supportflow_pgvector_data` (`docker compose down -v` or `docker volume rm`).
+- Follow **Section 11 (Fresh-Clone Provisioning)** for the complete step-by-step procedure, including Alembic migrations and post-migration `docker/provision-runtime-permissions.sql` execution.
 
 ---
 
