@@ -25,9 +25,12 @@ pytestmark = pytest.mark.unit
 # ---------------------------------------------------------------------------
 
 
-def test_redis_settings_defaults():
+def test_redis_settings_defaults(monkeypatch):
     """Verify default Redis and rate-limiting settings."""
-    cfg = Settings()
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
+    # Ignore .env so this test checks the actual application defaults.
+    cfg = Settings(_env_file=None)
     assert cfg.REDIS_URL == "redis://127.0.0.1:6379/0"
     assert cfg.REDIS_SOCKET_TIMEOUT == 1.0
     assert cfg.REDIS_CONNECT_TIMEOUT == 1.0
