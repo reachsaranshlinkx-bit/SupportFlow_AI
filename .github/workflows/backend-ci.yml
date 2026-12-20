@@ -1,0 +1,80 @@
+name: Backend CI
+
+on:
+  pull_request:
+    branches:
+      - feature/phase-6-knowledge-base-rag
+  push:
+    branches:
+      - feat/phase-6-fresh-clone-provisioning
+      - feature/phase-6-knowledge-base-rag
+
+permissions:
+  contents: read
+
+jobs:
+  backend-unit-and-lint:
+    name: Backend Unit Tests & Targeted Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --locked
+
+      - name: Run offline backend unit tests
+        working-directory: backend
+        run: uv run pytest -m "not integration and not migration" -v --tb=short
+
+      - name: Run targeted Ruff lint checks
+        working-directory: backend
+        run: |
+          uv run ruff check \
+            tests/test_postgres_vector_provisioning.py \
+            tests/test_migrations.py \
+            tests/test_redis.py
+
+      - name: Run targeted Ruff format checks
+        working-directory: backend
+        run: |
+          uv run ruff format --check \
+            tests/test_postgres_vector_provisioning.py \
+            tests/test_migrations.py \
+            tests/test_redis.py
+
+      - name: Validate Docker Compose configuration
+        run: |
+          set -euo pipefail
+          created_files=()
+          cleanup() {
+            if [ "${#created_files[@]}" -gt 0 ]; then
+              rm -f "${created_files[@]}"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ ! -f docker/postgres-vector.env ]; then
+            cp docker/postgres-vector.env.example docker/postgres-vector.env
+            created_files+=("docker/postgres-vector.env")
+          fi
+          if [ ! -f docker/postgres.env ]; then
+            : > docker/postgres.env
+            created_files+=("docker/postgres.env")
+          fi
+          if [ ! -f backend/.env.archive-worker ]; then
+            : > backend/.env.archive-worker
+            created_files+=("backend/.env.archive-worker")
+          fi
+
+          docker compose config --quiet

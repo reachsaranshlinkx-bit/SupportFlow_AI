@@ -32,7 +32,7 @@ cp backend/.env.example backend/.env
   docker compose up -d postgres-vector redis
   ```
 - **Fresh Clones:**
-  The active application and test databases run on the `postgres-vector` service (port 5435), which mounts the external volume `supportflow_pgvector_data`. Automated fresh-clone volume and role provisioning is currently a **pending Phase 6 task**. Refer to the [Local Development Setup Guide](docs/local-development-setup.md#6-fresh-clone-status-vs-existing-workstation) for requirements before starting services or applying migrations.
+  The active application and test databases run on the `postgres-vector` service (port 5435), which mounts the external volume `supportflow_pgvector_data`. On a fresh empty volume, `postgres-vector` runs the automated first-volume initialization script `docker/init-postgres-vector.sh` (using `docker/postgres-vector.env`) to provision the roles, databases, `pgvector` extension, and schema ownership, followed by Alembic migrations and `docker/provision-runtime-permissions.sql`. Refer to the [Fresh-Clone Provisioning Guide](docs/local-development-setup.md#11-fresh-clone-provisioning-postgres-vector) before starting services or applying migrations.
 
 ### 4. Running Backend & Tests (Configured Environment)
 ```bash
