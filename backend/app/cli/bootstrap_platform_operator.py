@@ -227,6 +227,7 @@ async def _execute_bootstrap(
             user_id=user_id,
             issuer=id_issuer,
             subject=id_subject,
+            auth0_verified_email=email,
             expires_at=expires_at,
             session_factory=async_session_factory,
         )
