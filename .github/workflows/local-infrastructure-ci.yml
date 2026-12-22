@@ -1,0 +1,68 @@
+
+name: Local Infrastructure CI
+
+on:
+  pull_request:
+    branches:
+      - feat/platform-operator-bootstrap-dry-run
+
+  push:
+    branches:
+      - fix/local-redis-infrastructure
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-infrastructure-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  redis-integration:
+    name: Redis integration verification
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    defaults:
+      run:
+        working-directory: backend
+
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      REDIS_TEST_URL: redis://127.0.0.1:6379/0
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+          python-version: "3.12"
+          working-directory: backend
+          enable-cache: true
+          require-checksums: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Ruff lint
+        run: uv run ruff check tests/integration/test_rate_limit_redis_integration.py
+
+      - name: Ruff format verification
+        run: uv run ruff format --check tests/integration/test_rate_limit_redis_integration.py
+
+      - name: Redis integration tests
+        run: uv run pytest -q -v tests/integration/test_rate_limit_redis_integration.py
