@@ -18,22 +18,21 @@ Tests:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
 import uuid
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
 
+import jwt
+import pytest
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
-import jwt
-import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     get_current_active_user,
     get_current_user,
     get_current_verified_user,
-    http_bearer,
 )
 from app.core.config import settings
 from app.core.token import create_access_token, get_jwt_signing_key
@@ -50,7 +49,7 @@ pytestmark = pytest.mark.unit
 
 def _create_expired_jwt(user_id: uuid.UUID) -> str:
     """Create a signed JWT that has already expired."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": str(user_id),
         "jti": str(uuid.uuid4()),
@@ -65,7 +64,7 @@ def _create_expired_jwt(user_id: uuid.UUID) -> str:
 
 def _create_jwt_with_custom_claims(claims: dict) -> str:
     """Create a signed JWT with arbitrary custom claims for error testing."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "jti": str(uuid.uuid4()),
         "iat": now,
@@ -133,7 +132,7 @@ def soft_deleted_user() -> User:
         is_active=True,
         is_verified=True,
     )
-    user.deleted_at = datetime.now(timezone.utc)
+    user.deleted_at = datetime.now(UTC)
     return user
 
 
@@ -218,7 +217,7 @@ class TestGetCurrentUserDirect:
         """Token lacking a subject claim must return 401 without raising 500."""
         mock_db = AsyncMock(spec=AsyncSession)
         # Construct JWT without sub claim
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         payload = {
             "jti": str(uuid.uuid4()),
             "iat": now,

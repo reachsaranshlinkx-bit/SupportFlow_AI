@@ -81,3 +81,44 @@ jobs:
           tests/test_oidc_jwks.py
           tests/test_oidc_tokens.py
           tests/test_migrations.py
+    
+      - name: Platform operator bootstrap unit tests
+        if: >-
+          (github.event_name == 'push' &&
+           github.ref == 'refs/heads/feat/platform-operator-bootstrap-dry-run') ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.ref == 'feat/platform-operator-bootstrap-dry-run')
+        run: >
+          uv run pytest -q
+          tests/test_oidc_device_flow.py
+          tests/test_platform_operator_bootstrap.py
+          tests/test_oidc_lifecycle.py
+          tests/test_platform_operator_api.py
+          tests/test_platform_operator_dependencies.py
+          tests/test_platform_operator_models.py
+          tests/test_runtime_permission_provisioning.py
+      - name: Platform operator bootstrap Ruff checks
+        if: >-
+          (github.event_name == 'push' &&
+           github.ref == 'refs/heads/feat/platform-operator-bootstrap-dry-run') ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.ref == 'feat/platform-operator-bootstrap-dry-run')
+        run: |
+          files=(
+            app/cli/bootstrap_platform_operator.py
+            app/cli/oidc_device_flow.py
+            app/api/platform_operators.py
+            app/api/deps.py
+            app/services/platform_operator_admin.py
+            app/main.py
+            tests/test_oidc_device_flow.py
+            tests/test_platform_operator_bootstrap.py
+            tests/test_oidc_lifecycle.py
+            tests/test_platform_operator_api.py
+            tests/test_platform_operator_dependencies.py
+            tests/test_platform_operator_models.py
+            tests/test_runtime_permission_provisioning.py
+          )
+
+          uv run ruff check "${files[@]}"
+          uv run ruff format --check "${files[@]}"

@@ -1,7 +1,7 @@
 """Integration tests for WorkspaceMembership persistence, relationships, and foreign keys in PostgreSQL."""
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload

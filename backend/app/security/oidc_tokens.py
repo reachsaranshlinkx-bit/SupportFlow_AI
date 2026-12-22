@@ -301,6 +301,193 @@ class PlatformAccessTokenVerifier:
             clock_skew_seconds=(self._settings.PLATFORM_OIDC_CLOCK_SKEW_SECONDS),
         )
 
+    async def verify_access_token_profile(
+        self,
+        token: str,
+    ) -> dict[str, Any]:
+        """Verify RFC 9068 claims and SupportFlow operator API scope."""
+
+        # First establish signature and standard claim validity.
+        payload = await self.verify_standard_claims(token)
+
+        # The header is now covered by the successfully verified signature.
+        try:
+            header = jwt.get_unverified_header(token)
+        except (jwt.PyJWTError, TypeError, ValueError) as exc:
+            raise OIDCTokenError("Platform JWT header is invalid.") from exc
+
+        token_type = header.get("typ")
+        allowed_types = {
+            "at+jwt",
+            "application/at+jwt",
+        }
+        if not isinstance(token_type, str) or token_type.lower() not in allowed_types:
+            raise OIDCTokenError("Platform JWT has an invalid RFC 9068 typ header.")
+
+        # Validate the registered OAuth client.
+        expected_client_id = self._settings.PLATFORM_OIDC_CLIENT_ID
+
+        if not expected_client_id:
+            raise OIDCConfigurationError("Platform OIDC client ID is not configured.")
+        client_id = payload.get("client_id")
+        if (
+            not isinstance(client_id, str)
+            or not client_id
+            or client_id != client_id.strip()
+            or client_id != expected_client_id
+        ):
+            raise OIDCTokenError("Platform JWT client ID is invalid.")
+        # RFC 9068 requires a JWT ID.
+        jti = payload.get("jti")
+        if not isinstance(jti, str) or not jti or jti != jti.strip():
+            raise OIDCTokenError("Platform JWT requires a valid jti claim.")
+
+        # SupportFlow-specific access policy.
+        scope = payload.get("scope")
+        if not isinstance(scope, str) or "platform:access" not in scope.split():
+            raise OIDCTokenError(
+                "Platform JWT lacks the required platform:access scope."
+            )
+        return payload
+
+
+class PlatformIDTokenVerifier:
+    """Cryptographically verify Auth0 OIDC ID tokens for the bootstrap CLI."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        jwks_manager: OIDCJWKSManager,
+        metadata: OIDCProviderMetadata,
+    ) -> None:
+        self._settings = settings
+        self._jwks_manager = jwks_manager
+        self._metadata = metadata
+
+    async def verify_id_token(
+        self,
+        token: str,
+    ) -> dict[str, Any]:
+        """Verify an ID token and require a verified email identity."""
+
+        if not self._settings.PLATFORM_OIDC_ENABLED:
+            raise OIDCConfigurationError("Platform OIDC is disabled.")
+
+        issuer = self._settings.PLATFORM_OIDC_ISSUER
+        client_id = self._settings.PLATFORM_OIDC_CLIENT_ID
+
+        if not issuer or self._metadata.issuer != issuer:
+            raise OIDCConfigurationError(
+                "ID token verifier metadata does not match the configured issuer."
+            )
+
+        if not client_id:
+            raise OIDCConfigurationError(
+                "Native CLI application Client ID is not configured."
+            )
+
+        # Reject unsafe JWT headers before requesting a signing key.
+        parsed_header = parse_unverified_jwt_header(
+            token,
+            allowed_algorithms=(self._settings.PLATFORM_OIDC_ALLOWED_ALGORITHMS),
+        )
+
+        try:
+            unverified_header = jwt.get_unverified_header(token)
+        except (jwt.PyJWTError, TypeError, ValueError) as exc:
+            raise OIDCTokenError("ID token header is invalid.") from exc
+
+        token_type = unverified_header.get("typ")
+
+        if token_type is not None:
+            if not isinstance(token_type, str):
+                raise OIDCTokenError("ID token has an invalid typ header.")
+
+            normalized_type = token_type.lower()
+
+            if normalized_type in {
+                "at+jwt",
+                "application/at+jwt",
+            }:
+                raise OIDCTokenError("An access token cannot be used as an ID token.")
+
+            if normalized_type != "jwt":
+                raise OIDCTokenError("ID token has an invalid typ header.")
+
+        # Retrieve the signing key exclusively from the trusted JWKS manager.
+        public_jwk = await self._jwks_manager.get_key(
+            self._metadata,
+            kid=parsed_header.kid,
+            algorithm=parsed_header.algorithm,
+        )
+
+        try:
+            payload = jwt.decode(
+                token,
+                key=public_jwk.key,
+                algorithms=[parsed_header.algorithm],
+                options={
+                    "verify_signature": True,
+                    "verify_exp": False,
+                    "verify_nbf": False,
+                    "verify_iat": False,
+                    "verify_aud": False,
+                    "verify_iss": False,
+                    "verify_sub": False,
+                    "verify_jti": False,
+                },
+            )
+        except (jwt.PyJWTError, TypeError, ValueError) as exc:
+            raise OIDCTokenError("ID token signature verification failed.") from exc
+
+        if not isinstance(payload, dict):
+            raise OIDCTokenError("ID token payload must be a JSON object.")
+
+        # Validate issuer, audience, exp, iat and optional nbf.
+        claims = _validate_standard_jwt_claims(
+            payload,
+            expected_issuer=issuer,
+            expected_audience=client_id,
+            current_time=_unix_time(),
+            clock_skew_seconds=(self._settings.PLATFORM_OIDC_CLOCK_SKEW_SECONDS),
+        )
+
+        audience = claims["aud"]
+        audiences = (audience,) if isinstance(audience, str) else tuple(audience)
+
+        authorized_party = claims.get("azp")
+
+        if len(audiences) > 1 and authorized_party != client_id:
+            raise OIDCTokenError("ID token requires the correct authorized party.")
+
+        if authorized_party is not None and authorized_party != client_id:
+            raise OIDCTokenError(
+                "ID token authorized party does not match the Native application."
+            )
+
+        subject = claims.get("sub")
+
+        if len(subject) > 255:
+            raise OIDCTokenError(
+                "ID token subject exceeds the supported identity length."
+            )
+
+        email = claims.get("email")
+
+        if (
+            not isinstance(email, str)
+            or not email
+            or email != email.strip()
+            or len(email) > 320
+            or "@" not in email
+        ):
+            raise OIDCTokenError("ID token does not contain a valid email address.")
+
+        if claims.get("email_verified") is not True:
+            raise OIDCTokenError("The Auth0 account email must be verified.")
+
+        return claims
+
 
 def _unix_time() -> float:
     """Return the current Unix timestamp."""

@@ -6,16 +6,17 @@ family-based token replay detection, revocation, and active session listing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 import logging
-from typing import Any
 import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
+from app.core.config import settings as default_settings
 from app.core.token import (
     TokenExpiredError,
     TokenInvalidError,
@@ -89,7 +90,7 @@ async def create_token_session(
     raw_refresh = generate_refresh_token()
     token_hash = hash_refresh_token(raw_refresh)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expires_at = now + timedelta(days=cfg.REFRESH_TOKEN_EXPIRE_DAYS)
 
     clean_ua = user_agent[:512] if user_agent else None
@@ -203,7 +204,7 @@ async def rotate_refresh_token(
         )
 
     # Expiry verification
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if token_record.expires_at <= now:
         token_record.is_revoked = True
         await db.flush()
@@ -362,7 +363,7 @@ async def list_active_sessions(
     Returns:
         List of SessionInfo instances representing active sessions.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = (
         select(RefreshToken)
         .where(
@@ -414,7 +415,7 @@ async def cleanup_expired_tokens(
     Returns:
         Number of token records deleted.
     """
-    cutoff = older_than or datetime.now(timezone.utc)
+    cutoff = older_than or datetime.now(UTC)
     stmt = delete(RefreshToken).where(RefreshToken.expires_at <= cutoff)
     result = await db.execute(stmt)
     await db.flush()

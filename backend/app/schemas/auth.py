@@ -6,10 +6,10 @@ token refresh, session termination, and user profile management.
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
-from typing import Any, Literal
 import uuid
+from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 

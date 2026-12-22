@@ -39,71 +39,57 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1
-    assert heads == ["bbdce7e96984"]
+    assert heads == ["2716fb578ab5"]
 
-    # The platform operator migration is the latest migration.
-    platform_operator_rev = script_dir.get_revision(heads[0])
-    assert platform_operator_rev is not None
-    assert platform_operator_rev.down_revision == "cf16c92fba45"
-    assert "add platform operator purge authorization" in platform_operator_rev.doc
+    # Verify the latest audit-event security migration.
+    latest_revision = script_dir.get_revision(heads[0])
+    assert latest_revision is not None
+    assert latest_revision.revision == "2716fb578ab5"
+    assert latest_revision.down_revision == "77557ca9ba20"
+    assert "revoke audit event mutation privileges" in latest_revision.doc.lower()
 
-    # Continue validating the existing archive migration chain.
-    archive_restore_rev = script_dir.get_revision(platform_operator_rev.down_revision)
-    assert archive_restore_rev is not None
-    assert archive_restore_rev.down_revision == "b0fe967a6e3e"
+    # Verify its parent is the operator-management migration.
+    previous_revision = script_dir.get_revision(latest_revision.down_revision)
+    assert previous_revision is not None
+    assert "add operator management permission" in previous_revision.doc.lower()
 
-    archive_verify_rev = script_dir.get_revision(archive_restore_rev.down_revision)
-    assert archive_verify_rev is not None
-    assert archive_verify_rev.down_revision == "abb01aadac8e"
+    # Verify the complete migration ancestry.
+    expected_chain = [
+        ("2716fb578ab5", "77557ca9ba20"),
+        ("77557ca9ba20", "bbdce7e96984"),
+        ("bbdce7e96984", "cf16c92fba45"),
+        ("cf16c92fba45", "b0fe967a6e3e"),
+        ("b0fe967a6e3e", "abb01aadac8e"),
+        ("abb01aadac8e", "4c1212794689"),
+        ("4c1212794689", "c48a927cce68"),
+        ("c48a927cce68", "4c9e2d81f3a7"),
+        ("4c9e2d81f3a7", "0bf299112fa2"),
+        ("0bf299112fa2", "07c81d0d70ba"),
+        ("07c81d0d70ba", "cf7bc0af346c"),
+        ("cf7bc0af346c", "b4f81c9d23e5"),
+        ("b4f81c9d23e5", "a6a859a6737c"),
+        ("a6a859a6737c", None),
+    ]
 
-    archive_retry_rev = script_dir.get_revision(archive_verify_rev.down_revision)
-    assert archive_retry_rev is not None
-    assert archive_retry_rev.down_revision == "4c1212794689"
+    for revision_id, expected_parent in expected_chain:
+        revision = script_dir.get_revision(revision_id)
 
-    archive_lease_rev = script_dir.get_revision(archive_retry_rev.down_revision)
-    assert archive_lease_rev is not None
-    assert archive_lease_rev.down_revision == "c48a927cce68"
+        assert revision is not None, f"Migration revision {revision_id} is missing"
+        assert revision.down_revision == expected_parent, (
+            f"Incorrect parent for migration {revision_id}: "
+            f"expected {expected_parent}, got {revision.down_revision}"
+        )
 
-    archive_rev = script_dir.get_revision(archive_lease_rev.down_revision)
-    assert archive_rev is not None
-    assert archive_rev.down_revision == "4c9e2d81f3a7"
-    assert "add knowledge upload archive models" in archive_rev.doc
+    # Preserve the original archive migration documentation check.
+    archive_revision = script_dir.get_revision("c48a927cce68")
 
-    lease_rev = script_dir.get_revision(archive_rev.down_revision)
-    assert lease_rev is not None
-    assert lease_rev.down_revision == "0bf299112fa2"
+    assert archive_revision is not None
+    assert "add knowledge upload archive models" in archive_revision.doc.lower()
 
-    upload_rev = script_dir.get_revision(lease_rev.down_revision)
-    assert upload_rev is not None
-    assert upload_rev.down_revision == "07c81d0d70ba"
-
-    knowledge_rev = script_dir.get_revision(upload_rev.down_revision)
-    assert knowledge_rev is not None
-    assert knowledge_rev.down_revision == "cf7bc0af346c"
-
-    domain_rev = script_dir.get_revision(knowledge_rev.down_revision)
-    assert domain_rev is not None
-    assert domain_rev.down_revision == "b4f81c9d23e5"
-
-    auth_rev = script_dir.get_revision(domain_rev.down_revision)
-    assert auth_rev is not None
-    assert auth_rev.down_revision == "a6a859a6737c"
-
-    initial_rev = script_dir.get_revision(auth_rev.down_revision)
-    assert initial_rev is not None
-    assert initial_rev.down_revision is None
-
-    domain_rev = script_dir.get_revision(knowledge_rev.down_revision)
-    assert domain_rev is not None
-    assert domain_rev.down_revision == "b4f81c9d23e5"
-
-    auth_rev = script_dir.get_revision(domain_rev.down_revision)
-    assert auth_rev is not None
-    assert auth_rev.down_revision == "a6a859a6737c"
-
-    initial_rev = script_dir.get_revision(auth_rev.down_revision)
-    assert initial_rev is not None
-    assert initial_rev.down_revision is None
+    # Verify the original platform-operator authorization migration.
+    previous_operator_revision = script_dir.get_revision("bbdce7e96984")
+    assert previous_operator_revision is not None
+    assert "add platform operator purge authorization" in previous_operator_revision.doc
 
 
 def test_restore_completed_migration_downgrade_guard():

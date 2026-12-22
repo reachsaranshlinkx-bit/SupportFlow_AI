@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import logging
-import math
-from unittest.mock import patch
 import uuid
+from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
 
@@ -79,7 +78,7 @@ def test_valid_audit_event_creation_and_json_serialization():
     """Verify creation and single-line JSON serialization of a valid AuditEvent."""
     actor_id = uuid.uuid4()
     workspace_id = uuid.uuid4()
-    ts = datetime(2026, 11, 17, 12, 0, 0, 123456, tzinfo=timezone.utc)
+    ts = datetime(2026, 11, 17, 12, 0, 0, 123456, tzinfo=UTC)
 
     event = AuditEvent(
         event_type=AuditEventType.AUTH_LOGIN_SUCCESS,

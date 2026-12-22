@@ -1,6 +1,7 @@
 """Unit tests for Argon2id cryptographic password security module."""
 
 import logging
+
 import pytest
 
 from app.core.security import (

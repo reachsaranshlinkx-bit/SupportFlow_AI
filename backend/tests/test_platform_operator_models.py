@@ -163,6 +163,7 @@ def test_grant_has_valid_permission_values() -> None:
         "knowledge_archive:purge_preview",
         "knowledge_archive:purge_execute",
         "knowledge_archive:purge_approve",
+        "platform:operators_manage",
     }
 
     assert {permission.value for permission in PlatformOperatorPermission} == expected

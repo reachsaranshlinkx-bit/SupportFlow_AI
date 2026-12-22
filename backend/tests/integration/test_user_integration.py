@@ -1,6 +1,7 @@
 """Integration tests for User persistence, normalization, and constraints in PostgreSQL."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -100,7 +101,7 @@ async def test_user_soft_deletion(db_session: AsyncSession):
     db_session.add(user)
     await db_session.commit()
 
-    user.deleted_at = datetime.now(timezone.utc)
+    user.deleted_at = datetime.now(UTC)
     await db_session.commit()
 
     assert user.is_deleted is True

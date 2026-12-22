@@ -21,11 +21,11 @@ Covers:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import uuid
+from datetime import UTC, datetime
 
-from pydantic import ValidationError
 import pytest
+from pydantic import ValidationError
 
 from app.models.membership import MembershipStatus, WorkspaceRole
 from app.schemas.workspace import (
@@ -39,7 +39,6 @@ from app.schemas.workspace import (
     WorkspaceResponse,
     WorkspaceUpdateRequest,
 )
-
 
 # ---------------------------------------------------------------------------
 # Workspace Name Validation Tests
@@ -347,7 +346,7 @@ def test_member_update_role_forbids_extra_fields() -> None:
 def test_workspace_response_serialization_from_dict() -> None:
     """WorkspaceResponse serializes from a dictionary."""
     ws_id = uuid.uuid4()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     data = {
         "id": ws_id,
         "name": "Acme Support",
@@ -369,8 +368,8 @@ def test_workspace_response_serialization_from_orm_attributes() -> None:
         id = uuid.uuid4()
         name = "Enterprise Desk"
         slug = "enterprise-desk"
-        created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        updated_at = datetime(2026, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+        created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+        updated_at = datetime(2026, 1, 2, 12, 0, 0, tzinfo=UTC)
         deleted_at = None
 
     mock_ws = MockWorkspace()
@@ -394,7 +393,7 @@ def test_workspace_member_response_serialization_from_dict() -> None:
     mem_id = uuid.uuid4()
     ws_id = uuid.uuid4()
     u_id = uuid.uuid4()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     data = {
         "id": mem_id,
@@ -427,7 +426,7 @@ def test_workspace_member_response_extracts_user_attributes_from_orm() -> None:
         hashed_password = "$argon2id$v=19$m=65536,t=3,p=1$secret"
         is_active = True
         is_verified = True
-        last_login_at = datetime.now(timezone.utc)
+        last_login_at = datetime.now(UTC)
 
     class MockMembership:
         id = uuid.uuid4()
@@ -435,8 +434,8 @@ def test_workspace_member_response_extracts_user_attributes_from_orm() -> None:
         user_id = MockUser.id
         role = WorkspaceRole.OWNER
         status = MembershipStatus.ACTIVE
-        joined_at = datetime(2026, 2, 1, 10, 0, 0, tzinfo=timezone.utc)
-        created_at = datetime(2026, 2, 1, 10, 0, 0, tzinfo=timezone.utc)
+        joined_at = datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC)
+        created_at = datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC)
         user = MockUser()
 
     mock_m = MockMembership()
@@ -463,7 +462,7 @@ def test_workspace_member_response_extracts_user_attributes_from_orm() -> None:
 def test_workspace_member_list_response() -> None:
     """WorkspaceMemberListResponse serializes a list of members with total count."""
     ws_id = uuid.uuid4()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     m1 = WorkspaceMemberResponse(
         id=uuid.uuid4(),
