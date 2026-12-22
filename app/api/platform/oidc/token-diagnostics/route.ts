@@ -2,6 +2,10 @@
 import { NextResponse } from "next/server";
 import { auth0 } from "../../../../../lib/auth0";
 
+const NO_STORE_HEADERS = {
+    "Cache-Control": "no-store",
+};
+
 type JsonObject = Record<string, unknown>;
 
 function decodeJwtPart(part: string): JsonObject {
@@ -29,7 +33,7 @@ export async function GET() {
     if (process.env.NODE_ENV !== "development") {
         return NextResponse.json(
             { error: "Not found" },
-            { status: 404 }
+            { status: 404, headers: NO_STORE_HEADERS }
         );
     }
 
@@ -39,7 +43,7 @@ export async function GET() {
         if (!session) {
             return NextResponse.json(
                 { error: "Auth0 session required" },
-                { status: 401 }
+                { status: 401, headers: NO_STORE_HEADERS }
             );
         }
 
@@ -49,11 +53,14 @@ export async function GET() {
         const parts = token.split(".");
 
         if (parts.length !== 3) {
-            return NextResponse.json({
-                tokenRetrieved: true,
-                jwtFormatValid: false,
-                signatureVerified: false,
-            });
+            return NextResponse.json(
+                {
+                    tokenRetrieved: true,
+                    jwtFormatValid: false,
+                    signatureVerified: false,
+                },
+                { status: 200, headers: NO_STORE_HEADERS }
+            );
         }
 
         // Decode only. This is NOT signature verification.
@@ -111,45 +118,44 @@ export async function GET() {
                 claims.exp > Math.floor(Date.now() / 1000),
         };
 
-        return NextResponse.json({
-            tokenRetrieved: true,
-            jwtFormatValid: true,
-            checks,
-            signatureCryptographicallyVerified: false,
-            authorizationDecisionMade: false,
-            note:
-                "Development diagnostic only. Backend cryptographic verification is still required.",
-        });
+        return NextResponse.json(
+            {
+                tokenRetrieved: true,
+                jwtFormatValid: true,
+                checks,
+                signatureCryptographicallyVerified: false,
+                authorizationDecisionMade: false,
+                note:
+                    "Development diagnostic only. Backend cryptographic verification is still required.",
+            },
+            { status: 200, headers: NO_STORE_HEADERS }
+        );
     } catch (error: unknown) {
-        const errorName =
-            error instanceof Error ? error.name : "UnknownError";
+        const rawErrorName =
+            error instanceof Error ? error.name : "";
 
-        const errorMessage =
-            error instanceof Error ? error.message : "Unknown error";
+        const safeErrorName =
+            /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(rawErrorName)
+                ? rawErrorName
+                : "UnknownError";
 
-        // Never log access tokens or JWTs.
-        const safeMessage = errorMessage
-            .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
-            .replace(
-                /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
-                "[JWT REDACTED]"
-            )
-            .slice(0, 200);
-
+        // Never expose raw SDK error messages, tokens, or credentials.
         console.error("[OIDC token diagnostics] Failed:", {
-            name: errorName,
-            message: safeMessage,
+            name: safeErrorName,
         });
 
         return NextResponse.json(
             {
                 error: "Unable to retrieve or inspect the access token.",
                 diagnostic: {
-                    name: errorName,
-                    message: safeMessage,
+                    code: "token_diagnostics_failed",
+                    name: safeErrorName,
                 },
             },
-            { status: 502 }
+            {
+                status: 502,
+                headers: NO_STORE_HEADERS,
+            }
         );
     }
 }
