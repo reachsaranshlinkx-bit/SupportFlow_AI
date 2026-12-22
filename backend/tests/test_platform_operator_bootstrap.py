@@ -386,7 +386,7 @@ async def test_execute_bootstrap_uses_verified_issuer_and_subject(
     assert kwargs["user_id"] == user_id
     assert kwargs["issuer"] == id_claims["iss"]
     assert kwargs["subject"] == id_claims["sub"]
-    assert "email" not in kwargs
+    assert kwargs["auth0_verified_email"] == id_claims["email"]
 
     dispose.assert_awaited_once()
 

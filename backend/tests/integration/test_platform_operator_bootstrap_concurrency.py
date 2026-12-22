@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text
@@ -24,7 +24,7 @@ pytestmark = pytest.mark.integration
 
 async def _create_verified_users(
     factory: async_sessionmaker[AsyncSession],
-) -> list[uuid4]:
+) -> list[tuple[UUID, str]]:
     """Create and commit two verified bootstrap candidates."""
 
     suffix = uuid4().hex
@@ -48,9 +48,9 @@ async def _create_verified_users(
         session.add_all(users)
         await session.flush()
 
-        user_ids = [user.id for user in users]
+        user_records = [(user.id, user.email) for user in users]
 
-    return user_ids
+    return user_records
 
 
 @pytest.mark.asyncio
@@ -79,7 +79,8 @@ async def test_concurrent_first_operator_bootstrap_allows_exactly_one_winner(
     assert len(set(backend_pids)) == 2
 
     # Create two verified users in committed transactions.
-    user_ids = await _create_verified_users(factory)
+    user_records = await _create_verified_users(factory)
+    user_ids = [user_id for user_id, _ in user_records]
 
     issuer = "https://issuer.example/"
     subjects = [
@@ -92,20 +93,21 @@ async def test_concurrent_first_operator_bootstrap_allows_exactly_one_winner(
     # Ensure both attempts begin together.
     attempt_barrier = asyncio.Barrier(2)
 
-    async def attempt_bootstrap(user_id, subject):
+    async def attempt_bootstrap(user_id, email, subject):
         await attempt_barrier.wait()
 
         return await admin_service.bootstrap_first_platform_operator(
             user_id=user_id,
             issuer=issuer,
             subject=subject,
+            auth0_verified_email=email,
             expires_at=expires_at,
             session_factory=factory,
         )
 
     outcomes = await asyncio.gather(
-        attempt_bootstrap(user_ids[0], subjects[0]),
-        attempt_bootstrap(user_ids[1], subjects[1]),
+        attempt_bootstrap(user_records[0][0], user_records[0][1], subjects[0]),
+        attempt_bootstrap(user_records[1][0], user_records[1][1], subjects[1]),
         return_exceptions=True,
     )
 

@@ -39,6 +39,10 @@ class PlatformOperatorConflictError(PlatformOperatorAdminError):
     """The requested identity operation conflicts with existing state."""
 
 
+class PlatformOperatorIdentityEmailMismatchError(PlatformOperatorAdminError):
+    """The verified Auth0 email does not match the SupportFlow user's email."""
+
+
 class PlatformOperatorGrantNotFoundError(PlatformOperatorAdminError):
     """The requested platform permission grant does not exist."""
 
@@ -622,19 +626,30 @@ async def bootstrap_first_platform_operator(
     user_id: UUID,
     issuer: str,
     subject: str,
+    auth0_verified_email: str,
     expires_at: datetime,
     session_factory: SessionFactory | None = None,
 ) -> tuple[UUID, UUID]:
     """Atomically provision the first platform operator.
 
-    The verified OIDC issuer/subject must come from the trusted token
-    verifier. The candidate user is also recorded as the audit actor.
+    The verified OIDC issuer/subject and verified email must come from the
+    trusted token verifier. The candidate user is also recorded as the audit
+    actor.
     """
 
     if not isinstance(user_id, UUID):
         raise TypeError("user_id must be a UUID.")
 
     _validate_grant_expiry(expires_at)
+
+    if (
+        not isinstance(auth0_verified_email, str)
+        or not auth0_verified_email.strip()
+        or len(auth0_verified_email) > 320
+    ):
+        raise ValueError("Invalid verified Auth0 email.")
+
+    normalized_auth0_email = auth0_verified_email.strip().casefold()
 
     if (
         not isinstance(issuer, str)
@@ -671,6 +686,11 @@ async def bootstrap_first_platform_operator(
             if not user.is_verified:
                 raise PlatformOperatorUserUnavailableError(
                     "The specified SupportFlow user must already be verified."
+                )
+
+            if normalized_auth0_email != user.email.strip().casefold():
+                raise PlatformOperatorIdentityEmailMismatchError(
+                    "The verified Auth0 email does not match the SupportFlow user."
                 )
 
             # Reject every historical management grant, including
@@ -920,6 +940,7 @@ __all__ = [
     "PlatformOperatorGrantConflictError",
     "PlatformOperatorGrantNotFoundError",
     "PlatformOperatorGrantRecord",
+    "PlatformOperatorIdentityEmailMismatchError",
     "PlatformOperatorIdentityNotFoundError",
     "PlatformOperatorIdentityRecord",
     "PlatformOperatorRecord",
