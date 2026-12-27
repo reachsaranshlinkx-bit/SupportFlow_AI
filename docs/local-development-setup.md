@@ -552,3 +552,13 @@ After verifying databases, roles, `vector`, `public` schema ownership, and post-
 docker rm -f supportflow-pgvector-bootstrap-test
 docker volume rm supportflow_pgvector_bootstrap_test
 ```
+
+
+---
+
+## Docker Compose Host Ports & Redis Persistence
+
+- **Default pgvector host port**: `5435` (override via `PGVECTOR_PORT` in root `.env`).
+- **Default Redis host port**: `6379` (override via `REDIS_PORT` in root `.env`).
+- **Root `.env` vs `backend/.env`**: Root `.env` controls Docker Compose host-port interpolation (`PGVECTOR_PORT`, `REDIS_PORT`). If you override `PGVECTOR_PORT`, update every applicable PostgreSQL connection URL configured and used in your `backend/.env` (such as `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SUPPORTFLOW_TEST_DATABASE_URL`, `SUPPORTFLOW_MIGRATION_DATABASE_URL`, and `SUPPORTFLOW_OPERATOR_BOOTSTRAP_TEST_DATABASE_URL`, if configured). Similarly, if you override `REDIS_PORT`, update `REDIS_URL` in `backend/.env` to match.
+- **Redis persistence**: `redis` mounts the Compose-managed named volume `supportflow_redis_data` at `/data`, which retains Redis persistence files across container recreation when the volume is kept. However, a mounted volume alone does not guarantee that every latest write survives an unexpected failure—actual durability depends on Redis's configured snapshot/AOF policy. Redis is used for cache, rate limiting, and session-related transient state, not as the authoritative application database.

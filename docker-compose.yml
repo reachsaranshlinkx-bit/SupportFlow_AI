@@ -26,7 +26,7 @@ services:
       - path: docker/postgres-vector.env
         required: true
     ports:
-      - "127.0.0.1:5435:5432"
+      - "127.0.0.1:${PGVECTOR_PORT:-5435}:5432"
     volumes:
       - pgvector_data:/var/lib/postgresql/data
       - ./docker/init-postgres-vector.sh:/docker-entrypoint-initdb.d/01-init-postgres-vector.sh:ro
@@ -42,7 +42,9 @@ services:
     container_name: supportflow-redis
     restart: unless-stopped
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -130,3 +132,5 @@ volumes:
   pgvector_data:
     external: true
     name: supportflow_pgvector_data
+  redis_data:
+    name: supportflow_redis_data

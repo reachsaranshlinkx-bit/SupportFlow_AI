@@ -40,7 +40,7 @@ def test_docker_compose_preserves_external_volume_and_mounts_init_script():
     assert "postgres-vector:" in content
     assert "pgvector/pgvector:0.8.7-pg16-bookworm" in content
     assert "docker/postgres-vector.env" in content
-    assert "127.0.0.1:5435:5432" in content
+    assert "127.0.0.1:${PGVECTOR_PORT:-5435}:5432" in content
     assert (
         "./docker/init-postgres-vector.sh:/docker-entrypoint-initdb.d/01-init-postgres-vector.sh:ro"
         in content
