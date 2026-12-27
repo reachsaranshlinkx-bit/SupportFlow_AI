@@ -42,3 +42,5 @@ next-env.d.ts
 # Playwright-generated output
 /test-results/
 /playwright-report/
+
+/backend/.env.save

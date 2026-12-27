@@ -1,14 +1,14 @@
 'use client';
 
 import * as React from 'react';
-import { useSearchParams, useRouter } from 'next/navigation';
 import {
   Search,
   BookOpen,
-  Sparkles,
-  ShieldCheck,
   FileText,
   Layers,
+  Upload,
+  RefreshCw,
+  AlertCircle,
   X,
 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
@@ -17,304 +17,666 @@ import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { StatCard } from '@/components/layout/stat-card';
 import { PageHeader } from '@/components/layout/page-header';
-import { PolicyDocument } from '@/lib/demo/types';
+import { useAuth } from '@/lib/auth/use-auth';
+import { ApiError } from '@/lib/api/client';
 import {
-  getAllPolicyDocuments,
-  getPolicyDocumentById,
-  filterPolicyDocuments,
-  getKnowledgeBaseMetrics,
-  getTicketsCitingPolicy,
-} from '@/lib/demo/demo-helpers';
+  getKnowledgeDocument,
+  listKnowledgeBases,
+  listKnowledgeDocuments,
+} from '@/lib/api/knowledge';
+import type {
+  KnowledgeBase,
+  KnowledgeDocumentDetail,
+  KnowledgeDocumentSummary,
+  KnowledgeDocumentTransitionResponse,
+  KnowledgeDocumentUploadResponse,
+} from '@/lib/types/knowledge';
 import { KnowledgeArticleCard } from './knowledge-article-card';
 import { KnowledgeArticleDetail } from './knowledge-article-detail';
-
-const CATEGORY_FILTERS: { value: string; label: string }[] = [
-  { value: 'all', label: 'All Domains' },
-  { value: 'damaged_goods', label: 'Damaged Goods' },
-  { value: 'shipping', label: 'Shipping & Delivery' },
-  { value: 'returns_refunds', label: 'Returns & Refunds' },
-  { value: 'billing', label: 'Billing & Charges' },
-  { value: 'cancellation', label: 'Cancellation' },
-  { value: 'warranty', label: 'Hardware Warranty' },
-  { value: 'vip_courtesy', label: 'VIP Courtesy' },
-  { value: 'general', label: 'General' },
-];
+import {
+  PROCESSING_POLL_INTERVAL_MS,
+  hasReachedPollLimit,
+  isTerminalProcessingStatus,
+} from './knowledge-processing-status';
+import { KnowledgeUploadDialog } from './knowledge-upload-dialog';
 
 const STATUS_FILTERS: { value: string; label: string }[] = [
   { value: 'all', label: 'All Statuses' },
   { value: 'published', label: 'Published' },
   { value: 'under_review', label: 'Under Review' },
+  { value: 'draft', label: 'Draft' },
+  { value: 'archived', label: 'Archived' },
 ];
 
 export function KnowledgeBaseWorkspace() {
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  const articleQuery = searchParams?.get('article');
+  const { activeWorkspace, isLoading: authLoading, isAuthenticated } = useAuth();
+  const workspaceId = activeWorkspace?.workspace_id ?? null;
 
-  const [activeArticleId, setActiveArticleId] = React.useState<string | null>(null);
-  const [mobileDetailOpen, setMobileDetailOpen] = React.useState(Boolean(articleQuery));
+  const [knowledgeBases, setKnowledgeBases] = React.useState<KnowledgeBase[]>([]);
+  const [loadedKbWorkspaceId, setLoadedKbWorkspaceId] = React.useState<string | null>(
+    null
+  );
+  const [selectedKbId, setSelectedKbId] = React.useState<string | null>(null);
+  const [kbLoading, setKbLoading] = React.useState(false);
+  const [kbError, setKbError] = React.useState<string | null>(null);
+
+  const [documents, setDocuments] = React.useState<KnowledgeDocumentSummary[]>([]);
+  const [loadedDocsKey, setLoadedDocsKey] = React.useState<string | null>(null);
+  const [totalDocuments, setTotalDocuments] = React.useState(0);
+  const [docsLoading, setDocsLoading] = React.useState(false);
+  const [docsError, setDocsError] = React.useState<string | null>(null);
+
+  const [selectedDocId, setSelectedDocId] = React.useState<string | null>(null);
+  const [docDetail, setDocDetail] = React.useState<KnowledgeDocumentDetail | null>(null);
+  const [loadedDetailKey, setLoadedDetailKey] = React.useState<string | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = React.useState(false);
+
   const [searchQuery, setSearchQuery] = React.useState('');
-  const [selectedCategory, setSelectedCategory] = React.useState('all');
   const [selectedStatus, setSelectedStatus] = React.useState('all');
+  const [uploadOpen, setUploadOpen] = React.useState(false);
+  const [pollLimitReached, setPollLimitReached] = React.useState(false);
+  const [manualRefreshing, setManualRefreshing] = React.useState(false);
 
-  // Compute metrics
-  const metrics = React.useMemo(() => getKnowledgeBaseMetrics(), []);
+  const pollAttemptsRef = React.useRef(0);
+  const pollInFlightReqRef = React.useRef<symbol | null>(null);
+  const manualRefreshControllerRef = React.useRef<AbortController | null>(null);
+  const manualRefreshTokenRef = React.useRef<symbol | null>(null);
+  const kbGenRef = React.useRef(0);
+  const docsGenRef = React.useRef(0);
+  const detailGenRef = React.useRef(0);
+  const [initialDetailReadyKey, setInitialDetailReadyKey] = React.useState<string | null>(
+    null
+  );
 
-  // Filtered documents
-  const filteredDocuments = React.useMemo(() => {
-    return filterPolicyDocuments(searchQuery, selectedCategory, selectedStatus);
-  }, [searchQuery, selectedCategory, selectedStatus]);
+  // Derived identity-guarded state so stale data from a previous workspace/KB/doc never renders
+  const isKbForCurrentWorkspace = Boolean(
+    workspaceId && loadedKbWorkspaceId === workspaceId
+  );
+  const visibleKnowledgeBases = isKbForCurrentWorkspace ? knowledgeBases : [];
+  const visibleKbError = isKbForCurrentWorkspace ? kbError : null;
+  const visibleSelectedKbId =
+    isKbForCurrentWorkspace &&
+    selectedKbId &&
+    knowledgeBases.some((kb) => kb.id === selectedKbId)
+      ? selectedKbId
+      : null;
 
-  // Selected document record derived deterministically
-  const selectedDocument = React.useMemo(() => {
-    if (activeArticleId) {
-      const doc = getPolicyDocumentById(activeArticleId);
-      if (doc) return doc;
+  const currentDocsKey =
+    workspaceId && visibleSelectedKbId ? `${workspaceId}:${visibleSelectedKbId}` : null;
+  const isDocsForCurrentSelection = Boolean(
+    currentDocsKey && loadedDocsKey === currentDocsKey
+  );
+  const visibleDocuments = React.useMemo(
+    () => (isDocsForCurrentSelection ? documents : []),
+    [isDocsForCurrentSelection, documents]
+  );
+  const visibleTotalDocuments = isDocsForCurrentSelection ? totalDocuments : 0;
+  const visibleDocsError = isDocsForCurrentSelection ? docsError : null;
+
+  const currentDetailKey =
+    workspaceId && visibleSelectedKbId && selectedDocId
+      ? `${workspaceId}:${visibleSelectedKbId}:${selectedDocId}`
+      : null;
+  const isDetailForCurrentSelection = Boolean(
+    currentDetailKey && loadedDetailKey === currentDetailKey
+  );
+  const visibleDocDetail = isDetailForCurrentSelection ? docDetail : null;
+  const visibleDetailError = isDetailForCurrentSelection ? detailError : null;
+  const visibleDetailLoading =
+    Boolean(currentDetailKey) && !isDetailForCurrentSelection && detailLoading;
+
+  // 1. Load Knowledge Bases when workspace changes
+  const fetchKbs = React.useCallback(async (wsId: string, signal?: AbortSignal) => {
+    const gen = ++kbGenRef.current;
+    docsGenRef.current += 1;
+    detailGenRef.current += 1;
+    setKnowledgeBases([]);
+    setSelectedKbId(null);
+    setDocuments([]);
+    setTotalDocuments(0);
+    setSelectedDocId(null);
+    setDocDetail(null);
+    setInitialDetailReadyKey(null);
+    setKbLoading(true);
+    setKbError(null);
+    try {
+      const res = await listKnowledgeBases(wsId, { signal });
+      if (signal?.aborted || gen !== kbGenRef.current) return;
+      setKnowledgeBases(res.items);
+      setLoadedKbWorkspaceId(wsId);
+      const defaultKb = res.items.find((kb) => kb.is_default) ?? res.items[0] ?? null;
+      setSelectedKbId(defaultKb?.id ?? null);
+    } catch (err) {
+      if (signal?.aborted || gen !== kbGenRef.current) return;
+      setKnowledgeBases([]);
+      setLoadedKbWorkspaceId(wsId);
+      setSelectedKbId(null);
+      setKbError(
+        err instanceof ApiError ? err.message : 'Failed to load Knowledge Bases.'
+      );
+    } finally {
+      if (!signal?.aborted && gen === kbGenRef.current) {
+        setKbLoading(false);
+      }
     }
-    if (articleQuery) {
-      const doc = getPolicyDocumentById(articleQuery);
-      if (doc) return doc;
-    }
-    return filteredDocuments[0] || getAllPolicyDocuments()[0] || null;
-  }, [activeArticleId, articleQuery, filteredDocuments]);
-
-  // Citation counts map for fast lookup
-  const citationCounts = React.useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const doc of getAllPolicyDocuments()) {
-      counts[doc.id] = getTicketsCitingPolicy(doc.id).length;
-    }
-    return counts;
   }, []);
 
-  const handleSelectDocument = (doc: PolicyDocument) => {
-    setActiveArticleId(doc.id);
-    setMobileDetailOpen(true);
-    router.replace(`/knowledge-base?article=${doc.id}`, { scroll: false });
-  };
+  React.useEffect(() => {
+    if (authLoading || !isAuthenticated || !workspaceId) {
+      return;
+    }
+    const controller = new AbortController();
+    void Promise.resolve().then(() => fetchKbs(workspaceId, controller.signal));
+    return () => controller.abort();
+  }, [authLoading, isAuthenticated, workspaceId, fetchKbs]);
 
-  const handleBackToList = () => {
-    setMobileDetailOpen(false);
-    if (articleQuery) {
-      router.replace('/knowledge-base', { scroll: false });
+  // 2. Load documents when selected Knowledge Base changes
+  const fetchDocuments = React.useCallback(
+    async (
+      wsId: string,
+      kbId: string,
+      preserveSelectionId?: string,
+      signal?: AbortSignal
+    ) => {
+      const gen = ++docsGenRef.current;
+      detailGenRef.current += 1;
+      setDocuments([]);
+      setTotalDocuments(0);
+      setSelectedDocId(null);
+      setDocDetail(null);
+      setInitialDetailReadyKey(null);
+      setDocsLoading(true);
+      setDocsError(null);
+      try {
+        const res = await listKnowledgeDocuments(wsId, kbId, {
+          limit: 50,
+          offset: 0,
+          signal,
+        });
+        if (signal?.aborted || gen !== docsGenRef.current) return;
+        setDocuments(res.items);
+        setLoadedDocsKey(`${wsId}:${kbId}`);
+        setTotalDocuments(res.total);
+        setSelectedDocId((prev) => {
+          const target = preserveSelectionId ?? prev;
+          if (target && res.items.some((d) => d.id === target)) {
+            return target;
+          }
+          return res.items[0]?.id ?? null;
+        });
+      } catch (err) {
+        if (signal?.aborted || gen !== docsGenRef.current) return;
+        setDocuments([]);
+        setLoadedDocsKey(`${wsId}:${kbId}`);
+        setTotalDocuments(0);
+        setDocsError(
+          err instanceof ApiError ? err.message : 'Failed to load documents.'
+        );
+      } finally {
+        if (!signal?.aborted && gen === docsGenRef.current) {
+          setDocsLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  React.useEffect(() => {
+    if (!workspaceId || !visibleSelectedKbId) {
+      return;
+    }
+    const controller = new AbortController();
+    void Promise.resolve().then(() =>
+      fetchDocuments(workspaceId, visibleSelectedKbId, undefined, controller.signal)
+    );
+    return () => controller.abort();
+  }, [workspaceId, visibleSelectedKbId, fetchDocuments]);
+
+  // 3. Load document details when selection changes
+  const fetchDetail = React.useCallback(
+    async (
+      wsId: string,
+      kbId: string,
+      docId: string,
+      silent = false,
+      signal?: AbortSignal
+    ) => {
+      const reqGen = ++detailGenRef.current;
+      if (!silent) {
+        setDocDetail(null);
+        setInitialDetailReadyKey(null);
+        setDetailLoading(true);
+        setDetailError(null);
+      }
+      try {
+        const detail = await getKnowledgeDocument(wsId, kbId, docId, { signal });
+        if (signal?.aborted || reqGen !== detailGenRef.current) return null;
+        setDocDetail(detail);
+        setLoadedDetailKey(`${wsId}:${kbId}:${docId}`);
+        setInitialDetailReadyKey(`${wsId}:${kbId}:${docId}`);
+        setDocuments((prev) =>
+          prev.map((item) =>
+            item.id === detail.id
+              ? {
+                  ...item,
+                  status: detail.status,
+                  processing_status:
+                    detail.current_version?.processing_status ?? item.processing_status,
+                }
+              : item
+          )
+        );
+        return detail;
+      } catch (err) {
+        if (signal?.aborted || reqGen !== detailGenRef.current) return null;
+        if (!silent) {
+          setDocDetail(null);
+          setLoadedDetailKey(`${wsId}:${kbId}:${docId}`);
+          setDetailError(
+            err instanceof ApiError ? err.message : 'Failed to load document details.'
+          );
+        }
+        return null;
+      } finally {
+        if (!silent && !signal?.aborted && reqGen === detailGenRef.current) {
+          setDetailLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  React.useEffect(() => {
+    pollAttemptsRef.current = 0;
+    pollInFlightReqRef.current = null;
+    if (manualRefreshControllerRef.current) {
+      manualRefreshControllerRef.current.abort();
+      manualRefreshControllerRef.current = null;
+    }
+    manualRefreshTokenRef.current = null;
+    if (!workspaceId || !visibleSelectedKbId || !selectedDocId) {
+      return;
+    }
+    const controller = new AbortController();
+    void Promise.resolve().then(() => {
+      setPollLimitReached(false);
+      setManualRefreshing(false);
+      return fetchDetail(
+        workspaceId,
+        visibleSelectedKbId,
+        selectedDocId,
+        false,
+        controller.signal
+      );
+    });
+    return () => {
+      controller.abort();
+      if (manualRefreshControllerRef.current) {
+        manualRefreshControllerRef.current.abort();
+        manualRefreshControllerRef.current = null;
+      }
+    };
+  }, [workspaceId, visibleSelectedKbId, selectedDocId, fetchDetail]);
+
+  // 4. Bounded recursive setTimeout polling (3s interval, max 40 attempts)
+  const currentProcessingStatus =
+    visibleDocDetail?.current_version?.processing_status ?? null;
+  const selectionKey = currentDetailKey;
+
+  React.useEffect(() => {
+    if (
+      !workspaceId ||
+      !visibleSelectedKbId ||
+      !selectedDocId ||
+      !selectionKey ||
+      initialDetailReadyKey !== selectionKey ||
+      !currentProcessingStatus ||
+      isTerminalProcessingStatus(currentProcessingStatus) ||
+      pollLimitReached
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (hasReachedPollLimit(pollAttemptsRef.current)) {
+        setPollLimitReached(true);
+        return;
+      }
+      timerId = setTimeout(async () => {
+        if (cancelled || pollInFlightReqRef.current !== null) return;
+        const reqToken = Symbol('poll');
+        pollInFlightReqRef.current = reqToken;
+        pollAttemptsRef.current += 1;
+        try {
+          await fetchDetail(
+            workspaceId,
+            visibleSelectedKbId,
+            selectedDocId,
+            true,
+            controller.signal
+          );
+        } finally {
+          if (pollInFlightReqRef.current === reqToken) {
+            pollInFlightReqRef.current = null;
+          }
+        }
+        if (!cancelled) {
+          if (hasReachedPollLimit(pollAttemptsRef.current)) {
+            setPollLimitReached(true);
+          } else {
+            scheduleNext();
+          }
+        }
+      }, PROCESSING_POLL_INTERVAL_MS);
+    };
+
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [
+    workspaceId,
+    visibleSelectedKbId,
+    selectedDocId,
+    selectionKey,
+    initialDetailReadyKey,
+    currentProcessingStatus,
+    pollLimitReached,
+    fetchDetail,
+  ]);
+
+  const handleManualRefresh = async () => {
+    if (
+      !workspaceId ||
+      !visibleSelectedKbId ||
+      !selectedDocId ||
+      manualRefreshing ||
+      pollInFlightReqRef.current !== null
+    ) {
+      return;
+    }
+    const reqToken = Symbol('manual-refresh');
+    const controller = new AbortController();
+    pollInFlightReqRef.current = reqToken;
+    manualRefreshTokenRef.current = reqToken;
+    manualRefreshControllerRef.current = controller;
+    setManualRefreshing(true);
+    try {
+      await fetchDetail(
+        workspaceId,
+        visibleSelectedKbId,
+        selectedDocId,
+        true,
+        controller.signal
+      );
+    } finally {
+      if (pollInFlightReqRef.current === reqToken) {
+        pollInFlightReqRef.current = null;
+      }
+      if (manualRefreshTokenRef.current === reqToken) {
+        manualRefreshTokenRef.current = null;
+        manualRefreshControllerRef.current = null;
+        setManualRefreshing(false);
+      }
     }
   };
 
-  const handleClearFilters = () => {
-    setSearchQuery('');
-    setSelectedCategory('all');
-    setSelectedStatus('all');
+  const handleUploaded = (res: KnowledgeDocumentUploadResponse) => {
+    if (!workspaceId || !visibleSelectedKbId) return;
+    pollAttemptsRef.current = 0;
+    setPollLimitReached(false);
+    void fetchDocuments(workspaceId, visibleSelectedKbId, res.document_id);
   };
 
-  const isMobileDetailVisible = mobileDetailOpen || Boolean(articleQuery);
+  const handleTransitionSuccess = (res: KnowledgeDocumentTransitionResponse) => {
+    if (!workspaceId || !visibleSelectedKbId) return;
+    void fetchDetail(workspaceId, visibleSelectedKbId, res.document_id);
+    void fetchDocuments(workspaceId, visibleSelectedKbId, res.document_id);
+  };
+
+  const handleConflictRefresh = (documentId: string) => {
+    if (!workspaceId || !visibleSelectedKbId) return;
+    void fetchDetail(workspaceId, visibleSelectedKbId, documentId);
+  };
+
+  const filteredDocuments = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return visibleDocuments.filter((doc) => {
+      if (selectedStatus !== 'all' && doc.status !== selectedStatus) return false;
+      if (!q) return true;
+      return (
+        doc.title.toLowerCase().includes(q) ||
+        doc.display_id.toLowerCase().includes(q) ||
+        doc.category.toLowerCase().includes(q)
+      );
+    });
+  }, [visibleDocuments, searchQuery, selectedStatus]);
+
+  const indexedCount = visibleDocuments.filter(
+    (d) => d.processing_status === 'indexed'
+  ).length;
+  const publishedCount = visibleDocuments.filter((d) => d.status === 'published').length;
+
+  if (authLoading) {
+    return (
+      <div className="p-6 text-sm text-muted-foreground">
+        Loading workspace session...
+      </div>
+    );
+  }
+
+  if (!isAuthenticated || !workspaceId) {
+    return (
+      <div className="p-6 text-sm text-muted-foreground">
+        Select an active workspace to view Knowledge Base documents.
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      {/* Page Header */}
       <PageHeader
-        title="Knowledge Base & Policy Repository"
-        description="Canonical e-commerce store policies and compliance rules cited by AI investigation agents and supervisor workflows."
+        title="Knowledge Base"
+        description="Manage workspace documents, ingestion status, and versions."
       >
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="text-xs font-mono px-2.5 py-1 text-primary border-primary/30 bg-primary/5">
-            Synthetic Demo Data
-          </Badge>
-        </div>
+        {visibleSelectedKbId && (
+          <Button onClick={() => setUploadOpen(true)}>
+            <Upload className="h-4 w-4 mr-2" />
+            Upload Document
+          </Button>
+        )}
       </PageHeader>
 
-      {/* Top Metrics Row */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         <StatCard
-          label="Policy Documents"
-          value={metrics.totalArticles.toString()}
-          delta="Canonical store rules"
-          deltaType="neutral"
+          label="Total Documents"
+          value={String(visibleTotalDocuments)}
+          icon={FileText}
+        />
+        <StatCard
+          label="Published (Loaded)"
+          value={String(publishedCount)}
           icon={BookOpen}
-          iconColor="text-primary"
         />
         <StatCard
-          label="Active Ticket Citations"
-          value={metrics.totalActiveCitations.toString()}
-          delta="Cited in demo queue"
-          deltaType="up"
-          icon={Sparkles}
-          iconColor="text-ai"
-        />
-        <StatCard
-          label="Policy Domains"
-          value={metrics.totalCategories.toString()}
-          delta="Damages, returns & transit"
-          deltaType="neutral"
+          label="Indexed (Loaded)"
+          value={String(indexedCount)}
           icon={Layers}
-          iconColor="text-info"
-        />
-        <StatCard
-          label="Published & Current"
-          value={metrics.publishedCount.toString()}
-          delta={`${metrics.underReviewCount} under review`}
-          deltaType="neutral"
-          icon={ShieldCheck}
-          iconColor="text-success"
         />
       </div>
 
-      {/* Search & Filter Controls */}
-      <div className="space-y-3 bg-card/60 p-4 rounded-xl border border-border/80">
-        <div className="flex flex-col sm:flex-row gap-3">
-          {/* Search Bar */}
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search policies by title, ID (e.g. KB-POL-03), tag, or rule text..."
-              className="h-10 pl-9 pr-8"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-0.5"
-                title="Clear search"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
-          </div>
+      {visibleKbError && (
+        <div className="flex items-center justify-between rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4" />
+            {visibleKbError}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void fetchKbs(workspaceId)}
+          >
+            <RefreshCw className="h-3.5 w-3.5 mr-1" />
+            Retry
+          </Button>
+        </div>
+      )}
 
-          {/* Status Filter Buttons */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {STATUS_FILTERS.map((filter) => (
-              <button
-                key={filter.value}
-                type="button"
-                onClick={() => setSelectedStatus(filter.value)}
-                className={`rounded-lg border px-3 py-2 text-xs font-medium transition-all ${
-                  selectedStatus === filter.value
-                    ? 'border-primary bg-primary text-primary-foreground shadow-xs'
-                    : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground'
-                }`}
+      {!kbLoading && visibleKnowledgeBases.length === 0 && !visibleKbError ? (
+        <div className="rounded-xl border bg-card p-8 text-center text-sm text-muted-foreground">
+          No Knowledge Bases found in this workspace.
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            {visibleKnowledgeBases.map((kb) => (
+              <Badge
+                key={kb.id}
+                variant={kb.id === visibleSelectedKbId ? 'default' : 'outline'}
+                className="cursor-pointer px-3 py-1 text-xs"
+                onClick={() => setSelectedKbId(kb.id)}
               >
-                {filter.label}
-              </button>
+                {kb.name}
+                {kb.is_default ? ' (Default)' : ''}
+              </Badge>
             ))}
           </div>
-        </div>
 
-        {/* Category Pills Bar */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-          {CATEGORY_FILTERS.map((cat) => (
-            <button
-              key={cat.value}
-              type="button"
-              onClick={() => setSelectedCategory(cat.value)}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-all ${
-                selectedCategory === cat.value
-                  ? 'border-primary bg-primary/10 text-primary font-semibold'
-                  : 'border-border/80 bg-background/50 text-muted-foreground hover:bg-accent hover:text-foreground'
-              }`}
-            >
-              {cat.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Two-Pane Knowledge Base Workspace */}
-      <div className="rounded-xl border border-border/80 bg-card overflow-hidden shadow-xs">
-        <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[640px] h-[calc(100vh-380px)]">
-          {/* Left Column: Document Queue */}
-          <div
-            className={`lg:col-span-5 xl:col-span-4 flex flex-col border-b lg:border-b-0 lg:border-r border-border/80 bg-muted/10 ${
-              isMobileDetailVisible ? 'hidden lg:flex' : 'flex'
-            }`}
-          >
-            {/* Queue Header */}
-            <div className="flex items-center justify-between border-b px-4 py-3 bg-muted/20">
-              <div className="flex items-center gap-2">
-                <FileText className="h-4 w-4 text-muted-foreground" />
-                <span className="text-xs font-semibold text-foreground">
-                  Policy Articles
-                </span>
-                <Badge variant="secondary" className="text-[10px] h-5 px-1.5 font-mono">
-                  {filteredDocuments.length}
-                </Badge>
-              </div>
-
-              {(searchQuery || selectedCategory !== 'all' || selectedStatus !== 'all') && (
-                <button
+          <div className="flex flex-col sm:flex-row gap-3">
+            <div className="relative flex-1">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+              <Input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter loaded documents by title, ID, or category..."
+                className="pl-9"
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {STATUS_FILTERS.map((f) => (
+                <Button
+                  key={f.value}
                   type="button"
-                  onClick={handleClearFilters}
-                  className="text-[11px] text-primary hover:underline font-medium"
+                  size="sm"
+                  variant={selectedStatus === f.value ? 'default' : 'outline'}
+                  onClick={() => setSelectedStatus(f.value)}
                 >
-                  Reset filters
-                </button>
+                  {f.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+
+          {visibleDocsError ? (
+            <div className="flex items-center justify-between rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              <span>{visibleDocsError}</span>
+              {visibleSelectedKbId && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void fetchDocuments(workspaceId, visibleSelectedKbId)}
+                >
+                  Retry
+                </Button>
               )}
             </div>
-
-            {/* Scrollable Document Cards */}
-            <ScrollArea className="flex-1 p-3">
-              {filteredDocuments.length > 0 ? (
-                <div className="flex flex-col gap-2.5">
-                  {filteredDocuments.map((doc) => (
-                    <KnowledgeArticleCard
-                      key={doc.id}
-                      document={doc}
-                      isSelected={selectedDocument?.id === doc.id}
-                      citationCount={citationCounts[doc.id] || 0}
-                      onSelect={handleSelectDocument}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <div className="py-16 text-center px-4 space-y-3">
-                  <BookOpen className="mx-auto h-8 w-8 text-muted-foreground/60" />
-                  <p className="text-sm font-medium text-foreground">
-                    No matching policy documents
-                  </p>
-                  <p className="text-xs text-muted-foreground max-w-xs mx-auto">
-                    Try searching with different terms or reset your active filters.
-                  </p>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={handleClearFilters}
-                    className="h-8 text-xs mt-2"
-                  >
-                    Clear All Filters
-                  </Button>
-                </div>
-              )}
-            </ScrollArea>
-          </div>
-
-          {/* Right Column: Article Detail Reader */}
-          <div
-            className={`lg:col-span-7 xl:col-span-8 flex flex-col bg-background ${
-              isMobileDetailVisible ? 'flex' : 'hidden lg:flex'
-            }`}
-          >
-            {selectedDocument ? (
-              <KnowledgeArticleDetail
-                key={selectedDocument.id}
-                document={selectedDocument}
-                onBackToList={handleBackToList}
-              />
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-muted-foreground space-y-3">
-                <BookOpen className="h-10 w-10 text-muted-foreground/40" />
-                <h3 className="text-sm font-semibold text-foreground">
-                  No Policy Document Selected
-                </h3>
-                <p className="text-xs max-w-sm">
-                  Select a document from the left-hand directory to inspect its clauses,
-                  authoring details, and active ticket citations.
-                </p>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-5">
+                <ScrollArea className="h-[540px] pr-3">
+                  {docsLoading ? (
+                    <div className="p-6 text-sm text-muted-foreground">
+                      Loading documents...
+                    </div>
+                  ) : filteredDocuments.length === 0 ? (
+                    <div className="rounded-xl border bg-card p-6 text-center text-sm text-muted-foreground">
+                      No documents match the current view.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {filteredDocuments.map((doc) => (
+                        <KnowledgeArticleCard
+                          key={doc.id}
+                          document={doc}
+                          isSelected={doc.id === selectedDocId}
+                          onSelect={(id) => {
+                            setSelectedDocId(id);
+                            setMobileDetailOpen(true);
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </ScrollArea>
               </div>
-            )}
+
+              <div className="hidden lg:block lg:col-span-7">
+                <KnowledgeArticleDetail
+                  document={visibleDocDetail}
+                  workspaceId={workspaceId}
+                  knowledgeBaseId={visibleSelectedKbId}
+                  workspaceRole={activeWorkspace?.role ?? null}
+                  onTransitionSuccess={handleTransitionSuccess}
+                  onConflictRefresh={handleConflictRefresh}
+                  loading={visibleDetailLoading}
+                  error={visibleDetailError}
+                  pollLimitReached={pollLimitReached}
+                  onManualRefresh={handleManualRefresh}
+                  isRefreshing={manualRefreshing}
+                />
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {mobileDetailOpen && (
+        <div className="fixed inset-0 z-50 bg-background/95 p-4 overflow-y-auto lg:hidden">
+          <div className="flex justify-end mb-3">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setMobileDetailOpen(false)}
+            >
+              <X className="h-4 w-4 mr-1" />
+              Close
+            </Button>
           </div>
+          <KnowledgeArticleDetail
+            document={visibleDocDetail}
+            workspaceId={workspaceId}
+            knowledgeBaseId={visibleSelectedKbId}
+            workspaceRole={activeWorkspace?.role ?? null}
+            onTransitionSuccess={handleTransitionSuccess}
+            onConflictRefresh={handleConflictRefresh}
+            loading={visibleDetailLoading}
+            error={visibleDetailError}
+            pollLimitReached={pollLimitReached}
+            onManualRefresh={handleManualRefresh}
+            isRefreshing={manualRefreshing}
+          />
         </div>
-      </div>
+      )}
+
+      {visibleSelectedKbId && (
+        <KnowledgeUploadDialog
+          open={uploadOpen}
+          onOpenChange={setUploadOpen}
+          workspaceId={workspaceId}
+          knowledgeBaseId={visibleSelectedKbId}
+          onUploaded={handleUploaded}
+        />
+      )}
     </div>
   );
 }

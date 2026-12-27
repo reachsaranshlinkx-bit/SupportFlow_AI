@@ -20,7 +20,7 @@ pytestmark = pytest.mark.migration
 
 BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 ALEMBIC_INI_PATH: Final[Path] = BACKEND_DIR / "alembic.ini"
-EXPECTED_HEAD_REVISION: Final[str] = "2716fb578ab5"
+EXPECTED_HEAD_REVISION: Final[str] = "c3e8a1b4d9f2"
 AUTH_REVISION: Final[str] = "b4f81c9d23e5"
 UPLOAD_OPERATION_PREVIOUS_REVISION: Final[str] = "0bf299112fa2"
 EXPECTED_DATABASE_NAME: Final[str] = "supportflow_migration_test"
@@ -38,6 +38,7 @@ EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "workspaces",
         "users",
         "workspace_memberships",
+        "knowledge_ingestion_jobs",
         "refresh_tokens",
         "customers",
         "orders",
@@ -142,7 +143,11 @@ EXPECTED_INDEXES: Final[frozenset[str]] = frozenset(
         "ix_document_chunks_document_id",
         "ix_document_chunks_version_id",
         "ix_document_chunks_workspace_id",
+        "ix_document_chunks_embedding_hnsw",
         "ix_kdoc_versions_storage_key",
+        "ix_kingest_jobs_expired_lease",
+        "ix_kingest_jobs_ready",
+        "ix_kingest_jobs_workspace_status",
     }
 )
 
@@ -259,6 +264,7 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "ck_document_chunks_char_length_positive",
         "ck_document_chunks_chunk_index_non_negative",
         "ck_document_chunks_content_not_empty",
+        "ck_document_chunks_embedding_metadata_paired",
         "ck_document_chunks_token_count_positive",
         # Phase 6 Knowledge Base foreign keys
         "fk_knowledge_bases_workspace_id_workspaces",
@@ -375,6 +381,24 @@ EXPECTED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
         "fk_knowledge_archive_purge_approvals_rejected_by_user_id_users",
         "fk_knowledge_archive_purge_approvals_revoked_by_user_id_users",
         "fk_knowledge_archive_purge_approvals_consumed_by_user_id_users",
+        # M1 Knowledge Ingestion primary key
+        "pk_knowledge_ingestion_jobs",
+        # M1 Knowledge Ingestion check constraints
+        "ck_knowledge_ingestion_jobs_completed_requires_timestamp",
+        "ck_knowledge_ingestion_jobs_dead_letter_requires_timestamp",
+        "ck_knowledge_ingestion_jobs_processing_requires_lease",
+        "ck_knowledge_ingestion_jobs_processing_requires_started_at",
+        "ck_knowledge_ingestion_jobs_retry_wait_requires_schedule",
+        "ck_knowledge_ingestion_jobs_non_processing_clears_lease",
+        "ck_knowledge_ingestion_jobs_status_valid",
+        "ck_knowledge_ingestion_jobs_lease_fields_paired",
+        "ck_knowledge_ingestion_jobs_attempt_count_non_negative",
+        # M1 Knowledge Ingestion foreign keys
+        "fk_kingest_jobs_workspace_document_version",
+        "fk_kingest_jobs_workspace_document",
+        "fk_knowledge_ingestion_jobs_workspace_id_workspaces",
+        # M1 Knowledge Ingestion unique constraint
+        "uq_kingest_jobs_workspace_version",
     }
 )
 
@@ -600,6 +624,7 @@ async def test_migration_downgrade_to_base(migration_engine: AsyncEngine):
             "knowledge_documents",
             "knowledge_document_versions",
             "document_chunks",
+            "knowledge_ingestion_jobs",
             "platform_operator_identities",
             "platform_operator_grants",
             "platform_operator_audit_events",
@@ -1281,4 +1306,437 @@ async def test_platform_operator_audit_events_are_append_only(
 
         finally:
             # Roll back both the temporary user and audit event.
+            await transaction.rollback()
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ingestion_downgrade_guard_and_round_trip(
+    migration_engine: AsyncEngine,
+) -> None:
+    """Verify M1 downgrade blocks embedding records and round-trips safely."""
+
+    await run_alembic_command(
+        migration_engine,
+        "upgrade",
+        EXPECTED_HEAD_REVISION,
+    )
+
+    workspace_id = uuid4()
+    knowledge_base_id = uuid4()
+    document_id = uuid4()
+    version_id = uuid4()
+    suffix = uuid4().hex[:12]
+
+    async with migration_engine.connect() as conn:
+        transaction = await conn.begin()
+
+        try:
+
+            def _verify_m1_migration_cycle(sync_conn) -> None:
+                current_db = sync_conn.execute(
+                    text("SELECT current_database()")
+                ).scalar_one()
+
+                assert current_db == EXPECTED_DATABASE_NAME
+
+                cfg = Config(str(ALEMBIC_INI_PATH))
+                cfg.attributes["connection"] = sync_conn
+
+                # Create the minimum valid records needed for the guard.
+                sync_conn.execute(
+                    text(
+                        """
+                        INSERT INTO workspaces (id, name, slug)
+                        VALUES (:id, :name, :slug)
+                        """
+                    ),
+                    {
+                        "id": workspace_id,
+                        "name": "M1 Migration Test",
+                        "slug": f"m1-test-{suffix}",
+                    },
+                )
+
+                sync_conn.execute(
+                    text(
+                        """
+                        INSERT INTO knowledge_bases (
+                            id, workspace_id, name, slug
+                        )
+                        VALUES (:id, :workspace_id, :name, :slug)
+                        """
+                    ),
+                    {
+                        "id": knowledge_base_id,
+                        "workspace_id": workspace_id,
+                        "name": "M1 Test KB",
+                        "slug": f"m1-kb-{suffix}",
+                    },
+                )
+
+                sync_conn.execute(
+                    text(
+                        """
+                        INSERT INTO knowledge_documents (
+                            id,
+                            workspace_id,
+                            knowledge_base_id,
+                            display_id,
+                            title,
+                            slug,
+                            category
+                        )
+                        VALUES (
+                            :id,
+                            :workspace_id,
+                            :kb_id,
+                            :display_id,
+                            'M1 Test Document',
+                            :slug,
+                            'general'
+                        )
+                        """
+                    ),
+                    {
+                        "id": document_id,
+                        "workspace_id": workspace_id,
+                        "kb_id": knowledge_base_id,
+                        "display_id": f"M1-{suffix}",
+                        "slug": f"m1-document-{suffix}",
+                    },
+                )
+
+                sync_conn.execute(
+                    text(
+                        """
+                        INSERT INTO knowledge_document_versions (
+                            id,
+                            workspace_id,
+                            document_id,
+                            version_number,
+                            version_label,
+                            source_type,
+                            extracted_text,
+                            extracted_text_sha256,
+                            processing_status
+                        )
+                        VALUES (
+                            :id,
+                            :workspace_id,
+                            :document_id,
+                            1,
+                            'v1',
+                            'editor',
+                            'M1 migration guard test content',
+                            :sha256,
+                            'embedding'
+                        )
+                        """
+                    ),
+                    {
+                        "id": version_id,
+                        "workspace_id": workspace_id,
+                        "document_id": document_id,
+                        "sha256": "a" * 64,
+                    },
+                )
+
+                # Attempt downgrade. It must refuse before modifying the schema.
+                savepoint = sync_conn.begin_nested()
+
+                with pytest.raises(
+                    RuntimeError,
+                    match="processing_status='embedding'",
+                ):
+                    command.downgrade(
+                        cfg,
+                        "2716fb578ab5",
+                    )
+
+                savepoint.rollback()
+
+                # Verify M1 migration is still applied.
+                revision = sync_conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+
+                assert revision == EXPECTED_HEAD_REVISION
+
+                table_exists = sync_conn.execute(
+                    text(
+                        "SELECT to_regclass("
+                        "'public.knowledge_ingestion_jobs'"
+                        ") IS NOT NULL"
+                    )
+                ).scalar_one()
+
+                assert table_exists is True
+
+                # Resolve the embedding state.
+                sync_conn.execute(
+                    text(
+                        """
+                        UPDATE knowledge_document_versions
+                        SET processing_status = 'pending'
+                        WHERE id = :version_id
+                        """
+                    ),
+                    {"version_id": version_id},
+                )
+
+                # Downgrade should now succeed.
+                command.downgrade(
+                    cfg,
+                    "2716fb578ab5",
+                )
+
+                revision = sync_conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+
+                assert revision == "2716fb578ab5"
+
+                table_exists = sync_conn.execute(
+                    text(
+                        "SELECT to_regclass("
+                        "'public.knowledge_ingestion_jobs'"
+                        ") IS NOT NULL"
+                    )
+                ).scalar_one()
+
+                assert table_exists is False
+
+                constraint_definition = sync_conn.execute(
+                    text(
+                        """
+                        SELECT pg_get_constraintdef(oid)
+                        FROM pg_constraint
+                        WHERE conrelid =
+                            'public.knowledge_document_versions'::regclass
+                          AND conname =
+                            'ck_knowledge_document_versions_processing_status_valid'
+                        """
+                    )
+                ).scalar_one()
+
+                assert "embedding" not in constraint_definition
+
+                # Re-apply M1.
+                command.upgrade(
+                    cfg,
+                    EXPECTED_HEAD_REVISION,
+                )
+
+                revision = sync_conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+
+                assert revision == EXPECTED_HEAD_REVISION
+
+                table_exists = sync_conn.execute(
+                    text(
+                        "SELECT to_regclass("
+                        "'public.knowledge_ingestion_jobs'"
+                        ") IS NOT NULL"
+                    )
+                ).scalar_one()
+
+                assert table_exists is True
+
+                constraint_definition = sync_conn.execute(
+                    text(
+                        """
+                        SELECT pg_get_constraintdef(oid)
+                        FROM pg_constraint
+                        WHERE conrelid =
+                            'public.knowledge_document_versions'::regclass
+                          AND conname =
+                            'ck_knowledge_document_versions_processing_status_valid'
+                        """
+                    )
+                ).scalar_one()
+
+                assert "embedding" in constraint_definition
+
+            await conn.run_sync(_verify_m1_migration_cycle)
+
+        finally:
+            # Restore all test data and schema changes.
+            await transaction.rollback()
+
+
+@pytest.mark.asyncio
+async def test_m2_chunk_embeddings_migration_lifecycle_and_existing_rows(
+    migration_engine: AsyncEngine,
+) -> None:
+    """Verify 8a3c1f4e9b2d upgrade preserves existing rows, adds vector schema, and downgrades/re-upgrades cleanly."""
+    cfg = Config(str(ALEMBIC_INI_PATH))
+
+    async with migration_engine.connect() as conn:
+        transaction = await conn.begin()
+        try:
+
+            def _verify_m2_migration_cycle(sync_conn) -> None:
+                cfg.attributes["connection"] = sync_conn
+                command.upgrade(cfg, EXPECTED_HEAD_REVISION)
+
+                # Downgrade to M1 head (59e679fd085f) to simulate pre-Batch-2 state.
+                command.downgrade(cfg, "59e679fd085f")
+                assert (
+                    sync_conn.execute(
+                        text("SELECT version_num FROM alembic_version")
+                    ).scalar_one()
+                    == "59e679fd085f"
+                )
+
+                # Seed an existing DocumentChunk row prior to Batch 2 upgrade.
+                suffix = uuid4().hex[:12]
+                ws_id = uuid4()
+                kb_id = uuid4()
+                doc_id = uuid4()
+                ver_id = uuid4()
+                chunk_id = uuid4()
+                chunk_text = "Pre-existing chunk before vector migration"
+
+                sync_conn.execute(
+                    text(
+                        "INSERT INTO workspaces (id, name, slug) "
+                        "VALUES (:id, :name, :slug)"
+                    ),
+                    {"id": ws_id, "name": f"M2 WS {suffix}", "slug": f"m2-ws-{suffix}"},
+                )
+                sync_conn.execute(
+                    text(
+                        "INSERT INTO knowledge_bases (id, workspace_id, name, slug) "
+                        "VALUES (:id, :ws_id, :name, :slug)"
+                    ),
+                    {
+                        "id": kb_id,
+                        "ws_id": ws_id,
+                        "name": f"M2 KB {suffix}",
+                        "slug": f"m2-kb-{suffix}",
+                    },
+                )
+                sync_conn.execute(
+                    text(
+                        "INSERT INTO knowledge_documents "
+                        "(id, workspace_id, knowledge_base_id, display_id, title, slug, category) "
+                        "VALUES (:id, :ws_id, :kb_id, :display_id, 'M2 Doc', :slug, 'General')"
+                    ),
+                    {
+                        "id": doc_id,
+                        "ws_id": ws_id,
+                        "kb_id": kb_id,
+                        "display_id": f"M2-{suffix[:6].upper()}",
+                        "slug": f"m2-doc-{suffix}",
+                    },
+                )
+                sync_conn.execute(
+                    text(
+                        "INSERT INTO knowledge_document_versions "
+                        "(id, workspace_id, document_id, version_number, version_label, "
+                        "source_type, extracted_text, extracted_text_sha256, processing_status) "
+                        "VALUES (:id, :ws_id, :doc_id, 1, 'v1', 'editor', :txt, :sha, 'pending')"
+                    ),
+                    {
+                        "id": ver_id,
+                        "ws_id": ws_id,
+                        "doc_id": doc_id,
+                        "txt": chunk_text,
+                        "sha": "b" * 64,
+                    },
+                )
+                sync_conn.execute(
+                    text(
+                        "INSERT INTO document_chunks "
+                        "(id, workspace_id, document_id, version_id, chunk_index, "
+                        "content, token_count, char_length) "
+                        "VALUES (:id, :ws_id, :doc_id, :ver_id, 0, :content, 6, :clen)"
+                    ),
+                    {
+                        "id": chunk_id,
+                        "ws_id": ws_id,
+                        "doc_id": doc_id,
+                        "ver_id": ver_id,
+                        "content": chunk_text,
+                        "clen": len(chunk_text),
+                    },
+                )
+
+                # Upgrade to Batch 2 head (8a3c1f4e9b2d).
+                command.upgrade(cfg, EXPECTED_HEAD_REVISION)
+                assert (
+                    sync_conn.execute(
+                        text("SELECT version_num FROM alembic_version")
+                    ).scalar_one()
+                    == EXPECTED_HEAD_REVISION
+                )
+
+                # Existing row survives with NULL embedding and NULL embedding_model.
+                row = sync_conn.execute(
+                    text(
+                        "SELECT embedding, embedding_model "
+                        "FROM document_chunks WHERE id = :id"
+                    ),
+                    {"id": chunk_id},
+                ).one()
+                assert row[0] is None
+                assert row[1] is None
+
+                # Verify HNSW index and pairing constraint exist.
+                idx_def = sync_conn.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes "
+                        "WHERE schemaname = 'public' AND tablename = 'document_chunks' "
+                        "AND indexname = 'ix_document_chunks_embedding_hnsw'"
+                    )
+                ).scalar_one()
+                assert "USING hnsw" in idx_def
+                assert "vector_cosine_ops" in idx_def
+
+                ck_exists = sync_conn.execute(
+                    text(
+                        "SELECT EXISTS ("
+                        "SELECT 1 FROM pg_constraint "
+                        "WHERE conrelid = 'public.document_chunks'::regclass "
+                        "AND conname = 'ck_document_chunks_embedding_metadata_paired'"
+                        ")"
+                    )
+                ).scalar_one()
+                assert ck_exists is True
+
+                # Downgrade removes only Batch 2 objects and preserves vector extension.
+                command.downgrade(cfg, "59e679fd085f")
+                cols = set(
+                    sync_conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = 'public' AND table_name = 'document_chunks'"
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert "embedding" not in cols
+                assert "embedding_model" not in cols
+                assert (
+                    sync_conn.execute(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
+                        )
+                    ).scalar_one()
+                    is True
+                )
+
+                # Re-upgrade succeeds.
+                command.upgrade(cfg, EXPECTED_HEAD_REVISION)
+                assert (
+                    sync_conn.execute(
+                        text("SELECT version_num FROM alembic_version")
+                    ).scalar_one()
+                    == EXPECTED_HEAD_REVISION
+                )
+
+            await conn.run_sync(_verify_m2_migration_cycle)
+        finally:
             await transaction.rollback()

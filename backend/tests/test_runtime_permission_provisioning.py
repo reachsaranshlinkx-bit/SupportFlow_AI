@@ -30,7 +30,8 @@ def test_protected_tables_are_excluded_from_blanket_crud_grants(
     """Migration history and audit events must not receive blanket CRUD grants."""
     assert (
         "and c.relname not in "
-        "( 'alembic_version', 'platform_operator_audit_events' )" in provisioning_sql
+        "( 'alembic_version', 'platform_operator_audit_events', 'knowledge_document_publication_events' )"
+        in provisioning_sql
     )
 
 
