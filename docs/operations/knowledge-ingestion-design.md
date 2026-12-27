@@ -392,3 +392,15 @@ M1 is complete only when:
 10. The authenticated frontend uses live Knowledge Base APIs.
 11. Unit, integration, migration and security tests pass.
 12. Worker deployment and recovery are documented.
+
+
+---
+
+## 12. Implementation Reconciliation (M1.1)
+
+This section reconciles the original M1 design baseline with the actual implementation merged into `feature/phase-6-knowledge-base-rag`:
+
+- **Originally planned M1 scope**: Durable `knowledge_ingestion_jobs` table, lease-fenced worker claiming/heartbeat/recovery, document extraction, normalization, SHA-256 hashing, token-aware chunking, pgvector schema, OpenAI embedding provider, and semantic retrieval.
+- **Implemented and merged**: All planned M1 components plus version-pinned publishing (`published_version_id`, `revision`, `knowledge_document_publication_events` with append-only trigger and privilege hardening) and frontend Knowledge Base management/publishing UI.
+- **Approved scope additions**: LLM chat provider (`gpt-6-luna`), claim-level citation RAG orchestration (`knowledge_rag.py`), `POST /api/v1/workspaces/{workspace_id}/knowledge-bases/{kb_id}/ask`, and live RAG Customer Support Chat UI.
+- **Remaining operational follow-up**: Opt-in `knowledge-ingestion-worker` Docker Compose service (`ingestion-worker` profile) and operator runbook (`docs/operations/knowledge-ingestion-worker.md`).
