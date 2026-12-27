@@ -28,8 +28,8 @@ import {
 import type { UserProfileResponse } from '../lib/types/auth';
 
 // Next.js App Router context providers for client component testing in Node
-import AppRouterContextModule from 'next/dist/shared/lib/app-router-context.shared-runtime.js';
-import HooksClientContextModule from 'next/dist/shared/lib/hooks-client-context.shared-runtime.js';
+import * as AppRouterContextModule from 'next/dist/shared/lib/app-router-context.shared-runtime.js';
+import * as HooksClientContextModule from 'next/dist/shared/lib/hooks-client-context.shared-runtime.js';
 
 import { AuthGuard, AuthGuardSkeleton } from '../components/auth/auth-guard';
 

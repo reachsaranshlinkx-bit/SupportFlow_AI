@@ -386,8 +386,27 @@ describe('2. Web Locks API Cross-Tab Refresh Coordination', () => {
 
 describe('3. AuthProvider Lifecycle & Session Management', () => {
   let activeRoot: Root | null = null;
+  let originalNavigatorDescriptor: PropertyDescriptor | undefined;
 
   beforeEach(() => {
+    originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'navigator'
+    );
+    const baseNavigator = globalThis.navigator;
+    const proxiedNavigator = new Proxy(baseNavigator, {
+      get(target, property) {
+        if (property === 'locks') {
+          return undefined;
+        }
+        return Reflect.get(target, property, target);
+      },
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: proxiedNavigator,
+      configurable: true,
+      writable: true,
+    });
     clearAccessToken();
     _resetRefreshMutexForTesting();
     currentAuthValue = null;
@@ -396,6 +415,11 @@ describe('3. AuthProvider Lifecycle & Session Management', () => {
   });
 
   afterEach(() => {
+    if (originalNavigatorDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
+    } else {
+      delete (globalThis as Record<string, unknown>).navigator;
+    }
     if (activeRoot) {
       act(() => {
         activeRoot?.unmount();
