@@ -1,7 +1,7 @@
 """Unit tests for RBAC Core Policy Engine (Milestone 5 Step 1).
 
 Covers:
-- All 48 role-permission combinations
+- All 56 role-permission combinations
 - Specific role capabilities and restrictions (Owner, Admin, Agent, Viewer)
 - Role inheritance and hierarchy invariants
 - Invalid role and permission error handling
@@ -19,9 +19,9 @@ from app.core.permissions import (
 )
 from app.models.membership import WorkspaceRole
 
-# Expected permission matrix for all 48 combinations (4 roles x 12 permissions)
+# Expected permission matrix for all 56 combinations (4 roles x 14 permissions)
 EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
-    # Owner (all 12 permissions)
+    # Owner (all 14 permissions)
     (WorkspaceRole.OWNER, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.OWNER, WorkspacePermission.WORKSPACE_UPDATE): True,
     (WorkspaceRole.OWNER, WorkspacePermission.WORKSPACE_DELETE): True,
@@ -33,8 +33,10 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.OWNER, WorkspacePermission.TICKET_CREATE): True,
     (WorkspaceRole.OWNER, WorkspacePermission.TICKET_UPDATE): True,
     (WorkspaceRole.OWNER, WorkspacePermission.TICKET_DELETE): True,
+    (WorkspaceRole.OWNER, WorkspacePermission.KNOWLEDGE_DOCUMENT_READ): True,
     (WorkspaceRole.OWNER, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): True,
-    # Admin (11 permissions, no WORKSPACE_DELETE)
+    (WorkspaceRole.OWNER, WorkspacePermission.KNOWLEDGE_DOCUMENT_PUBLISH): True,
+    # Admin (13 permissions, no WORKSPACE_DELETE)
     (WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_UPDATE): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.WORKSPACE_DELETE): False,
@@ -46,8 +48,10 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.ADMIN, WorkspacePermission.TICKET_CREATE): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.TICKET_UPDATE): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.TICKET_DELETE): True,
+    (WorkspaceRole.ADMIN, WorkspacePermission.KNOWLEDGE_DOCUMENT_READ): True,
     (WorkspaceRole.ADMIN, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): True,
-    # Agent (5 permissions)
+    (WorkspaceRole.ADMIN, WorkspacePermission.KNOWLEDGE_DOCUMENT_PUBLISH): True,
+    # Agent (6 permissions)
     (WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_UPDATE): False,
     (WorkspaceRole.AGENT, WorkspacePermission.WORKSPACE_DELETE): False,
@@ -59,8 +63,10 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.AGENT, WorkspacePermission.TICKET_CREATE): True,
     (WorkspaceRole.AGENT, WorkspacePermission.TICKET_UPDATE): True,
     (WorkspaceRole.AGENT, WorkspacePermission.TICKET_DELETE): False,
+    (WorkspaceRole.AGENT, WorkspacePermission.KNOWLEDGE_DOCUMENT_READ): True,
     (WorkspaceRole.AGENT, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): False,
-    # Viewer (3 permissions)
+    (WorkspaceRole.AGENT, WorkspacePermission.KNOWLEDGE_DOCUMENT_PUBLISH): False,
+    # Viewer (4 permissions)
     (WorkspaceRole.VIEWER, WorkspacePermission.WORKSPACE_READ): True,
     (WorkspaceRole.VIEWER, WorkspacePermission.WORKSPACE_UPDATE): False,
     (WorkspaceRole.VIEWER, WorkspacePermission.WORKSPACE_DELETE): False,
@@ -72,7 +78,9 @@ EXPECTED_PERMISSIONS: dict[tuple[WorkspaceRole, WorkspacePermission], bool] = {
     (WorkspaceRole.VIEWER, WorkspacePermission.TICKET_CREATE): False,
     (WorkspaceRole.VIEWER, WorkspacePermission.TICKET_UPDATE): False,
     (WorkspaceRole.VIEWER, WorkspacePermission.TICKET_DELETE): False,
+    (WorkspaceRole.VIEWER, WorkspacePermission.KNOWLEDGE_DOCUMENT_READ): True,
     (WorkspaceRole.VIEWER, WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE): False,
+    (WorkspaceRole.VIEWER, WorkspacePermission.KNOWLEDGE_DOCUMENT_PUBLISH): False,
 }
 
 MATRIX_PARAMS = [
@@ -85,7 +93,7 @@ MATRIX_PARAMS = [
     MATRIX_PARAMS,
     ids=[f"{r.value}_{p.value}" for (r, p), _ in EXPECTED_PERMISSIONS.items()],
 )
-def test_all_48_role_permission_combinations(
+def test_all_56_role_permission_combinations(
     role: WorkspaceRole,
     permission: WorkspacePermission,
     expected: bool,
@@ -95,27 +103,27 @@ def test_all_48_role_permission_combinations(
 
 
 def test_matrix_covers_all_combinations() -> None:
-    """Ensure the matrix param list strictly contains all 48 combinations."""
+    """Ensure the matrix param list strictly contains all 56 combinations."""
     all_roles = list(WorkspaceRole)
     all_perms = list(WorkspacePermission)
     assert len(all_roles) == 4
-    assert len(all_perms) == 12
-    assert len(EXPECTED_PERMISSIONS) == 48
+    assert len(all_perms) == 14
+    assert len(EXPECTED_PERMISSIONS) == 56
 
 
 def test_owner_has_all_permissions() -> None:
-    """Owner must possess all 12 defined workspace permissions."""
+    """Owner must possess all 14 defined workspace permissions."""
     owner_perms = ROLE_PERMISSIONS[WorkspaceRole.OWNER]
-    assert len(owner_perms) == 12
+    assert len(owner_perms) == 14
     assert owner_perms == frozenset(WorkspacePermission)
     for perm in WorkspacePermission:
         assert has_workspace_permission(WorkspaceRole.OWNER, perm) is True
 
 
 def test_admin_does_not_have_workspace_delete() -> None:
-    """Admin must possess 11 permissions, strictly excluding workspace:delete."""
+    """Admin must possess 13 permissions, strictly excluding workspace:delete."""
     admin_perms = ROLE_PERMISSIONS[WorkspaceRole.ADMIN]
-    assert len(admin_perms) == 11
+    assert len(admin_perms) == 13
     assert WorkspacePermission.WORKSPACE_DELETE not in admin_perms
     assert (
         has_workspace_permission(
@@ -184,20 +192,21 @@ def test_agent_cannot_invite_members_or_update_roles() -> None:
     )
 
 
-def test_viewer_has_only_three_read_permissions() -> None:
-    """Viewer must possess strictly the 3 specified read permissions."""
+def test_viewer_has_only_four_read_permissions() -> None:
+    """Viewer must possess strictly the 4 specified read permissions."""
     viewer_perms = ROLE_PERMISSIONS[WorkspaceRole.VIEWER]
     expected_viewer = frozenset(
         {
             WorkspacePermission.WORKSPACE_READ,
             WorkspacePermission.MEMBER_READ,
             WorkspacePermission.TICKET_READ,
+            WorkspacePermission.KNOWLEDGE_DOCUMENT_READ,
         }
     )
     assert viewer_perms == expected_viewer
-    assert len(viewer_perms) == 3
+    assert len(viewer_perms) == 4
 
-    # Confirm all other 8 permissions are False
+    # Confirm all other 10 permissions are False
     for perm in WorkspacePermission:
         if perm in expected_viewer:
             assert has_workspace_permission(WorkspaceRole.VIEWER, perm) is True

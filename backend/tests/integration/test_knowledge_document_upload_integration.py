@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 import app.services.knowledge_document_upload as upload_service
@@ -19,6 +20,10 @@ from app.models.knowledge import (
     KnowledgeDocumentVersion,
     KnowledgeProcessingStatus,
     KnowledgeSourceType,
+)
+from app.models.knowledge_ingestion import (
+    KnowledgeIngestionJob,
+    KnowledgeIngestionJobStatus,
 )
 from app.models.knowledge_upload import (
     KnowledgeDocumentUploadOperation,
@@ -168,6 +173,33 @@ async def test_upload_persists_operation_document_version_and_private_file(
 
     # Verify the real private file exists and contains the uploaded bytes.
     assert await storage.exists(version.storage_key)
+
+    # Verify exactly one durable ingestion job was persisted atomically.
+    jobs = list(
+        await db_session.scalars(
+            select(KnowledgeIngestionJob).where(
+                KnowledgeIngestionJob.workspace_id == workspace.id,
+                KnowledgeIngestionJob.version_id == version.id,
+            )
+        )
+    )
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.workspace_id == workspace.id
+    assert job.document_id == document.id
+    assert job.version_id == version.id
+    assert job.status == KnowledgeIngestionJobStatus.PENDING
+    assert job.attempt_count == 0
+    assert job.last_attempt_at is None
+    assert job.next_attempt_at is None
+    assert job.lease_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.completed_at is None
+    assert job.dead_lettered_at is None
+    assert job.last_error_code is None
+    assert job.created_at is not None
+    assert job.updated_at is not None
 
     stored_chunks = [chunk async for chunk in storage.open_read(version.storage_key)]
     assert b"".join(stored_chunks) == PDF_BYTES
@@ -480,6 +512,99 @@ async def test_initial_prepared_upload_lease_uses_postgres_clock_and_is_tz_aware
         assert db_now_after is not None
         assert db_now_before + timedelta(seconds=90) <= lease_expiry
         assert lease_expiry <= db_now_after + timedelta(seconds=90)
+    finally:
+        async with session_factory() as cleanup_session:
+            await cleanup_session.execute(
+                delete(KnowledgeDocumentUploadOperation).where(
+                    KnowledgeDocumentUploadOperation.workspace_id == workspace_id
+                )
+            )
+            await cleanup_session.execute(
+                delete(Workspace).where(Workspace.id == workspace_id)
+            )
+            await cleanup_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_ingestion_job_constraint_failure_rolls_back_final_transaction_in_postgres(
+    test_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Verify a PostgreSQL constraint failure on KnowledgeIngestionJob rolls back the entire Step 6 transaction."""
+
+    session_factory = async_sessionmaker(bind=test_engine, expire_on_commit=False)
+    suffix = uuid4().hex[:12]
+
+    async with session_factory() as seed_session:
+        workspace, user, knowledge_base = await create_test_records(seed_session)
+        workspace_id = workspace.id
+        kb_id = knowledge_base.id
+        user_id = user.id
+        await seed_session.commit()
+
+    real_storage = LocalStorage(root=tmp_path / "private-documents")
+
+    def broken_ingestion_job(**kwargs):
+        # Force an invalid version_id to trigger fk_kingest_jobs_workspace_document_version.
+        kwargs["version_id"] = uuid4()
+        return KnowledgeIngestionJob(**kwargs)
+
+    monkeypatch.setattr(upload_service, "KnowledgeIngestionJob", broken_ingestion_job)
+
+    try:
+        async with session_factory() as upload_session:
+            with pytest.raises(IntegrityError):
+                await create_uploaded_knowledge_document(
+                    db=upload_session,
+                    storage=real_storage,
+                    workspace_id=workspace_id,
+                    knowledge_base_id=kb_id,
+                    actor_user_id=user_id,
+                    upload_stream=BytesIO(PDF_BYTES),
+                    original_filename="rollback-atomicity.pdf",
+                    form=create_upload_form(f"rollback-atomicity-{suffix}"),
+                    max_file_bytes=25 * 1024 * 1024,
+                    session_factory=session_factory,
+                )
+
+        async with session_factory() as verify_session:
+            docs = (
+                await verify_session.scalars(
+                    select(KnowledgeDocument).where(
+                        KnowledgeDocument.workspace_id == workspace_id
+                    )
+                )
+            ).all()
+            versions = (
+                await verify_session.scalars(
+                    select(KnowledgeDocumentVersion).where(
+                        KnowledgeDocumentVersion.workspace_id == workspace_id
+                    )
+                )
+            ).all()
+            jobs = (
+                await verify_session.scalars(
+                    select(KnowledgeIngestionJob).where(
+                        KnowledgeIngestionJob.workspace_id == workspace_id
+                    )
+                )
+            ).all()
+            op = await verify_session.scalar(
+                select(KnowledgeDocumentUploadOperation).where(
+                    KnowledgeDocumentUploadOperation.workspace_id == workspace_id
+                )
+            )
+            assert docs == []
+            assert versions == []
+            assert jobs == []
+            assert op is not None
+            assert op.status == KnowledgeDocumentUploadOperationStatus.CLEANUP_PENDING
+            assert op.document_id is None
+            assert op.version_id is None
+            assert op.upload_lease_token is None
+            assert op.last_error_code == "IntegrityError"
+            assert await real_storage.exists(op.storage_key)
     finally:
         async with session_factory() as cleanup_session:
             await cleanup_session.execute(

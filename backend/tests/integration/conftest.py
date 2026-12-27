@@ -190,6 +190,7 @@ OPERATOR_BOOTSTRAP_TEST_DATABASE = "supportflow_operator_bootstrap_test"
 OPERATOR_BOOTSTRAP_TEST_USER = "supportflow_migrator"
 OPERATOR_BOOTSTRAP_EXPECTED_HEAD = "2716fb578ab5"
 
+
 async def _reset_operator_bootstrap_test_schema(
     engine: AsyncEngine,
 ) -> None:
@@ -269,12 +270,12 @@ async def _upgrade_operator_bootstrap_test_schema(
         if connected_user != OPERATOR_BOOTSTRAP_TEST_USER:
             raise RuntimeError("Unexpected user during migration.")
 
-        def upgrade_to_head(sync_connection) -> None:
+        def upgrade_to_expected_head(sync_connection) -> None:
             config = Config(str(ALEMBIC_INI_PATH))
             config.attributes["connection"] = sync_connection
-            command.upgrade(config, "head")
+            command.upgrade(config, OPERATOR_BOOTSTRAP_EXPECTED_HEAD)
 
-        await connection.run_sync(upgrade_to_head)
+        await connection.run_sync(upgrade_to_expected_head)
         await connection.commit()
 
     async with engine.connect() as connection:

@@ -566,3 +566,58 @@ class TestKnowledgeDocumentUploadOperationModel:
         )
         assert op.upload_lease_token is None
         assert op.recovery_lease_token is None
+
+
+def test_embedding_processing_status_is_supported() -> None:
+    """Embedding is a valid document-version processing state."""
+    assert KnowledgeProcessingStatus.EMBEDDING.value == "embedding"
+
+    table = KnowledgeDocumentVersion.__table__
+
+    constraint = next(
+        item
+        for item in table.constraints
+        if item.name == "ck_knowledge_document_versions_processing_status_valid"
+    )
+
+    assert "embedding" in str(constraint.sqltext)
+
+
+def test_document_chunk_embedding_metadata_and_hnsw_index() -> None:
+    """DocumentChunk exposes nullable Vector(1536), embedding_model, pairing check, and partial HNSW index."""
+    from pgvector.sqlalchemy import Vector
+
+    from app.models.knowledge import DocumentChunk
+
+    table = DocumentChunk.__table__
+
+    assert "embedding" in table.columns
+    embedding_col = table.columns["embedding"]
+    assert embedding_col.nullable is True
+    assert isinstance(embedding_col.type, Vector)
+    assert embedding_col.type.dim == 1536
+
+    assert "embedding_model" in table.columns
+    model_col = table.columns["embedding_model"]
+    assert model_col.nullable is True
+    assert model_col.type.length == 128
+
+    constraint_names = {c.name for c in table.constraints if c.name}
+    assert "ck_document_chunks_embedding_metadata_paired" in constraint_names
+
+    hnsw_index = next(
+        (
+            idx
+            for idx in table.indexes
+            if idx.name == "ix_document_chunks_embedding_hnsw"
+        ),
+        None,
+    )
+    assert hnsw_index is not None
+    assert hnsw_index.dialect_options["postgresql"]["using"] == "hnsw"
+    assert hnsw_index.dialect_options["postgresql"]["ops"] == {
+        "embedding": "vector_cosine_ops"
+    }
+    assert "embedding IS NOT NULL" in str(
+        hnsw_index.dialect_options["postgresql"]["where"]
+    )

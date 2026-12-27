@@ -27,6 +27,10 @@ from app.models.knowledge import (
     KnowledgeProcessingStatus,
     KnowledgeSourceType,
 )
+from app.models.knowledge_ingestion import (
+    KnowledgeIngestionJob,
+    KnowledgeIngestionJobStatus,
+)
 from app.models.knowledge_upload import (
     KnowledgeDocumentUploadOperation,
     KnowledgeDocumentUploadOperationStatus,
@@ -82,6 +86,7 @@ class _FakeUploadDatabase:
         self.operations: dict[UUID, KnowledgeDocumentUploadOperation] = {}
         self.documents: dict[UUID, KnowledgeDocument] = {}
         self.versions: dict[UUID, KnowledgeDocumentVersion] = {}
+        self.ingestion_jobs: dict[UUID, KnowledgeIngestionJob] = {}
         self.now_fn = now_fn or (lambda: datetime.now(UTC))
 
         # Test hooks
@@ -138,6 +143,7 @@ class _FakeUploadSession:
         self._staged_ops: dict[UUID, KnowledgeDocumentUploadOperation] = {}
         self._staged_docs: dict[UUID, KnowledgeDocument] = {}
         self._staged_versions: dict[UUID, KnowledgeDocumentVersion] = {}
+        self._staged_ingestion_jobs: dict[UUID, KnowledgeIngestionJob] = {}
         self._added_objects: list[object] = []
 
     def add(self, obj: object) -> None:
@@ -148,6 +154,8 @@ class _FakeUploadSession:
             self._staged_docs[obj.id] = obj
         elif isinstance(obj, KnowledgeDocumentVersion):
             self._staged_versions[obj.id] = obj
+        elif isinstance(obj, KnowledgeIngestionJob):
+            self._staged_ingestion_jobs[obj.id] = obj
 
     async def flush(self) -> None:
         self._db.flush_count += 1
@@ -321,9 +329,12 @@ class _FakeUploadSession:
             self._db.documents[doc_id] = deepcopy(doc)
         for ver_id, ver in self._staged_versions.items():
             self._db.versions[ver_id] = deepcopy(ver)
+        for job_id, job in self._staged_ingestion_jobs.items():
+            self._db.ingestion_jobs[job_id] = deepcopy(job)
         self._staged_ops.clear()
         self._staged_docs.clear()
         self._staged_versions.clear()
+        self._staged_ingestion_jobs.clear()
         self._committed = True
 
     async def rollback(self) -> None:
@@ -332,6 +343,7 @@ class _FakeUploadSession:
         self._staged_ops.clear()
         self._staged_docs.clear()
         self._staged_versions.clear()
+        self._staged_ingestion_jobs.clear()
 
 
 @pytest.fixture
@@ -475,9 +487,11 @@ class TestKnowledgeDocumentUpload:
         )
 
         assert len(fake_db.operations) == 1
+        assert len(fake_db.ingestion_jobs) == 1
         operation = next(iter(fake_db.operations.values()))
         document = next(iter(fake_db.documents.values()))
         version = next(iter(fake_db.versions.values()))
+        ingestion_job = next(iter(fake_db.ingestion_jobs.values()))
 
         assert operation.storage_key == f"knowledge-documents/{operation.id.hex}"
         assert len(fake_db.commit_states) == 3
@@ -524,6 +538,22 @@ class TestKnowledgeDocumentUpload:
         assert version.size_bytes == len(PDF_BYTES)
         assert version.source_file_sha256 == VALID_SHA256
 
+        assert ingestion_job.workspace_id == workspace_id
+        assert ingestion_job.document_id == document.id
+        assert ingestion_job.version_id == version.id
+        assert ingestion_job.status == KnowledgeIngestionJobStatus.PENDING
+        assert ingestion_job.attempt_count == 0
+        assert ingestion_job.last_attempt_at is None
+        assert ingestion_job.next_attempt_at is None
+        assert ingestion_job.lease_token is None
+        assert ingestion_job.lease_expires_at is None
+        assert ingestion_job.started_at is None
+        assert ingestion_job.completed_at is None
+        assert ingestion_job.dead_lettered_at is None
+        assert ingestion_job.last_error_code is None
+        assert ingestion_job.created_at is not None
+        assert ingestion_job.updated_at is not None
+
         assert response.document_id == document.id
         assert response.version.id == version.id
 
@@ -534,7 +564,7 @@ class TestKnowledgeDocumentUpload:
         mock_storage.put.assert_awaited_once()
         assert mock_storage.put.call_args.kwargs["namespace"] == "knowledge-documents"
         assert mock_storage.put.call_args.kwargs["storage_key"] == operation.storage_key
-        assert fake_db.flush_count == 4
+        assert fake_db.flush_count == 5
         assert fake_db.commit_count == 3
         assert fake_db.rollback_count == 0
         mock_storage.delete.assert_not_awaited()
@@ -1091,9 +1121,60 @@ class TestKnowledgeDocumentUpload:
 
         assert fake_db.rollback_count == 1
         mock_storage.delete.assert_not_awaited()
+        assert fake_db.documents == {}
+        assert fake_db.versions == {}
+        assert fake_db.ingestion_jobs == {}
         op = next(iter(fake_db.operations.values()))
         assert op.status == KnowledgeDocumentUploadOperationStatus.STORED
         assert fake_db.fresh_commit_count == 0
+
+    @pytest.mark.asyncio
+    async def test_ingestion_job_flush_failure_rolls_back_and_marks_cleanup_pending(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fake_db: _FakeUploadDatabase,
+        sample_knowledge_base: KnowledgeBase,
+        mock_storage: AsyncMock,
+        validated_metadata: ValidatedFileMetadata,
+        upload_form: KnowledgeDocumentUploadForm,
+        workspace_id: UUID,
+        actor_user_id: UUID,
+    ) -> None:
+        _enable_valid_file_validation(monkeypatch, validated_metadata)
+        # Flushes: 1=PREPARED op, 2=document, 3=version, 4=current_version_id, 5=ingestion_job
+        fake_db.flush_side_effects = [
+            None,
+            None,
+            None,
+            None,
+            RuntimeError("Ingestion job flush failed."),
+        ]
+        session = fake_db.make_request_session()
+
+        with pytest.raises(RuntimeError, match="Ingestion job flush failed"):
+            await _run_upload(
+                db=session,  # type: ignore[arg-type]
+                storage=mock_storage,
+                workspace_id=workspace_id,
+                knowledge_base_id=sample_knowledge_base.id,
+                actor_user_id=actor_user_id,
+                form=upload_form,
+            )
+
+        assert fake_db.rollback_count == 1
+        assert fake_db.documents == {}
+        assert fake_db.versions == {}
+        assert fake_db.ingestion_jobs == {}
+        assert fake_db.commit_count == 2
+        mock_storage.delete.assert_not_awaited()
+
+        op = next(iter(fake_db.operations.values()))
+        assert op.status == KnowledgeDocumentUploadOperationStatus.CLEANUP_PENDING
+        assert op.document_id is None
+        assert op.version_id is None
+        assert op.upload_lease_token is None
+        assert op.last_error_code == "RuntimeError"
+        assert fake_db.fresh_commit_count == 1
 
     @pytest.mark.asyncio
     async def test_verification_database_unavailable_never_causes_unsafe_cleanup(

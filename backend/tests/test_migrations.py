@@ -39,22 +39,58 @@ def test_migration_revision_metadata_is_valid():
 
     heads = script_dir.get_heads()
     assert len(heads) == 1
-    assert heads == ["2716fb578ab5"]
+    assert heads == ["c3e8a1b4d9f2"]
 
-    # Verify the latest audit-event security migration.
+    # Verify the latest publication audit privilege hardening migration.
     latest_revision = script_dir.get_revision(heads[0])
-    assert latest_revision is not None
-    assert latest_revision.revision == "2716fb578ab5"
-    assert latest_revision.down_revision == "77557ca9ba20"
-    assert "revoke audit event mutation privileges" in latest_revision.doc.lower()
 
-    # Verify its parent is the operator-management migration.
-    previous_revision = script_dir.get_revision(latest_revision.down_revision)
-    assert previous_revision is not None
-    assert "add operator management permission" in previous_revision.doc.lower()
+    assert latest_revision is not None
+    assert latest_revision.revision == "c3e8a1b4d9f2"
+    assert latest_revision.down_revision == "9b4d2e7a1c3f"
+
+    # Verify the knowledge document publishing migration.
+    publishing_revision = script_dir.get_revision(latest_revision.down_revision)
+
+    assert publishing_revision is not None
+    assert publishing_revision.revision == "9b4d2e7a1c3f"
+    assert publishing_revision.down_revision == "8a3c1f4e9b2d"
+
+    # Verify the document chunk embedding migration.
+    embedding_revision = script_dir.get_revision(publishing_revision.down_revision)
+
+    assert embedding_revision is not None
+    assert embedding_revision.revision == "8a3c1f4e9b2d"
+    assert embedding_revision.down_revision == "59e679fd085f"
+    assert "add document chunk embeddings" in embedding_revision.doc.lower()
+
+    # Verify the parent knowledge ingestion migration.
+    m1_revision = script_dir.get_revision(embedding_revision.down_revision)
+
+    assert m1_revision is not None
+    assert m1_revision.revision == "59e679fd085f"
+    assert m1_revision.down_revision == "2716fb578ab5"
+    assert "add knowledge ingestion jobs" in m1_revision.doc.lower()
+
+    # Verify the grandparent is the audit-event security migration.
+    parent_revision = script_dir.get_revision(m1_revision.down_revision)
+
+    assert parent_revision is not None
+    assert parent_revision.revision == "2716fb578ab5"
+    assert "revoke audit event mutation privileges" in parent_revision.doc.lower()
+
+    # Verify the great-grandparent is the operator-management migration.
+    operator_revision = script_dir.get_revision(parent_revision.down_revision)
+
+    assert operator_revision is not None
+    assert operator_revision.revision == "77557ca9ba20"
+    assert "add operator management permission" in operator_revision.doc.lower()
 
     # Verify the complete migration ancestry.
     expected_chain = [
+        ("c3e8a1b4d9f2", "9b4d2e7a1c3f"),
+        ("9b4d2e7a1c3f", "8a3c1f4e9b2d"),
+        ("8a3c1f4e9b2d", "59e679fd085f"),
+        ("59e679fd085f", "2716fb578ab5"),
         ("2716fb578ab5", "77557ca9ba20"),
         ("77557ca9ba20", "bbdce7e96984"),
         ("bbdce7e96984", "cf16c92fba45"),
@@ -128,7 +164,7 @@ def test_restore_completed_migration_downgrade_guard():
 
 
 def test_model_metadata_registers_all_tables():
-    """Verify Base.metadata registers all fourteen application model tables."""
+    """Verify Base.metadata registers all twenty-four application model tables."""
     import app.models  # noqa: F401 Ensure models are loaded
 
     expected_tables = {
@@ -140,16 +176,32 @@ def test_model_metadata_registers_all_tables():
         "orders",
         "order_items",
         "tickets",
+        "ticket_messages",
+        "ticket_attachments",
+        # Phase 6 Knowledge Base
         "knowledge_bases",
         "knowledge_documents",
         "knowledge_document_versions",
         "document_chunks",
-        "ticket_messages",
-        "ticket_attachments",
+        # Knowledge upload and archive
+        "knowledge_document_upload_operations",
+        "knowledge_document_upload_archive_batches",
+        "knowledge_document_upload_archive_items",
+        "knowledge_document_upload_archive_events",
+        # Platform operator
+        "platform_operator_identities",
+        "platform_operator_grants",
+        "platform_operator_audit_events",
+        "knowledge_archive_purge_approvals",
+        # M1 Knowledge ingestion
+        "knowledge_ingestion_jobs",
+        # M2 Knowledge publishing
+        "knowledge_document_publication_events",
     }
+
     table_names = set(Base.metadata.tables.keys())
-    assert expected_tables.issubset(table_names)
-    assert len(expected_tables) == 14
+
+    assert table_names == expected_tables
 
 
 def test_alembic_ini_does_not_expose_credentials():
@@ -391,3 +443,33 @@ def test_ecommerce_and_ticket_domain_migration_script_contains_expected_operatio
     assert "op.drop_table('order_items')" in content
     assert "op.drop_table('orders')" in content
     assert "op.drop_table('customers')" in content
+
+
+def test_chunk_embedding_migration_preflight_requires_vector_extension(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify 8a3c1f4e9b2d upgrade fails clearly when pgvector extension is missing."""
+    import importlib.util
+    from unittest.mock import MagicMock
+
+    mig_path = (
+        ALEMBIC_DIR / "versions" / "8a3c1f4e9b2d_add_document_chunk_embeddings.py"
+    )
+    spec = importlib.util.spec_from_file_location("8a3c1f4e9b2d", mig_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mock_bind = MagicMock()
+    mock_bind.execute.return_value.scalar_one.return_value = False
+    monkeypatch.setattr(mod.op, "get_bind", lambda: mock_bind)
+    add_col_mock = MagicMock()
+    monkeypatch.setattr(mod.op, "add_column", add_col_mock)
+
+    with pytest.raises(RuntimeError, match="vector"):
+        mod.upgrade()
+
+    add_col_mock.assert_not_called()
+    content = mig_path.read_text(encoding="utf-8")
+    assert "CREATE EXTENSION" not in content.upper()
+    assert "DROP EXTENSION" not in content.upper()

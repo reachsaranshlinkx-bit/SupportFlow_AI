@@ -1,4 +1,5 @@
 import ipaddress
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
@@ -193,6 +194,36 @@ class Settings(BaseSettings):
     UPLOAD_ARCHIVE_PURGE_RETENTION_DAYS: int | None = None
     UPLOAD_ARCHIVE_PURGE_BATCH_SIZE: int = 100
 
+    # Knowledge Ingestion Worker Settings
+    KNOWLEDGE_INGESTION_WORKER_POLL_INTERVAL_SECONDS: int = 30
+    KNOWLEDGE_INGESTION_LEASE_SECONDS: int = 120
+    KNOWLEDGE_INGESTION_HEARTBEAT_INTERVAL_SECONDS: int = 30
+    KNOWLEDGE_INGESTION_MAX_ATTEMPTS: int = 5
+    KNOWLEDGE_INGESTION_BASE_BACKOFF_SECONDS: int = 30
+    KNOWLEDGE_INGESTION_MAX_BACKOFF_SECONDS: int = 1800
+    KNOWLEDGE_INGESTION_RECOVERY_BATCH_SIZE: int = 50
+
+    # OpenAI & Knowledge Embedding Settings
+    OPENAI_API_KEY: SecretStr | None = None
+    OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
+    OPENAI_EMBEDDING_DIMENSIONS: int = 1536
+    OPENAI_EMBEDDING_TIMEOUT_SECONDS: float = 30.0
+    OPENAI_EMBEDDING_BATCH_SIZE: int = 64
+
+    # Knowledge Chunking & Extraction Settings
+    KNOWLEDGE_CHUNK_MAX_TOKENS: int = 600
+    KNOWLEDGE_CHUNK_OVERLAP_TOKENS: int = 80
+    KNOWLEDGE_MAX_EXTRACTED_CHARS: int = 5_000_000
+
+    # Knowledge RAG & Retrieval Settings
+    OPENAI_CHAT_MODEL: str = "gpt-6-luna"
+    OPENAI_CHAT_TIMEOUT_SECONDS: float = 60.0
+    KNOWLEDGE_RAG_MAX_CONTEXT_TOKENS: int = 3000
+    KNOWLEDGE_RETRIEVAL_TOP_K: int = 8
+    KNOWLEDGE_RETRIEVAL_MAX_TOP_K: int = 20
+    # Provisional starting relevance threshold; tune against production evals.
+    KNOWLEDGE_RETRIEVAL_MIN_SIMILARITY: float = 0.35
+
     # Trusted proxy IP/CIDR list for X-Forwarded-For resolution.
     # Defaults strictly to local loopback. In production, configure the exact IP/CIDR
     # of trusted ingress/reverse proxies; broad private networks must not be trusted blindly.
@@ -359,6 +390,20 @@ class Settings(BaseSettings):
         "UPLOAD_ARCHIVE_VERIFICATION_MAX_ATTEMPTS",
         "UPLOAD_ARCHIVE_VERIFICATION_BASE_BACKOFF_SECONDS",
         "UPLOAD_ARCHIVE_VERIFICATION_MAX_BACKOFF_SECONDS",
+        "KNOWLEDGE_INGESTION_WORKER_POLL_INTERVAL_SECONDS",
+        "KNOWLEDGE_INGESTION_LEASE_SECONDS",
+        "KNOWLEDGE_INGESTION_HEARTBEAT_INTERVAL_SECONDS",
+        "KNOWLEDGE_INGESTION_MAX_ATTEMPTS",
+        "KNOWLEDGE_INGESTION_BASE_BACKOFF_SECONDS",
+        "KNOWLEDGE_INGESTION_MAX_BACKOFF_SECONDS",
+        "KNOWLEDGE_INGESTION_RECOVERY_BATCH_SIZE",
+        "OPENAI_EMBEDDING_DIMENSIONS",
+        "OPENAI_EMBEDDING_BATCH_SIZE",
+        "KNOWLEDGE_CHUNK_MAX_TOKENS",
+        "KNOWLEDGE_MAX_EXTRACTED_CHARS",
+        "KNOWLEDGE_RAG_MAX_CONTEXT_TOKENS",
+        "KNOWLEDGE_RETRIEVAL_TOP_K",
+        "KNOWLEDGE_RETRIEVAL_MAX_TOP_K",
         mode="before",
     )
     @classmethod
@@ -382,6 +427,7 @@ class Settings(BaseSettings):
     @field_validator(
         "UPLOAD_RECOVERY_PREPARED_GRACE_SECONDS",
         "UPLOAD_RECOVERY_STORED_GRACE_SECONDS",
+        "KNOWLEDGE_CHUNK_OVERLAP_TOKENS",
         mode="before",
     )
     @classmethod
@@ -467,7 +513,158 @@ class Settings(BaseSettings):
                 "UPLOAD_ARCHIVE_PURGE_RETENTION_DAYS is required "
                 "when UPLOAD_ARCHIVE_PURGE_ENABLED is true."
             )
+        if (
+            self.KNOWLEDGE_INGESTION_HEARTBEAT_INTERVAL_SECONDS
+            >= self.KNOWLEDGE_INGESTION_LEASE_SECONDS
+        ):
+            raise ValueError(
+                "KNOWLEDGE_INGESTION_HEARTBEAT_INTERVAL_SECONDS must be strictly less "
+                "than KNOWLEDGE_INGESTION_LEASE_SECONDS."
+            )
+        if (
+            self.KNOWLEDGE_INGESTION_MAX_BACKOFF_SECONDS
+            < self.KNOWLEDGE_INGESTION_BASE_BACKOFF_SECONDS
+        ):
+            raise ValueError(
+                "KNOWLEDGE_INGESTION_MAX_BACKOFF_SECONDS must be greater than or equal "
+                "to KNOWLEDGE_INGESTION_BASE_BACKOFF_SECONDS."
+            )
+        if self.KNOWLEDGE_CHUNK_OVERLAP_TOKENS >= self.KNOWLEDGE_CHUNK_MAX_TOKENS:
+            raise ValueError(
+                "KNOWLEDGE_CHUNK_OVERLAP_TOKENS must be strictly less than "
+                "KNOWLEDGE_CHUNK_MAX_TOKENS."
+            )
+        if self.KNOWLEDGE_RETRIEVAL_TOP_K > self.KNOWLEDGE_RETRIEVAL_MAX_TOP_K:
+            raise ValueError(
+                "KNOWLEDGE_RETRIEVAL_TOP_K must not exceed "
+                "KNOWLEDGE_RETRIEVAL_MAX_TOP_K."
+            )
         return self
+
+    @field_validator("OPENAI_API_KEY", mode="before")
+    @classmethod
+    def validate_openai_api_key(cls, value: Any) -> Any:
+        """Allow None/empty string when disabled; reject whitespace-only keys."""
+        if value is None:
+            return None
+        if isinstance(value, SecretStr):
+            raw = value.get_secret_value()
+        elif isinstance(value, str):
+            raw = value
+        else:
+            raise ValueError("OPENAI_API_KEY must be a string or SecretStr.")  # noqa: TRY004
+        if raw == "":
+            return None
+        if not raw.strip() or raw != raw.strip():
+            raise ValueError(
+                "OPENAI_API_KEY must not be whitespace-only or have surrounding whitespace."
+            )
+        return value
+
+    @field_validator("OPENAI_EMBEDDING_MODEL", "OPENAI_CHAT_MODEL")
+    @classmethod
+    def validate_openai_model_name(cls, value: str, info: ValidationInfo) -> str:
+        """Require non-empty bounded OpenAI model identifiers."""
+        if not isinstance(value, str):
+            raise ValueError(f"{info.field_name} must be a string.")  # noqa: TRY004
+        normalized = value.strip()
+        if not normalized or len(normalized) > 128:
+            raise ValueError(f"{info.field_name} must be between 1 and 128 characters.")
+        return normalized
+
+    @field_validator("OPENAI_EMBEDDING_DIMENSIONS")
+    @classmethod
+    def validate_openai_embedding_dimensions(cls, value: int) -> int:
+        """Require 1536 dimensions to match the Vector(1536) PostgreSQL schema."""
+        if value != 1536:
+            raise ValueError(
+                "OPENAI_EMBEDDING_DIMENSIONS must be 1536 to match the Vector(1536) schema."
+            )
+        return value
+
+    @field_validator(
+        "OPENAI_EMBEDDING_TIMEOUT_SECONDS",
+        "OPENAI_CHAT_TIMEOUT_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def validate_openai_timeouts(cls, value: Any, info: ValidationInfo) -> float:
+        """Require positive finite timeouts up to 300 seconds."""
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                f"{info.field_name} must be a positive number."
+            )
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{info.field_name} must be a positive number.") from exc
+        if not math.isfinite(parsed) or parsed <= 0 or parsed > 300.0:
+            raise ValueError(
+                f"{info.field_name} must be greater than 0 and at most 300 seconds."
+            )
+        return parsed
+
+    @field_validator("OPENAI_EMBEDDING_BATCH_SIZE")
+    @classmethod
+    def validate_openai_embedding_batch_size(cls, value: int) -> int:
+        """Bound embedding batch size to [1, 2048]."""
+        if value > 2048:
+            raise ValueError("OPENAI_EMBEDDING_BATCH_SIZE must not exceed 2048.")
+        return value
+
+    @field_validator("KNOWLEDGE_CHUNK_MAX_TOKENS")
+    @classmethod
+    def validate_knowledge_chunk_max_tokens(cls, value: int) -> int:
+        """Bound max chunk tokens to [1, 8192]."""
+        if value > 8192:
+            raise ValueError("KNOWLEDGE_CHUNK_MAX_TOKENS must not exceed 8192.")
+        return value
+
+    @field_validator("KNOWLEDGE_MAX_EXTRACTED_CHARS")
+    @classmethod
+    def validate_knowledge_max_extracted_chars(cls, value: int) -> int:
+        """Bound max extracted characters to [1, 50_000_000]."""
+        if value > 50_000_000:
+            raise ValueError("KNOWLEDGE_MAX_EXTRACTED_CHARS must not exceed 50000000.")
+        return value
+
+    @field_validator("KNOWLEDGE_RAG_MAX_CONTEXT_TOKENS")
+    @classmethod
+    def validate_knowledge_rag_max_context_tokens(cls, value: int) -> int:
+        """Bound RAG context token budget to [1, 128_000]."""
+        if value > 128_000:
+            raise ValueError("KNOWLEDGE_RAG_MAX_CONTEXT_TOKENS must not exceed 128000.")
+        return value
+
+    @field_validator("KNOWLEDGE_RETRIEVAL_TOP_K", "KNOWLEDGE_RETRIEVAL_MAX_TOP_K")
+    @classmethod
+    def validate_knowledge_retrieval_top_k_bounds(
+        cls, value: int, info: ValidationInfo
+    ) -> int:
+        """Bound retrieval top-k limits to [1, 100]."""
+        if value > 100:
+            raise ValueError(f"{info.field_name} must not exceed 100.")
+        return value
+
+    @field_validator("KNOWLEDGE_RETRIEVAL_MIN_SIMILARITY", mode="before")
+    @classmethod
+    def validate_knowledge_retrieval_min_similarity(cls, value: Any) -> float:
+        """Require a finite cosine similarity threshold in [0.0, 1.0]."""
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                "KNOWLEDGE_RETRIEVAL_MIN_SIMILARITY must be a number between 0 and 1."
+            )
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "KNOWLEDGE_RETRIEVAL_MIN_SIMILARITY must be a number between 0 and 1."
+            ) from exc
+        if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+            raise ValueError(
+                "KNOWLEDGE_RETRIEVAL_MIN_SIMILARITY must be between 0.0 and 1.0."
+            )
+        return parsed
 
     @field_validator("REDIS_URL")
     @classmethod

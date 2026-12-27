@@ -15,6 +15,10 @@ from app.models.knowledge_archive_purge_approval import (
     KnowledgeArchivePurgeApprovalStatus,
     KnowledgeArchivePurgeOperation,
 )
+from app.models.knowledge_ingestion import (
+    KnowledgeIngestionJob,
+    KnowledgeIngestionJobStatus,
+)
 from app.models.knowledge_upload import (
     KnowledgeDocumentUploadOperation,
     KnowledgeDocumentUploadOperationStatus,
@@ -74,6 +78,8 @@ __all__ = [
     "KnowledgeDocumentUploadOperation",
     "KnowledgeDocumentUploadOperationStatus",
     "KnowledgeDocumentVersion",
+    "KnowledgeIngestionJob",
+    "KnowledgeIngestionJobStatus",
     "KnowledgeProcessingStatus",
     "KnowledgeSourceType",
     "MembershipStatus",

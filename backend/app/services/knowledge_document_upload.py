@@ -30,6 +30,10 @@ from app.models.knowledge import (
     KnowledgeProcessingStatus,
     KnowledgeSourceType,
 )
+from app.models.knowledge_ingestion import (
+    KnowledgeIngestionJob,
+    KnowledgeIngestionJobStatus,
+)
 from app.models.knowledge_upload import (
     KnowledgeDocumentUploadOperation,
     KnowledgeDocumentUploadOperationStatus,
@@ -721,6 +725,15 @@ async def create_uploaded_knowledge_document(
         await db.flush()
 
         document.current_version_id = version.id
+        await db.flush()
+
+        ingestion_job = KnowledgeIngestionJob(
+            workspace_id=workspace_id,
+            document_id=document.id,
+            version_id=version.id,
+            status=KnowledgeIngestionJobStatus.PENDING,
+        )
+        db.add(ingestion_job)
         await db.flush()
 
         complete_stmt = (

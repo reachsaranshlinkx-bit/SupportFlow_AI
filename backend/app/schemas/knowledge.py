@@ -1,8 +1,7 @@
 """SupportFlow Knowledge Base Pydantic Schemas.
 
-Defines request and response schemas for the Knowledge Base document upload
-API (Phase 6.3.3.2.2).  Only upload-related schemas are included here; schemas
-for future list/retrieve/update operations are out of scope for this phase.
+Defines request and response schemas for the Knowledge Base document upload,
+read, and semantic search APIs.
 
 Conventions followed from existing schemas (auth.py, ticket.py, workspace.py):
 - Pydantic v2 ``BaseModel`` with ``model_config = ConfigDict(...)`` class attr.
@@ -28,8 +27,9 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
+from app.core.config import settings
 from app.models.knowledge import (
     MAX_DOC_CATEGORY_LENGTH,
     MAX_DOC_SLUG_LENGTH,
@@ -364,6 +364,205 @@ class KnowledgeDocumentUploadResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class KnowledgeBaseResponse(BaseModel):
+    """Public Knowledge Base summary."""
+
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    name: str
+    slug: str
+    description: str | None = None
+    is_default: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class KnowledgeBaseListResponse(BaseModel):
+    """List of Knowledge Bases in a workspace."""
+
+    items: list[KnowledgeBaseResponse]
+
+
+class KnowledgeDocumentSummaryResponse(BaseModel):
+    """Public Knowledge Document summary with current version processing status."""
+
+    id: uuid.UUID
+    knowledge_base_id: uuid.UUID
+    workspace_id: uuid.UUID
+    display_id: str
+    title: str
+    slug: str
+    category: str
+    status: KnowledgeDocumentStatus
+    tags: list[str] = Field(default_factory=list)
+    summary: str | None = None
+    current_version_id: uuid.UUID | None = None
+    processing_status: KnowledgeProcessingStatus | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class KnowledgeDocumentListResponse(BaseModel):
+    """Paginated list of Knowledge Documents in a Knowledge Base."""
+
+    items: list[KnowledgeDocumentSummaryResponse]
+    total: int
+
+
+class KnowledgeDocumentDetailResponse(BaseModel):
+    """Detailed Knowledge Document metadata and current version status."""
+
+    id: uuid.UUID
+    knowledge_base_id: uuid.UUID
+    workspace_id: uuid.UUID
+    display_id: str
+    title: str
+    slug: str
+    category: str
+    status: KnowledgeDocumentStatus
+    tags: list[str] = Field(default_factory=list)
+    summary: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    revision: int = Field(..., ge=1)
+    published_version_id: uuid.UUID | None = None
+    published_at: datetime | None = None
+    published_by_user_id: uuid.UUID | None = None
+    current_version: KnowledgeDocumentVersionResponse | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class KnowledgeSearchRequest(BaseModel):
+    """Request payload for semantic Knowledge Base search."""
+
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: StrictInt | None = Field(
+        default=None, ge=1, le=settings.KNOWLEDGE_RETRIEVAL_MAX_TOP_K
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("query")
+    @classmethod
+    def validate_query_not_blank(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Search query cannot be empty or whitespace.")
+        return trimmed
+
+
+class KnowledgeSearchCitationResponse(BaseModel):
+    """Structured source citation from semantic retrieval."""
+
+    document_id: uuid.UUID
+    document_title: str
+    version_id: uuid.UUID
+    chunk_id: uuid.UUID
+    chunk_index: int
+    heading: str | None = None
+    section_number: str | None = None
+    similarity_score: float
+    excerpt: str
+
+
+class KnowledgeSearchResponse(BaseModel):
+    """Semantic search response containing ranked source citations."""
+
+    knowledge_base_id: uuid.UUID
+    query: str
+    citations: list[KnowledgeSearchCitationResponse]
+
+
+class KnowledgeAskRequest(BaseModel):
+    """Request payload for grounded RAG question answering."""
+
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: StrictInt | None = Field(
+        default=None, ge=1, le=settings.KNOWLEDGE_RETRIEVAL_MAX_TOP_K
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("query")
+    @classmethod
+    def validate_query_not_blank(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Question query cannot be empty or whitespace.")
+        return trimmed
+
+
+class KnowledgeAskClaimResponse(BaseModel):
+    """Single factual claim with validated per-request citation IDs."""
+
+    text: str
+    citation_ids: list[str]
+
+
+class KnowledgeAskCitationResponse(BaseModel):
+    """Database-backed source citation paired with its per-request citation ID."""
+
+    citation_id: str
+    document_id: uuid.UUID
+    document_title: str
+    version_id: uuid.UUID
+    chunk_id: uuid.UUID
+    chunk_index: int
+    heading: str | None = None
+    section_number: str | None = None
+    similarity_score: float
+    excerpt: str
+
+
+class KnowledgeAskResponse(BaseModel):
+    """Grounded RAG answer response with claim-level citations."""
+
+    knowledge_base_id: uuid.UUID
+    query: str
+    claims: list[KnowledgeAskClaimResponse]
+    citations: list[KnowledgeAskCitationResponse]
+    insufficient_evidence: bool
+    model: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class KnowledgeDocumentPublishRequest(BaseModel):
+    """Request payload for publishing a Knowledge Document pinned to a version."""
+
+    expected_version_id: uuid.UUID
+    expected_revision: StrictInt = Field(..., ge=1)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class KnowledgeDocumentTransitionRequest(BaseModel):
+    """Request payload for unpublish, archive, and return-to-draft transitions."""
+
+    expected_revision: StrictInt = Field(..., ge=1)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class KnowledgeDocumentTransitionResponse(BaseModel):
+    """Sanitized response for Knowledge Document publishing state transitions."""
+
+    document_id: uuid.UUID
+    workspace_id: uuid.UUID
+    knowledge_base_id: uuid.UUID
+    status: str
+    current_version_id: uuid.UUID | None = None
+    published_version_id: uuid.UUID | None = None
+    revision: int
+    idempotent: bool
+
+
 # ---------------------------------------------------------------------------
 # Public API surface
 # ---------------------------------------------------------------------------
@@ -373,9 +572,24 @@ __all__ = [
     "ALLOWED_MIME_TYPES",
     "MAX_TAGS_PER_DOCUMENT",
     # Schemas
+    "KnowledgeAskCitationResponse",
+    "KnowledgeAskClaimResponse",
+    "KnowledgeAskRequest",
+    "KnowledgeAskResponse",
+    "KnowledgeBaseListResponse",
+    "KnowledgeBaseResponse",
+    "KnowledgeDocumentDetailResponse",
+    "KnowledgeDocumentListResponse",
+    "KnowledgeDocumentPublishRequest",
+    "KnowledgeDocumentSummaryResponse",
+    "KnowledgeDocumentTransitionRequest",
+    "KnowledgeDocumentTransitionResponse",
     "KnowledgeDocumentUploadForm",
     "KnowledgeDocumentUploadResponse",
     "KnowledgeDocumentVersionResponse",
+    "KnowledgeSearchCitationResponse",
+    "KnowledgeSearchRequest",
+    "KnowledgeSearchResponse",
     # Validators (exposed for use in the endpoint layer)
     "_validate_tags_string",
 ]

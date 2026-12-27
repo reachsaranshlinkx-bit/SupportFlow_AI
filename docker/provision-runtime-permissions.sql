@@ -10,8 +10,8 @@
 --     or sf_restore with permission to SET ROLE supportflow_migrator.
 --
 -- Important:
---   - alembic_version and platform_operator_audit_events
---     receive separate permissions.
+--   - alembic_version, platform_operator_audit_events, and
+--     knowledge_document_publication_events receive separate permissions.
 --   - This script does not create roles or databases.
 --   - This script does not grant schema CREATE privileges.
 --   - This is not the fresh-volume bootstrap script.
@@ -61,7 +61,8 @@ BEGIN
 
     -- Grant application CRUD access to existing application tables.
     -- Exclude protected tables from blanket application CRUD grants.
-    -- alembic_version and platform_operator_audit_events receive separate permissions.
+    -- alembic_version, platform_operator_audit_events, and
+    -- knowledge_document_publication_events receive separate permissions.
     FOR target_table IN
         SELECT c.relname
         FROM pg_class AS c
@@ -71,7 +72,8 @@ BEGIN
             AND c.relkind IN ('r', 'p')
             AND c.relname NOT IN (
                 'alembic_version',
-                'platform_operator_audit_events'
+                'platform_operator_audit_events',
+                'knowledge_document_publication_events'
             )
         ORDER BY c.relname
     LOOP
@@ -95,6 +97,15 @@ FROM supportflow_app;
 GRANT SELECT, INSERT
 ON TABLE public.platform_operator_audit_events
 TO supportflow_app;
+
+DO $$
+BEGIN
+    IF to_regclass('public.knowledge_document_publication_events') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE public.knowledge_document_publication_events FROM supportflow_app';
+        EXECUTE 'GRANT SELECT, INSERT ON TABLE public.knowledge_document_publication_events TO supportflow_app';
+    END IF;
+END
+$$;
 
 RESET ROLE;
 
@@ -182,6 +193,53 @@ BEGIN
     ) THEN
         RAISE EXCEPTION
             'supportflow_app has forbidden column-level UPDATE privileges on audit events';
+    END IF;
+
+    -- Publication audit events (when present) must be append-only.
+    IF to_regclass('public.knowledge_document_publication_events') IS NOT NULL THEN
+        IF NOT has_table_privilege(
+            'supportflow_app',
+            'public.knowledge_document_publication_events',
+            'SELECT'
+        ) THEN
+            RAISE EXCEPTION
+                'supportflow_app must have SELECT on knowledge_document_publication_events';
+        END IF;
+
+        IF NOT has_table_privilege(
+            'supportflow_app',
+            'public.knowledge_document_publication_events',
+            'INSERT'
+        ) THEN
+            RAISE EXCEPTION
+                'supportflow_app must have INSERT on knowledge_document_publication_events';
+        END IF;
+
+        IF has_table_privilege(
+            'supportflow_app',
+            'public.knowledge_document_publication_events',
+            'UPDATE'
+        ) OR has_table_privilege(
+            'supportflow_app',
+            'public.knowledge_document_publication_events',
+            'DELETE'
+        ) OR has_table_privilege(
+            'supportflow_app',
+            'public.knowledge_document_publication_events',
+            'TRUNCATE'
+        ) THEN
+            RAISE EXCEPTION
+                'supportflow_app has forbidden mutation privileges on knowledge_document_publication_events';
+        END IF;
+
+        IF has_any_column_privilege(
+            'supportflow_app',
+            'public.knowledge_document_publication_events',
+            'UPDATE'
+        ) THEN
+            RAISE EXCEPTION
+                'supportflow_app has forbidden column-level UPDATE privileges on knowledge_document_publication_events';
+        END IF;
     END IF;
 
     -- Runtime must have no table privileges on Alembic history.

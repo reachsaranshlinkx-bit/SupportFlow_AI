@@ -4,12 +4,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import String
+from sqlalchemy import MetaData, String
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.core.config import Settings
-from app.db.base import Base
+from app.db.base import POSTGRES_NAMING_CONVENTION, Base
 from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 from app.db.session import async_session_factory, engine, get_db_session
 
@@ -18,8 +18,14 @@ pytestmark = pytest.mark.unit
 asyncpg_dialect = PGDialect_asyncpg()
 
 
+class _TestBase(DeclarativeBase):
+    """Isolated declarative base so test-only models do not pollute Base.metadata."""
+
+    metadata = MetaData(naming_convention=POSTGRES_NAMING_CONVENTION)
+
+
 # Concrete test model for validating mixins and DeclarativeBase conventions
-class DummyModel(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
+class DummyModel(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, _TestBase):
     __tablename__ = "dummy_models"
 
     title: Mapped[str] = mapped_column(String(50))
@@ -33,7 +39,10 @@ def test_declarative_base_naming_convention():
     assert conventions["ix"] == "ix_%(column_0_label)s"
     assert conventions["uq"] == "uq_%(table_name)s_%(column_0_name)s"
     assert conventions["ck"] == "ck_%(table_name)s_%(constraint_name)s"
-    assert conventions["fk"] == "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s"
+    assert (
+        conventions["fk"]
+        == "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s"
+    )
     assert conventions["pk"] == "pk_%(table_name)s"
 
 
@@ -236,7 +245,10 @@ def test_database_url_direct_preserves_other_query_parameters():
 
     _cargs, cparams = asyncpg_dialect.create_connect_args(url)
     assert cparams.get("ssl") == "require"
-    assert cparams.get("server_settings", {}).get("application_name") == "supportflow_api" or cparams.get("application_name") == "supportflow_api"
+    assert (
+        cparams.get("server_settings", {}).get("application_name") == "supportflow_api"
+        or cparams.get("application_name") == "supportflow_api"
+    )
 
 
 def test_database_url_direct_conflicting_ssl_parameters_raises_error():
@@ -256,7 +268,9 @@ def test_database_url_direct_conflicting_ssl_parameters_raises_error():
 
 def test_database_url_direct_concordant_ssl_parameters():
     """Verify matching sslmode and ssl parameters deduplicate cleanly without error."""
-    matching_url = "postgresql://user:pass@db.internal:5432/db?sslmode=require&ssl=require"
+    matching_url = (
+        "postgresql://user:pass@db.internal:5432/db?sslmode=require&ssl=require"
+    )
     custom_settings = Settings(DATABASE_URL=matching_url)
     url = custom_settings.get_database_url()
 
@@ -298,7 +312,9 @@ def test_no_database_connection_at_module_import():
         "placeholder",
     ],
 )
-def test_production_rejects_insecure_or_placeholder_passwords(placeholder_password: str):
+def test_production_rejects_insecure_or_placeholder_passwords(
+    placeholder_password: str,
+):
     """Verify production environment strictly rejects default and placeholder passwords."""
     with pytest.raises(ValidationError) as exc_info:
         Settings(
@@ -763,7 +779,9 @@ def test_migration_database_url_rejects_missing_components(
         "template1",
     ],
 )
-def test_migration_database_url_production_rejects_disallowed_databases(disallowed_db: str):
+def test_migration_database_url_production_rejects_disallowed_databases(
+    disallowed_db: str,
+):
     """Verify production environment strictly rejects development and system databases for migrations."""
     prod_settings = Settings(
         ENVIRONMENT="production",
@@ -790,7 +808,9 @@ def test_migration_database_url_production_rejects_disallowed_databases(disallow
         "local-development-only-change-this",
     ],
 )
-def test_migration_database_url_production_rejects_insecure_passwords(insecure_pass: str):
+def test_migration_database_url_production_rejects_insecure_passwords(
+    insecure_pass: str,
+):
     """Verify production environment strictly rejects insecure or placeholder passwords for migrations."""
     prod_settings = Settings(
         ENVIRONMENT="production",
@@ -801,8 +821,8 @@ def test_migration_database_url_production_rejects_insecure_passwords(insecure_p
     with pytest.raises(ValueError) as exc_info:
         prod_settings.get_migration_database_url()
 
-    assert (
-        "Insecure or placeholder password detected in MIGRATION_DATABASE_URL" in str(exc_info.value)
+    assert "Insecure or placeholder password detected in MIGRATION_DATABASE_URL" in str(
+        exc_info.value
     )
 
 

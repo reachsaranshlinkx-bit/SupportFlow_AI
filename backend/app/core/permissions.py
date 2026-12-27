@@ -35,6 +35,8 @@ class WorkspacePermission(StrEnum):
 
     # Knowledge Base operations
     KNOWLEDGE_DOCUMENT_CREATE = "knowledge_document:create"
+    KNOWLEDGE_DOCUMENT_READ = "knowledge_document:read"
+    KNOWLEDGE_DOCUMENT_PUBLISH = "knowledge_document:publish"
 
 
 # Explicit, immutable role-to-permission mappings
@@ -43,6 +45,7 @@ _VIEWER_PERMISSIONS: Final[frozenset[WorkspacePermission]] = frozenset(
         WorkspacePermission.WORKSPACE_READ,
         WorkspacePermission.MEMBER_READ,
         WorkspacePermission.TICKET_READ,
+        WorkspacePermission.KNOWLEDGE_DOCUMENT_READ,
     }
 )
 
@@ -63,6 +66,7 @@ _ADMIN_PERMISSIONS: Final[frozenset[WorkspacePermission]] = frozenset(
         WorkspacePermission.MEMBER_REMOVE,
         WorkspacePermission.TICKET_DELETE,
         WorkspacePermission.KNOWLEDGE_DOCUMENT_CREATE,
+        WorkspacePermission.KNOWLEDGE_DOCUMENT_PUBLISH,
     }
 )
 
