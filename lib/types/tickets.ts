@@ -156,9 +156,11 @@ export interface TicketListParams {
   search?: string;
   limit?: number;
   offset?: number;
+  signal?: AbortSignal;
 }
 
 export interface TicketMessageListParams {
   limit?: number;
   offset?: number;
+  signal?: AbortSignal;
 }

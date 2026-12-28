@@ -57,6 +57,7 @@ export async function listTickets(
 
   return await apiClient<TicketListResponse>(endpoint, {
     method: 'GET',
+    signal: params?.signal,
   });
 }
 
