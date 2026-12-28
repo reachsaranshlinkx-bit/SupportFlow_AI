@@ -788,6 +788,15 @@ async def run_seed(
                 ticket = (await session.execute(t_stmt)).scalar_one_or_none()
                 if ticket is None:
                     sla_deadline = now + timedelta(hours=t_data["sla_hours"])
+                    if t_data["messages"]:
+                        min_msg_offset = min(
+                            m["created_offset_minutes"] for m in t_data["messages"]
+                        )
+                        ticket_created_at = now + timedelta(
+                            minutes=min(0, min_msg_offset) - 1
+                        )
+                    else:
+                        ticket_created_at = now
                     ticket = Ticket(
                         workspace_id=workspace.id,
                         customer_id=customer.id,
@@ -801,6 +810,7 @@ async def run_seed(
                         channel=t_data["channel"],
                         sla_deadline=sla_deadline,
                     )
+                    ticket.created_at = ticket_created_at
                     session.add(ticket)
                     await session.flush()
                     tickets_created += 1
