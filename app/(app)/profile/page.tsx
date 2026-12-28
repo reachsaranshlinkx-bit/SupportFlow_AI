@@ -1,20 +1,17 @@
 'use client';
 
+import * as React from 'react';
 import { useState } from 'react';
 import { useAuth, getUserInitials } from '@/lib/auth';
 import {
+  AlertCircle,
   Camera,
+  CheckCircle2,
   Mail,
-  Phone,
   MapPin,
   Building2,
   Calendar,
-  Star,
   Ticket,
-  CheckCircle2,
-  Clock,
-  Award,
-  TrendingUp,
 } from 'lucide-react';
 
 import { PageHeader } from '@/components/layout/page-header';
@@ -24,38 +21,36 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
-import { Separator } from '@/components/ui/separator';
-import { StatCard } from '@/components/layout/stat-card';
 import { StatusPill } from '@/components/layout/status-pill';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-
-const achievements = [
-  { icon: Star, label: 'Top Responder', desc: 'Most tickets resolved in July', color: 'text-warning' },
-  { icon: Award, label: '5-Star Streak', desc: '30 consecutive 5-star ratings', color: 'text-success' },
-  { icon: TrendingUp, label: 'Speed Demon', desc: 'Sub-2m average response', color: 'text-info' },
-];
-
-const recentTickets = [
-  { id: 'TKT-3421', subject: 'Billing discrepancy on invoice', status: 'open', time: '2m ago' },
-  { id: 'TKT-3418', subject: 'Login fails after enabling 2FA', status: 'escalated', time: '1h ago' },
-  { id: 'TKT-3415', subject: 'How to set up custom SLA policies?', status: 'resolved', time: '6h ago' },
-  { id: 'TKT-3410', subject: 'Export failed for large dataset', status: 'resolved', time: '1d ago' },
-];
+import {
+  formatProfileApiError,
+  validateProfileFullName,
+} from '@/components/profile/profile-helpers';
+import { updateMyProfile } from '@/lib/api/profile';
+import { listTickets } from '@/lib/api/tickets';
+import type { TicketResponse } from '@/lib/types/tickets';
 
 export default function ProfilePage() {
+  const { user, activeWorkspace, refreshProfile } = useAuth();
+  const activeWorkspaceId = activeWorkspace?.workspace_id ?? null;
+
   const [editing, setEditing] = useState(false);
-  const { user, activeWorkspace } = useAuth();
+  const [fullNameInput, setFullNameInput] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+
+  const [recentTickets, setRecentTickets] = useState<TicketResponse[]>([]);
+  const [ticketsLoading, setTicketsLoading] = useState(false);
+  const [ticketsError, setTicketsError] = useState<string | null>(null);
+  const ticketsGenRef = React.useRef(0);
 
   const displayName = user?.full_name?.trim() || user?.email || '—';
   const userInitials = getUserInitials(user?.full_name, user?.email) || '—';
   const roleDisplay = activeWorkspace?.role
     ? activeWorkspace.role.charAt(0).toUpperCase() + activeWorkspace.role.slice(1)
     : 'No active workspace';
-
-  const fullName = user?.full_name?.trim() ?? '';
-  const nameParts = fullName ? fullName.split(/\s+/).filter(Boolean) : [];
-  const defaultFirstName = nameParts.length > 0 ? nameParts[0] : (user ? 'Not provided' : '—');
-  const defaultLastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : (user ? (nameParts.length === 1 ? '—' : 'Not provided') : '—');
   const defaultEmail = user?.email || (user ? 'Not provided' : '—');
 
   const formattedJoinedDate = user?.created_at
@@ -66,22 +61,98 @@ export default function ProfilePage() {
       })
     : '—';
 
+  React.useEffect(() => {
+    const gen = ++ticketsGenRef.current;
+
+    if (!activeWorkspaceId) {
+      Promise.resolve().then(() => {
+        if (ticketsGenRef.current !== gen) return;
+        setRecentTickets([]);
+        setTicketsLoading(false);
+        setTicketsError(null);
+      });
+      return;
+    }
+
+    Promise.resolve().then(() => {
+      if (ticketsGenRef.current !== gen) return;
+      setTicketsLoading(true);
+      setTicketsError(null);
+    });
+
+    listTickets(activeWorkspaceId, { limit: 5 })
+      .then((res) => {
+        if (ticketsGenRef.current !== gen) return;
+        setRecentTickets(res.items);
+        setTicketsLoading(false);
+      })
+      .catch(() => {
+        if (ticketsGenRef.current !== gen) return;
+        setTicketsLoading(false);
+        setTicketsError('Unable to load recent workspace tickets.');
+      });
+
+    return () => {
+      ticketsGenRef.current += 1;
+    };
+  }, [activeWorkspaceId]);
+
+  const handleStartEdit = () => {
+    setFullNameInput(user?.full_name ?? '');
+    setSaveError(null);
+    setSaveSuccess(null);
+    setEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setEditing(false);
+    setSaveError(null);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || isSaving) return;
+
+    const validation = validateProfileFullName(fullNameInput);
+    if (!validation.valid) {
+      setSaveError(validation.error);
+      setSaveSuccess(null);
+      return;
+    }
+
+    setIsSaving(true);
+    setSaveError(null);
+    setSaveSuccess(null);
+
+    try {
+      await updateMyProfile({ full_name: validation.full_name });
+      await refreshProfile();
+      setEditing(false);
+      setSaveSuccess('Profile name updated.');
+    } catch (err: unknown) {
+      setSaveError(formatProfileApiError(err));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Profile"
-        description="Manage your personal information and preferences"
+        description="Manage your personal information and view workspace activity"
       >
-        <Button
-          variant={editing ? 'outline' : 'default'}
-          size="sm"
-          onClick={() => setEditing((e) => !e)}
-        >
-          {editing ? 'Cancel' : 'Edit profile'}
-        </Button>
+        {editing ? (
+          <Button variant="outline" size="sm" onClick={handleCancelEdit} disabled={isSaving}>
+            Cancel
+          </Button>
+        ) : (
+          <Button size="sm" onClick={handleStartEdit} disabled={!user}>
+            Edit profile
+          </Button>
+        )}
       </PageHeader>
 
-      {/* Profile header card */}
       <Card className="overflow-hidden">
         <div className="h-28 bg-gradient-to-r from-primary/20 via-info/15 to-primary/10" />
         <CardContent className="relative -mt-12 p-6">
@@ -93,7 +164,12 @@ export default function ProfilePage() {
                     {userInitials}
                   </AvatarFallback>
                 </Avatar>
-                <button className="absolute bottom-1 right-1 flex h-7 w-7 items-center justify-center rounded-full bg-background shadow-md ring-1 ring-border transition-colors hover:bg-accent">
+                <button
+                  type="button"
+                  disabled
+                  title="Avatar upload (Preview — Coming Soon)"
+                  className="absolute bottom-1 right-1 flex h-7 w-7 cursor-not-allowed items-center justify-center rounded-full bg-background opacity-60 shadow-md ring-1 ring-border"
+                >
                   <Camera className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -110,163 +186,158 @@ export default function ProfilePage() {
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm">
+              <Button variant="outline" size="sm" disabled title="Preview — Coming Soon">
                 <Mail className="mr-2 h-4 w-4" />
-                Message
+                Message (Coming Soon)
               </Button>
-              <Button size="sm">Share profile</Button>
+              <Button size="sm" disabled title="Preview — Coming Soon">
+                Share profile (Coming Soon)
+              </Button>
             </div>
           </div>
         </CardContent>
       </Card>
 
-      {/* Stats */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Tickets Resolved" value="1,842" delta="this month: 182" deltaType="up" icon={Ticket} iconColor="text-info" />
-        <StatCard label="Avg CSAT" value="4.9/5" delta="top 5%" deltaType="up" icon={Star} iconColor="text-warning" />
-        <StatCard label="Avg Response" value="1.8m" delta="22% faster" deltaType="up" icon={Clock} iconColor="text-success" />
-        <StatCard label="Resolution Rate" value="94%" delta="3%" deltaType="up" icon={CheckCircle2} iconColor="text-primary" />
+      <div className="grid gap-4 md:grid-cols-3">
+        <Card className="opacity-75">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium">Personal Stats (Preview — Coming Soon)</CardTitle>
+            <CardDescription className="text-xs">
+              Individual ticket and response metrics are not yet available.
+            </CardDescription>
+          </CardHeader>
+        </Card>
+        <Card className="opacity-75 md:col-span-2">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium">Achievements (Preview — Coming Soon)</CardTitle>
+            <CardDescription className="text-xs">
+              Agent milestones and ratings will appear here once metrics tracking is enabled.
+            </CardDescription>
+          </CardHeader>
+        </Card>
       </div>
 
-      <Tabs defaultValue="info">
+      <Tabs defaultValue="details">
         <TabsList>
-          <TabsTrigger value="info">Personal Info</TabsTrigger>
-          <TabsTrigger value="activity">Activity</TabsTrigger>
-          <TabsTrigger value="achievements">Achievements</TabsTrigger>
+          <TabsTrigger value="details">Personal Information</TabsTrigger>
+          <TabsTrigger value="tickets">Recent Workspace Tickets</TabsTrigger>
         </TabsList>
 
-        {/* Personal Info */}
-        <TabsContent value="info" className="space-y-4">
+        <TabsContent value="details" className="space-y-4">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Contact Information</CardTitle>
+              <CardTitle className="text-base">Personal Information</CardTitle>
               <CardDescription className="text-xs">
-                Update your personal contact details
+                Update your display name. Email and workspace role are managed by your account and workspace admin.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="first">First name</Label>
-                  <Input key={`${user?.id ?? 'guest'}-first`} id="first" defaultValue={defaultFirstName} disabled={!editing} />
+              {saveError && (
+                <div className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{saveError}</span>
                 </div>
-                <div className="space-y-2">
-                  <Label htmlFor="last">Last name</Label>
-                  <Input key={`${user?.id ?? 'guest'}-last`} id="last" defaultValue={defaultLastName} disabled={!editing} />
+              )}
+
+              {saveSuccess && (
+                <div className="flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{saveSuccess}</span>
                 </div>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="email">Email</Label>
-                  <div className="relative">
-                    <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input key={`${user?.id ?? 'guest'}-email`} id="email" className="pl-9" defaultValue={defaultEmail} disabled={!editing} />
+              )}
+
+              <form onSubmit={handleSaveProfile} className="space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="profile-full-name">Full name</Label>
+                    <Input
+                      id="profile-full-name"
+                      value={editing ? fullNameInput : displayName}
+                      onChange={(e) => {
+                        setFullNameInput(e.target.value);
+                        setSaveError(null);
+                      }}
+                      disabled={!editing || isSaving}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="profile-email">Email (read-only)</Label>
+                    <Input id="profile-email" value={defaultEmail} disabled />
                   </div>
                 </div>
-                <div className="space-y-2">
-                  <Label htmlFor="phone">Phone</Label>
-                  <div className="relative">
-                    <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input id="phone" className="pl-9" defaultValue="—" disabled={!editing} />
+
+                {editing && (
+                  <div className="flex justify-end gap-2">
+                    <Button type="button" variant="outline" size="sm" onClick={handleCancelEdit} disabled={isSaving}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm" disabled={isSaving}>
+                      {isSaving ? 'Saving...' : 'Save name'}
+                    </Button>
                   </div>
+                )}
+              </form>
+
+              <div className="grid gap-4 pt-2 sm:grid-cols-2 opacity-75">
+                <div className="space-y-2">
+                  <Label htmlFor="profile-phone">Phone (Preview — Coming Soon)</Label>
+                  <Input id="profile-phone" placeholder="Not available" disabled />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="profile-location">Location (Preview — Coming Soon)</Label>
+                  <Input id="profile-location" placeholder="Not available" disabled />
                 </div>
               </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="role">Role</Label>
-                  <Input key={`${user?.id ?? 'guest'}-role`} id="role" defaultValue={roleDisplay} disabled={!editing} />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="dept">Department</Label>
-                  <div className="relative">
-                    <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input id="dept" className="pl-9" defaultValue={activeWorkspace?.workspace_name ? `${activeWorkspace.workspace_name} Support` : '—'} disabled={!editing} />
-                  </div>
-                </div>
+
+              <div className="space-y-2 opacity-75">
+                <Label htmlFor="profile-bio">Bio (Preview — Coming Soon)</Label>
+                <Textarea id="profile-bio" rows={3} placeholder="Not available" disabled />
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="bio">Bio</Label>
-                <Textarea
-                  id="bio"
-                  rows={3}
-                  disabled={!editing}
-                  defaultValue="—"
-                />
+
+              <div className="flex flex-wrap gap-4 pt-2 text-xs text-muted-foreground">
+                <span className="flex items-center gap-1.5">
+                  <Building2 className="h-3.5 w-3.5" />
+                  {activeWorkspace?.workspace_name ?? 'No active workspace'}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <Calendar className="h-3.5 w-3.5" />
+                  Joined {formattedJoinedDate}
+                </span>
               </div>
             </CardContent>
           </Card>
         </TabsContent>
 
-        {/* Activity */}
-        <TabsContent value="activity" className="space-y-4">
+        <TabsContent value="tickets">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Recent Tickets</CardTitle>
-              <CardDescription className="text-xs">  Tickets you&apos;ve worked on recently </CardDescription>
-            </CardHeader>
-            <CardContent className="p-0">
-              <div className="divide-y">
-                {recentTickets.map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex items-center justify-between px-6 py-3 transition-colors hover:bg-accent/40"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium">{t.subject}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {t.id} · {t.time}
-                      </p>
-                    </div>
-                    <StatusPill
-                      tone={
-                        t.status === 'resolved'
-                          ? 'success'
-                          : t.status === 'escalated'
-                            ? 'destructive'
-                            : 'info'
-                      }
-                      dot
-                    >
-                      {t.status}
-                    </StatusPill>
-                  </div>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* Achievements */}
-        <TabsContent value="achievements" className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            {achievements.map((a) => (
-              <Card key={a.label} className="text-center">
-                <CardContent className="pt-6">
-                  <div className={`mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-muted ${a.color}`}>
-                    <a.icon className="h-7 w-7" />
-                  </div>
-                  <p className="mt-3 text-sm font-medium">{a.label}</p>
-                  <p className="mt-1 text-xs text-muted-foreground">{a.desc}</p>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Member Since</CardTitle>
+              <CardTitle className="text-base">Recent workspace tickets</CardTitle>
+              <CardDescription className="text-xs">
+                Latest tickets across {activeWorkspace?.workspace_name ?? 'this workspace'} (workspace-wide, not filtered to your personal assignments).
+              </CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="flex items-center gap-3 text-sm">
-                <Calendar className="h-4 w-4 text-muted-foreground" />
-                <span>
-                  {user?.created_at ? `Joined SupportFlow on ${formattedJoinedDate}` : 'Join date not available'}
-                </span>
-                <Separator orientation="vertical" className="h-4" />
-                <span className="text-muted-foreground">
-                  {activeWorkspace?.workspace_name ? `Workspace: ${activeWorkspace.workspace_name}` : 'No active workspace'}
-                </span>
-              </div>
+              {!activeWorkspaceId ? (
+                <p className="text-xs text-muted-foreground">Select a workspace to view recent tickets.</p>
+              ) : ticketsLoading ? (
+                <p className="text-xs text-muted-foreground">Loading recent workspace tickets...</p>
+              ) : ticketsError ? (
+                <p className="text-xs text-destructive">{ticketsError}</p>
+              ) : recentTickets.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No tickets found in this workspace.</p>
+              ) : (
+                <ul className="divide-y">
+                  {recentTickets.map((t) => (
+                    <li key={t.id} className="flex items-center justify-between py-2.5 text-sm">
+                      <div className="flex items-center gap-2">
+                        <Ticket className="h-4 w-4 text-muted-foreground" />
+                        <span className="font-medium">{t.subject}</span>
+                      </div>
+                      <span className="text-xs text-muted-foreground capitalize">{t.status}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
           </Card>
         </TabsContent>

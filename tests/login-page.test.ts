@@ -521,6 +521,7 @@ describe('4. LoginPage Component Lifecycle & Interactions', () => {
     back: () => {},
     forward: () => {},
     refresh: () => {},
+    refreshProfile: async () => {},
     prefetch: () => {},
   };
 
@@ -572,6 +573,7 @@ describe('4. LoginPage Component Lifecycle & Interactions', () => {
       login: onLogin,
       logout: async () => {},
       refresh: async () => {},
+      refreshProfile: async () => {},
     };
 
     const container = mockDoc.createElement('div');
@@ -756,6 +758,7 @@ describe('6. StrictMode + AuthProvider + LoginPage End-to-End Integration', () =
     back: () => {},
     forward: () => {},
     refresh: () => {},
+    refreshProfile: async () => {},
     prefetch: () => {},
   };
 

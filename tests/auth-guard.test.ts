@@ -237,6 +237,7 @@ describe('3. AuthGuard Component States & Transitions', () => {
     back: () => {},
     forward: () => {},
     refresh: () => {},
+    refreshProfile: async () => {},
     prefetch: () => {},
   };
 
@@ -299,6 +300,7 @@ describe('3. AuthGuard Component States & Transitions', () => {
       refresh: async () => {
         refreshCalled = true;
       },
+      refreshProfile: async () => {},
     };
 
     const container = mockDoc.createElement('div');

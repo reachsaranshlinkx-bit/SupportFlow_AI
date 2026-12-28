@@ -305,6 +305,7 @@ function createMockAuthContext(workspaceId = 'ws-test-1'): AuthContextValue {
     login: async () => {},
     logout: async () => {},
     refresh: async () => {},
+    refreshProfile: async () => {},
     selectWorkspace: () => true,
   };
 }

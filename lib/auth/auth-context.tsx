@@ -35,6 +35,7 @@ export interface AuthContextValue {
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
+  refreshProfile: () => Promise<void>;
 }
 
 export const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -381,6 +382,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [status, user, performRefresh]);
 
+  const refreshProfile = useCallback(async () => {
+    const opId = authOperationIdRef.current;
+    const profile = await getMe();
+    if (!isMountedRef.current || authOperationIdRef.current !== opId) {
+      return;
+    }
+    setUser(profile);
+  }, []);
+
   const contextValue = useMemo<AuthContextValue>(() => {
     const isAuthenticated = status === 'authenticated' && user !== null;
     const isLoading = status === 'loading';
@@ -396,6 +406,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       login,
       logout,
       refresh: performRefresh,
+      refreshProfile,
     };
   }, [
     user,
@@ -406,6 +417,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     login,
     logout,
     performRefresh,
+    refreshProfile,
   ]);
 
   return (

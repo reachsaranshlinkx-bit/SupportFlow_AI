@@ -952,4 +952,52 @@ describe('4. React StrictMode Bootstrap & Concurrency', () => {
     assert.equal(refreshCount, 2);
     assert.equal(getAccessToken(), 'recovered_jwt');
   });
+
+  test('refreshProfile updates user state from getMe', async () => {
+    mockDoc.cookie = `${CSRF_COOKIE_NAME}=csrf_refresh_profile; path=/`;
+    let meCalls = 0;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const urlStr = url.toString();
+      if (urlStr.includes('/api/v1/auth/refresh')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'tok-1',
+            token_type: 'Bearer',
+            expires_in: 900,
+            refresh_token: null,
+            csrf_token: 'csrf',
+          } satisfies TokenRefreshResponse),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/api/v1/auth/me')) {
+        meCalls += 1;
+        return new Response(
+          JSON.stringify({
+            ...mockUserProfile,
+            full_name: meCalls === 1 ? 'Jane Initial' : 'Jane Updated',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+
+    const { root } = mountStrictAuthProvider();
+    activeRoot = root;
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    assert.equal(currentAuthValue?.status, 'authenticated');
+    assert.equal(meCalls, 1);
+    assert.equal(currentAuthValue?.user?.full_name, 'Jane Initial');
+
+    await act(async () => {
+      await currentAuthValue?.refreshProfile();
+    });
+
+    assert.equal(meCalls, 2);
+    assert.equal(currentAuthValue?.user?.full_name, 'Jane Updated');
+  });
 });

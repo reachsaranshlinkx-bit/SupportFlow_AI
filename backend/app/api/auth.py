@@ -63,6 +63,7 @@ from app.schemas.auth import (
     TokenRefreshResponse,
     UserLoginRequest,
     UserProfileResponse,
+    UserProfileUpdateRequest,
     UserRegisterRequest,
     UserResponse,
     UserWorkspaceMembershipSummary,
@@ -203,7 +204,7 @@ def extract_origin_from_url(url_str: str) -> str | None:
         parsed = urlparse(url_str)
         if parsed.scheme and parsed.netloc:
             return f"{parsed.scheme}://{parsed.netloc}".lower()
-    except Exception:
+    except ValueError:
         return None
     return None
 
@@ -966,6 +967,25 @@ async def get_me(
         created_at=user_with_memberships.created_at,
         workspaces=workspaces_summary,
     )
+
+
+@router.patch(
+    "/me",
+    response_model=UserProfileResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update current user profile",
+    description="Updates the authenticated user's full_name and returns the updated profile.",
+)
+async def update_me(
+    payload: UserProfileUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> UserProfileResponse:
+    """Update the authenticated user's full_name."""
+    current_user.full_name = payload.full_name
+    await db.commit()
+    await db.refresh(current_user)
+    return await get_me(current_user=current_user, db=db)
 
 
 __all__ = [

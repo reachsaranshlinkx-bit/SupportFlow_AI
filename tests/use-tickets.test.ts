@@ -305,6 +305,7 @@ function createMockAuth(overrides?: Partial<AuthContextValue>): AuthContextValue
     login: async () => {},
     logout: async () => {},
     refresh: async () => {},
+    refreshProfile: async () => {},
     ...overrides,
   };
 }
