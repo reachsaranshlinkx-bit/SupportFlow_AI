@@ -379,6 +379,30 @@ describe('SupportFlow AI Ticket API Client', () => {
       assert.equal(result.total, 2);
       assert.equal(result.items.length, 2);
     });
+
+    test('forwards AbortSignal to fetch', async () => {
+      const controller = new AbortController();
+      let capturedSignal: AbortSignal | null | undefined;
+
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedSignal = init?.signal;
+        return new Response(
+          JSON.stringify({
+            items: [],
+            total: 0,
+            limit: 50,
+            offset: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      await getTicketMessages(TEST_WORKSPACE_ID, TEST_TICKET_ID, {
+        signal: controller.signal,
+      });
+
+      assert.equal(capturedSignal, controller.signal);
+    });
   });
 
   describe('4. createTicket', () => {

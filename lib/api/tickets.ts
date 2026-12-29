@@ -103,6 +103,7 @@ export async function getTicketMessages(
 
   return await apiClient<TicketMessageListResponse>(endpoint, {
     method: 'GET',
+    signal: params?.signal,
   });
 }
 
