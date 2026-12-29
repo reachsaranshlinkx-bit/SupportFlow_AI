@@ -5,14 +5,11 @@ import {
   Lock,
   FileImage,
   FileText,
-  Download,
-  Eye,
   CheckCheck,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { TicketMessage, MessageAttachment } from '@/lib/demo/types';
 
 interface TicketMessageBubbleProps {
@@ -27,99 +24,34 @@ function formatFileSize(bytes: number): string {
 }
 
 function AttachmentCard({ attachment }: { attachment: MessageAttachment }) {
-  const isImage = attachment.mimeType.startsWith('image/');
-  const [showPreviewModal, setShowPreviewModal] = React.useState(false);
+  const mimeType = attachment.mimeType || 'application/octet-stream';
+  const isImage = mimeType.startsWith('image/');
+  const sizeLabel =
+    typeof attachment.sizeBytes === 'number'
+      ? formatFileSize(attachment.sizeBytes)
+      : '—';
 
   return (
-    <>
-      <div className="flex items-center gap-3 rounded-lg border border-border/80 bg-background/80 p-2.5 max-w-sm transition-colors hover:border-primary/40">
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-          {isImage ? (
-            <FileImage className="h-5 w-5 text-primary" />
-          ) : (
-            <FileText className="h-5 w-5" />
-          )}
-        </div>
-        <div className="min-w-0 flex-1 truncate">
-          <p className="truncate text-xs font-medium text-foreground">
-            {attachment.name}
-          </p>
-          <p className="text-[10px] text-muted-foreground">
-            {formatFileSize(attachment.sizeBytes)} • {attachment.mimeType}
-          </p>
-        </div>
-        <div className="flex items-center gap-1">
-          {isImage && (
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setShowPreviewModal(true)}
-              className="h-7 w-7 text-muted-foreground hover:text-foreground"
-              title="Preview attachment (Demo)"
-              aria-label="Preview attachment"
-            >
-              <Eye className="h-3.5 w-3.5" />
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() =>
-              alert(
-                `Demo Environment: "${attachment.name}" is a simulated attachment fixture.`
-              )
-            }
-            className="h-7 w-7 text-muted-foreground hover:text-foreground"
-            title="Download attachment (Demo)"
-            aria-label="Download attachment"
-          >
-            <Download className="h-3.5 w-3.5" />
-          </Button>
-        </div>
+    <div className="flex items-center gap-3 rounded-lg border border-border/80 bg-background/80 p-2.5 max-w-sm">
+      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+        {isImage ? (
+          <FileImage className="h-5 w-5 text-primary" />
+        ) : (
+          <FileText className="h-5 w-5" />
+        )}
       </div>
-
-      {/* Simulated Image Preview Modal */}
-      {showPreviewModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 animate-in fade-in-0"
-        >
-          <div className="relative max-w-lg w-full rounded-xl border bg-background p-6 shadow-2xl">
-            <div className="flex items-center justify-between pb-4 border-b">
-              <div className="flex items-center gap-2">
-                <FileImage className="h-4 w-4 text-primary" />
-                <h3 className="text-sm font-semibold truncate">
-                  {attachment.name}
-                </h3>
-              </div>
-              <Badge variant="outline" className="text-[10px] uppercase font-mono">
-                Sample Attachment
-              </Badge>
-            </div>
-            <div className="my-6 flex flex-col items-center justify-center rounded-lg border border-dashed bg-muted/30 p-8 text-center">
-              <FileImage className="h-16 w-16 text-muted-foreground/60 mb-2" />
-              <p className="text-xs font-semibold text-foreground">
-                Simulated Evidence Photo: Defective Collar Seam
-              </p>
-              <p className="text-[11px] text-muted-foreground max-w-xs mt-1">
-                Visual inspection metadata verified by automated triage tool.
-              </p>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowPreviewModal(false)}
-                className="text-xs"
-              >
-                Close Preview
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
+      <div className="min-w-0 flex-1 truncate">
+        <p className="truncate text-xs font-medium text-foreground">
+          {attachment.name || 'Unnamed attachment'}
+        </p>
+        <p className="text-[10px] text-muted-foreground">
+          {sizeLabel} • {mimeType}
+        </p>
+      </div>
+      <Badge variant="outline" className="shrink-0 text-[10px]">
+        Preview — Coming Soon
+      </Badge>
+    </div>
   );
 }
 

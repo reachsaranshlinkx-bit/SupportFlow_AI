@@ -10,16 +10,21 @@ import asyncio
 import logging
 from typing import Any
 
-from fastapi import Request
 import redis.asyncio as aioredis
+from fastapi import Request
 from redis.asyncio.connection import ConnectionPool
 from redis.exceptions import (
     ConnectionError as RedisConnectionError,
+)
+from redis.exceptions import (
     RedisError,
+)
+from redis.exceptions import (
     TimeoutError as RedisTimeoutError,
 )
 
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
+from app.core.config import settings as default_settings
 
 logger = logging.getLogger("supportflow.redis")
 

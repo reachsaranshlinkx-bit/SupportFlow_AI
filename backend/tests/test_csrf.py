@@ -9,10 +9,11 @@ clock skew tolerance, signature tampering detection, and universal origin valida
 from __future__ import annotations
 
 import time
-from unittest.mock import MagicMock
 import uuid
+from unittest.mock import MagicMock
 
 import pytest
+from fastapi import HTTPException
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
@@ -28,7 +29,6 @@ from app.api.auth import (
     verify_csrf_token,
 )
 from app.core.config import Settings
-from fastapi import HTTPException
 
 
 @pytest.fixture

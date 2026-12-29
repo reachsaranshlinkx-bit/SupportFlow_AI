@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, Index, String, func
@@ -16,6 +16,7 @@ from app.db.mixins import SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.membership import WorkspaceMembership
+    from app.models.ticket import Ticket, TicketMessage
     from app.models.token import RefreshToken
 
 MAX_EMAIL_LENGTH = 255
@@ -94,6 +95,20 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         foreign_keys="[RefreshToken.user_id]",
         back_populates="user",
         cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    assigned_tickets: Mapped[list[Ticket]] = relationship(
+        "Ticket",
+        foreign_keys="[Ticket.assigned_agent_id]",
+        back_populates="assigned_agent",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    authored_ticket_messages: Mapped[list[TicketMessage]] = relationship(
+        "TicketMessage",
+        foreign_keys="[TicketMessage.author_user_id]",
+        back_populates="author_user",
         passive_deletes=True,
         lazy="raise",
     )

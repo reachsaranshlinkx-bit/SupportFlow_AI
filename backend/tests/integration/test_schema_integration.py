@@ -1,10 +1,11 @@
 """Integration test verifying applied schema in supportflow_test."""
 
 from pathlib import Path
+
 import pytest
-from sqlalchemy import text
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
 

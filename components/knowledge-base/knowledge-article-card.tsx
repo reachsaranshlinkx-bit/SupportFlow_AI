@@ -1,140 +1,84 @@
 'use client';
 
 import * as React from 'react';
-import {
-  Sparkles,
-  Clock,
-  ChevronRight,
-  ShieldCheck,
-  AlertCircle,
-} from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { FileText, ChevronRight } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import { PolicyDocument } from '@/lib/demo/types';
+import { cn } from '@/lib/utils';
+import type { KnowledgeDocumentSummary } from '@/lib/types/knowledge';
+import { KnowledgeProcessingStatusBadge } from './knowledge-processing-status';
 
 interface KnowledgeArticleCardProps {
-  document: PolicyDocument;
-  isSelected?: boolean;
-  citationCount?: number;
-  onSelect: (doc: PolicyDocument) => void;
-  className?: string;
+  document: KnowledgeDocumentSummary;
+  isSelected: boolean;
+  onSelect: (documentId: string) => void;
 }
+
+const STATUS_BADGE_MAP: Record<
+  KnowledgeDocumentSummary['status'],
+  { label: string; variant: 'default' | 'secondary' | 'outline' | 'destructive' }
+> = {
+  published: { label: 'Published', variant: 'default' },
+  under_review: { label: 'Under Review', variant: 'secondary' },
+  draft: { label: 'Draft', variant: 'outline' },
+  archived: { label: 'Archived', variant: 'outline' },
+};
 
 export function KnowledgeArticleCard({
   document,
-  isSelected = false,
-  citationCount = 0,
+  isSelected,
   onSelect,
-  className,
 }: KnowledgeArticleCardProps) {
+  const statusCfg = STATUS_BADGE_MAP[document.status];
+
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={() => onSelect(document)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelect(document);
-        }
-      }}
+    <button
+      type="button"
+      onClick={() => onSelect(document.id)}
       className={cn(
-        'group relative flex flex-col text-left rounded-xl border p-4 transition-all duration-150 cursor-pointer select-none outline-none focus-visible:ring-2 focus-visible:ring-primary',
+        'w-full text-left rounded-xl border p-4 transition-all hover:border-primary/40 hover:bg-accent/30',
         isSelected
-          ? 'border-primary bg-primary/5 shadow-sm ring-1 ring-primary/40'
-          : 'border-border/80 bg-card hover:border-border hover:bg-muted/30 hover:shadow-xs',
-        className
+          ? 'border-primary bg-primary/5 shadow-sm'
+          : 'border-border bg-card'
       )}
     >
-      {/* Top Header: ID, Category, Status */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="font-mono text-xs font-bold text-primary">
-            {document.id}
-          </span>
-          <span className="text-muted-foreground/40">•</span>
-          <Badge variant="secondary" className="text-[10px] h-5 px-1.5 font-medium">
-            {document.categoryLabel}
-          </Badge>
-          <span className="text-[10px] font-mono text-muted-foreground">
-            v{document.version}
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <FileText className="h-4 w-4 shrink-0 text-primary" />
+          <span className="text-xs font-mono text-muted-foreground">
+            {document.display_id}
           </span>
         </div>
-
-        <Badge
-          variant="outline"
-          className={cn(
-            'text-[10px] h-5 px-2 font-medium capitalize',
-            document.status === 'published'
-              ? 'border-success/30 bg-success/10 text-success'
-              : 'border-warning/30 bg-warning/10 text-warning'
-          )}
-        >
-          {document.status === 'published' ? (
-            <span className="flex items-center gap-1">
-              <ShieldCheck className="h-2.5 w-2.5" />
-              Published
-            </span>
-          ) : (
-            <span className="flex items-center gap-1">
-              <AlertCircle className="h-2.5 w-2.5" />
-              Under Review
-            </span>
-          )}
-        </Badge>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Badge variant={statusCfg.variant} className="text-xs">
+            {statusCfg.label}
+          </Badge>
+          <ChevronRight className="h-4 w-4 text-muted-foreground" />
+        </div>
       </div>
 
-      {/* Document Title */}
-      <h3
-        className={cn(
-          'mt-2 text-sm font-semibold leading-snug line-clamp-2 transition-colors',
-          isSelected ? 'text-primary' : 'text-foreground group-hover:text-primary'
-        )}
-      >
+      <h3 className="mt-2 font-semibold text-sm leading-snug line-clamp-2">
         {document.title}
       </h3>
 
-      {/* Summary Excerpt */}
-      <p className="mt-1.5 text-xs text-muted-foreground line-clamp-2 leading-relaxed">
-        {document.summary}
-      </p>
-
-      {/* Active Citations Indicator */}
-      {citationCount > 0 && (
-        <div className="mt-2.5 flex items-center gap-1.5 rounded-md bg-ai/10 border border-ai/20 px-2 py-1 text-[11px] font-medium text-ai">
-          <Sparkles className="h-3 w-3 shrink-0" />
-          <span>
-            Cited in {citationCount} active demo ticket{citationCount > 1 ? 's' : ''}
-          </span>
-        </div>
+      {document.summary && (
+        <p className="mt-1 text-xs text-muted-foreground line-clamp-2">
+          {document.summary}
+        </p>
       )}
 
-      {/* Tags Chips */}
-      <div className="mt-3 flex flex-wrap gap-1">
-        {document.tags.slice(0, 3).map((tag) => (
-          <span
-            key={tag}
-            className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground"
-          >
-            #{tag}
-          </span>
-        ))}
-        {document.tags.length > 3 && (
-          <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-            +{document.tags.length - 3}
-          </span>
-        )}
-      </div>
-
-      {/* Footer: Author & Date */}
-      <div className="mt-3.5 pt-2.5 border-t border-border/50 flex items-center justify-between text-[11px] text-muted-foreground">
-        <span className="truncate max-w-[180px]">{document.author}</span>
-        <div className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
-          <Clock className="h-3 w-3" />
-          <span>{document.effectiveDate}</span>
-          <ChevronRight className="h-3 w-3 text-muted-foreground/60 transition-transform group-hover:translate-x-0.5" />
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant="outline" className="text-[11px]">
+            {document.category}
+          </Badge>
+          {document.tags.slice(0, 2).map((tag) => (
+            <Badge key={tag} variant="secondary" className="text-[11px]">
+              {tag}
+            </Badge>
+          ))}
         </div>
+        <KnowledgeProcessingStatusBadge status={document.processing_status} />
       </div>
-    </div>
+    </button>
   );
 }

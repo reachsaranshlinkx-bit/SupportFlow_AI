@@ -24,7 +24,7 @@ export type TicketCategory =
 
 export type CommunicationChannel = 'email' | 'chat' | 'web' | 'phone';
 
-export type CustomerTier = 'Standard' | 'VIP' | 'Wholesale';
+export type CustomerTier = 'Standard' | 'VIP' | 'Wholesale' | 'Unknown';
 
 export type OrderFulfillmentStatus =
   | 'unfulfilled'
@@ -32,11 +32,13 @@ export type OrderFulfillmentStatus =
   | 'shipped'
   | 'delivered'
   | 'returned'
-  | 'cancelled';
+  | 'cancelled'
+  | 'unknown';
 
-export type ShippingCarrier = 'FedEx' | 'UPS' | 'USPS' | 'DHL';
+export type ShippingCarrier = 'FedEx' | 'UPS' | 'USPS' | 'DHL' | 'Unknown';
 
 export interface OrderItem {
+  id?: string;
   sku: string;
   title: string;
   variant?: string;
@@ -45,6 +47,15 @@ export interface OrderItem {
   unitPriceMinor: number;
   imageUrl?: string;
   returnEligible: boolean;
+}
+
+export interface ShippingAddress {
+  name: string;
+  street: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  country: string;
 }
 
 export interface CustomerOrderSummary {
@@ -58,14 +69,7 @@ export interface CustomerOrderSummary {
   status: OrderFulfillmentStatus;
   trackingNumber: string;
   carrier: ShippingCarrier;
-  shippingAddress: {
-    name: string;
-    street: string;
-    city: string;
-    state: string;
-    postalCode: string;
-    country: string;
-  };
+  shippingAddress?: ShippingAddress;
   items: OrderItem[];
 }
 
@@ -79,7 +83,7 @@ export interface CustomerProfile {
   /** Total lifetime spend in integer minor units (e.g. 142000 = $1,420.00) */
   lifetimeSpendMinor: number;
   currency: string;
-  memberSince: string;
+  memberSince?: string;
   phone?: string;
   notes?: string;
 }
@@ -239,7 +243,7 @@ export interface SupportTicketDetail {
   slaDeadline: string;
   slaRemainingMinutes: number;
   messages: TicketMessage[];
-  aiInvestigation: AiInvestigationSummary;
+  aiInvestigation: AiInvestigationSummary | null;
 }
 
 /** Lightweight summary for lists, tables, and queues */

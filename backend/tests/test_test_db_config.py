@@ -1,7 +1,7 @@
 """Unit tests for test database configuration validation and safety guards."""
 
-import os
 from unittest.mock import patch
+
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 

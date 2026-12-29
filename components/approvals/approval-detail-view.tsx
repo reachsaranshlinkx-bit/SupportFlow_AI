@@ -53,7 +53,7 @@ export function ApprovalDetailView({
 }: ApprovalDetailViewProps) {
   const { ticket, decisionStatus, decisionRationale, decisionTimestamp, decidedBy } = item;
   const investigation = ticket.aiInvestigation;
-  const proposedAction = investigation.proposedAction;
+  const proposedAction = investigation?.proposedAction;
   const order = ticket.order;
   const customer = ticket.customer;
 
@@ -62,6 +62,14 @@ export function ApprovalDetailView({
   const [rationale, setRationale] = React.useState('');
   const [acknowledged, setAcknowledged] = React.useState(false);
   const [validationError, setValidationError] = React.useState<string | null>(null);
+
+  if (!investigation || !proposedAction) {
+    return (
+      <div className={cn('flex flex-col h-full items-center justify-center p-6 text-center text-muted-foreground', className)}>
+        <p className="text-sm">No action requiring approval found for this ticket.</p>
+      </div>
+    );
+  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -302,7 +310,7 @@ export function ApprovalDetailView({
                         Line Items:
                       </span>
                       {order.items.map((item) => (
-                        <div key={item.sku} className="flex items-center justify-between text-[11px] py-1 border-b border-border/20 last:border-b-0">
+                        <div key={item.id ?? item.sku} className="flex items-center justify-between text-[11px] py-1 border-b border-border/20 last:border-b-0">
                           <div>
                             <span className="font-medium text-foreground">{item.title}</span>
                             <span className="text-muted-foreground ml-1.5">({item.variant})</span>

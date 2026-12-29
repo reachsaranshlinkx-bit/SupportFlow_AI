@@ -1,254 +1,600 @@
 'use client';
 
-import { useState } from 'react';
+import * as React from 'react';
 import {
-  Search,
-  Send,
-  Paperclip,
-  Smile,
-  Bot,
+  AlertCircle,
+  Lock,
   Mail,
   MessageSquare,
   Phone,
   Globe,
-  Sparkles,
-  MoreVertical,
-  CheckCheck,
+  RefreshCw,
+  Search,
+  Send,
 } from 'lucide-react';
 
 import { PageHeader } from '@/components/layout/page-header';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Separator } from '@/components/ui/separator';
-import { StatusPill, statusTone } from '@/components/layout/status-pill';
-import { cn } from '@/lib/utils';
-import { conversations, type Conversation } from '@/lib/mock-data';
+import {
+  canPostTicketMessage,
+  formatChannelLabel,
+  formatConversationsApiError,
+  formatMessageAuthorLabel,
+  getTicketCustomerDisplay,
+  normalizeSearchQuery,
+  validateMessageContent,
+} from '@/components/conversations/conversations-helpers';
+import {
+  createTicketMessage,
+  getTicketMessages,
+  listTickets,
+} from '@/lib/api/tickets';
+import { useAuth } from '@/lib/auth/use-auth';
+import type {
+  CommunicationChannel,
+  MessageVisibility,
+  TicketMessageResponse,
+  TicketResponse,
+} from '@/lib/types/tickets';
 
-const channelIcon = {
-  email: Mail,
-  chat: MessageSquare,
-  phone: Phone,
-  social: Globe,
-};
-
-const sentimentTone = (s: string) =>
-  s === 'positive' ? 'success' : s === 'negative' ? 'destructive' : 'neutral';
-
-const threadMessages = [
-  { id: 't1', from: 'customer', text: 'Hi, I noticed a discrepancy in my latest invoice. The total shows $349 but my plan is $299/mo.', time: '10:28 AM' },
-  { id: 't2', from: 'agent', text: 'Hi Sarah! Thanks for reaching out. Let me pull up invoice INV-2025-0891 for you right now.', time: '10:30 AM' },
-  { id: 't3', from: 'agent', text: 'I can see the issue — a proration credit from your plan change last month wasn\'t applied. I\'ve issued a $50 refund. It will appear on your card in 3–5 business days.', time: '10:32 AM' },
-  { id: 't4', from: 'customer', text: 'That\'s great, thank you so much for the quick fix! Really appreciate it.', time: '10:33 AM' },
-];
+function ChannelIcon({ channel }: { channel: CommunicationChannel }) {
+  switch (channel) {
+    case 'email':
+      return <Mail className="h-3.5 w-3.5" />;
+    case 'chat':
+      return <MessageSquare className="h-3.5 w-3.5" />;
+    case 'phone':
+      return <Phone className="h-3.5 w-3.5" />;
+    case 'web':
+    default:
+      return <Globe className="h-3.5 w-3.5" />;
+  }
+}
 
 export default function ConversationsPage() {
-  const [active, setActive] = useState<Conversation>(conversations[0]);
-  const [input, setInput] = useState('');
+  const { activeWorkspace, isLoading: authLoading } = useAuth();
+  const activeWorkspaceId = activeWorkspace?.workspace_id ?? null;
+  const canPost = canPostTicketMessage(activeWorkspace?.role);
+
+  const [searchInput, setSearchInput] = React.useState('');
+  const [appliedSearch, setAppliedSearch] = React.useState('');
+
+  const [ticketsState, setTicketsState] = React.useState<{
+    workspaceId: string | null;
+    items: TicketResponse[];
+    loading: boolean;
+    error: string | null;
+  }>({
+    workspaceId: null,
+    items: [],
+    loading: false,
+    error: null,
+  });
+
+  const [selectedTicketByWorkspace, setSelectedTicketByWorkspace] =
+    React.useState<Record<string, string | null>>({});
+
+  const [messagesState, setMessagesState] = React.useState<{
+    scopeKey: string | null;
+    items: TicketMessageResponse[];
+    loading: boolean;
+    error: string | null;
+  }>({
+    scopeKey: null,
+    items: [],
+    loading: false,
+    error: null,
+  });
+
+  const [replyContent, setReplyContent] = React.useState('');
+  const [visibility, setVisibility] = React.useState<MessageVisibility>('public');
+  const [sendingByScope, setSendingByScope] = React.useState<Record<string, boolean>>({});
+  const [sendError, setSendError] = React.useState<string | null>(null);
+
+  const listGenRef = React.useRef(0);
+  const listAbortRef = React.useRef<AbortController | null>(null);
+  const msgGenRef = React.useRef(0);
+  const msgAbortRef = React.useRef<AbortController | null>(null);
+  const inFlightSendsRef = React.useRef<Set<string>>(new Set());
+
+  const selectedTicketId = activeWorkspaceId
+    ? (selectedTicketByWorkspace[activeWorkspaceId] ?? null)
+    : null;
+
+  const activeWorkspaceIdRef = React.useRef<string | null>(activeWorkspaceId);
+  const selectedTicketIdRef = React.useRef<string | null>(selectedTicketId);
+  React.useLayoutEffect(() => {
+    activeWorkspaceIdRef.current = activeWorkspaceId;
+    selectedTicketIdRef.current = selectedTicketId;
+  }, [activeWorkspaceId, selectedTicketId]);
+  const currentScopeKey =
+    activeWorkspaceId && selectedTicketId
+      ? `${activeWorkspaceId}:${selectedTicketId}`
+      : null;
+  const isSending = currentScopeKey ? Boolean(sendingByScope[currentScopeKey]) : false;
+
+  const tickets =
+    activeWorkspaceId && ticketsState.workspaceId === activeWorkspaceId
+      ? ticketsState.items
+      : [];
+  const ticketsLoading =
+    activeWorkspaceId !== null &&
+    (ticketsState.workspaceId !== activeWorkspaceId || ticketsState.loading);
+  const ticketsError =
+    activeWorkspaceId && ticketsState.workspaceId === activeWorkspaceId
+      ? ticketsState.error
+      : null;
+
+  const messages =
+    currentScopeKey && messagesState.scopeKey === currentScopeKey
+      ? messagesState.items
+      : [];
+  const messagesLoading =
+    currentScopeKey !== null &&
+    (messagesState.scopeKey !== currentScopeKey || messagesState.loading);
+  const messagesError =
+    currentScopeKey && messagesState.scopeKey === currentScopeKey
+      ? messagesState.error
+      : null;
+
+  const loadTickets = React.useCallback(
+    (workspaceId: string, search?: string) => {
+      listAbortRef.current?.abort();
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+      const gen = ++listGenRef.current;
+
+      Promise.resolve().then(() => {
+        if (controller.signal.aborted || listGenRef.current !== gen) return;
+        setTicketsState((prev) => ({
+          workspaceId,
+          items: prev.workspaceId === workspaceId ? prev.items : [],
+          loading: true,
+          error: null,
+        }));
+      });
+
+      listTickets(workspaceId, {
+        limit: 30,
+        search: normalizeSearchQuery(search ?? ''),
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (controller.signal.aborted || listGenRef.current !== gen) return;
+          setTicketsState({
+            workspaceId,
+            items: res.items,
+            loading: false,
+            error: null,
+          });
+          setSelectedTicketByWorkspace((prev) => {
+            const current = prev[workspaceId];
+            if (current && res.items.some((t) => t.id === current)) {
+              return prev;
+            }
+            return { ...prev, [workspaceId]: res.items[0]?.id ?? null };
+          });
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || listGenRef.current !== gen) return;
+          setTicketsState({
+            workspaceId,
+            items: [],
+            loading: false,
+            error: formatConversationsApiError(err),
+          });
+        });
+    },
+    []
+  );
+
+  const loadMessages = React.useCallback(
+    (workspaceId: string, ticketId: string) => {
+      msgAbortRef.current?.abort();
+      const controller = new AbortController();
+      msgAbortRef.current = controller;
+      const gen = ++msgGenRef.current;
+      const scopeKey = `${workspaceId}:${ticketId}`;
+
+      Promise.resolve().then(() => {
+        if (controller.signal.aborted || msgGenRef.current !== gen) return;
+        setMessagesState({
+          scopeKey,
+          items: [],
+          loading: true,
+          error: null,
+        });
+      });
+
+      getTicketMessages(workspaceId, ticketId, {
+        limit: 100,
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (controller.signal.aborted || msgGenRef.current !== gen) return;
+          setMessagesState({
+            scopeKey,
+            items: res.items,
+            loading: false,
+            error: null,
+          });
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || msgGenRef.current !== gen) return;
+          setMessagesState({
+            scopeKey,
+            items: [],
+            loading: false,
+            error: formatConversationsApiError(err),
+          });
+        });
+    },
+    []
+  );
+
+  React.useEffect(() => {
+    if (!activeWorkspaceId) {
+      listAbortRef.current?.abort();
+      listAbortRef.current = null;
+      listGenRef.current += 1;
+      return;
+    }
+
+    loadTickets(activeWorkspaceId, appliedSearch);
+    return () => {
+      listAbortRef.current?.abort();
+      listAbortRef.current = null;
+    };
+  }, [activeWorkspaceId, appliedSearch, loadTickets]);
+
+  React.useEffect(() => {
+    Promise.resolve().then(() => {
+      setReplyContent('');
+      setVisibility('public');
+      setSendError(null);
+    });
+
+    if (!activeWorkspaceId || !selectedTicketId) {
+      msgAbortRef.current?.abort();
+      msgAbortRef.current = null;
+      msgGenRef.current += 1;
+      return;
+    }
+
+    loadMessages(activeWorkspaceId, selectedTicketId);
+    return () => {
+      msgAbortRef.current?.abort();
+      msgAbortRef.current = null;
+    };
+  }, [activeWorkspaceId, selectedTicketId, loadMessages]);
+
+  const selectedTicket =
+    tickets.find((t) => t.id === selectedTicketId) ?? null;
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setAppliedSearch(searchInput);
+  };
+
+  const handleSendMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeWorkspaceId || !selectedTicketId || !canPost) {
+      return;
+    }
+
+    const targetWorkspaceId = activeWorkspaceId;
+    const targetTicketId = selectedTicketId;
+    const targetScopeKey = `${targetWorkspaceId}:${targetTicketId}`;
+    if (inFlightSendsRef.current.has(targetScopeKey)) {
+      return;
+    }
+
+    const validation = validateMessageContent(replyContent);
+    if (!validation.valid) {
+      setSendError(validation.error);
+      return;
+    }
+
+    inFlightSendsRef.current.add(targetScopeKey);
+    setSendingByScope((prev) => ({ ...prev, [targetScopeKey]: true }));
+    setSendError(null);
+
+    try {
+      await createTicketMessage(targetWorkspaceId, targetTicketId, {
+        content: validation.content,
+        visibility,
+      });
+      if (
+        activeWorkspaceIdRef.current !== targetWorkspaceId ||
+        selectedTicketIdRef.current !== targetTicketId
+      ) {
+        return;
+      }
+      setReplyContent('');
+      loadMessages(targetWorkspaceId, targetTicketId);
+    } catch (err: unknown) {
+      if (
+        activeWorkspaceIdRef.current !== targetWorkspaceId ||
+        selectedTicketIdRef.current !== targetTicketId
+      ) {
+        return;
+      }
+      setSendError(formatConversationsApiError(err));
+    } finally {
+      inFlightSendsRef.current.delete(targetScopeKey);
+      setSendingByScope((prev) => {
+        if (!prev[targetScopeKey]) return prev;
+        const next = { ...prev };
+        delete next[targetScopeKey];
+        return next;
+      });
+    }
+  };
 
   return (
-    <div className="flex flex-col h-[calc(100vh-8rem)]">
+    <div className="flex h-[calc(100vh-4rem)] flex-col gap-4 p-6">
       <PageHeader
         title="Conversations"
-        description="Live customer conversations across all channels"
-      />
+        description="Ticket-backed customer conversations across Email, Chat, Web, and Phone channels"
+      >
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            if (!activeWorkspaceId) return;
+            loadTickets(activeWorkspaceId, appliedSearch);
+            if (selectedTicketId) {
+              loadMessages(activeWorkspaceId, selectedTicketId);
+            }
+          }}
+          disabled={!activeWorkspaceId || ticketsLoading}
+        >
+          <RefreshCw className={`mr-2 h-3.5 w-3.5 ${ticketsLoading ? 'animate-spin' : ''}`} />
+          Refresh
+        </Button>
+      </PageHeader>
 
-      <div className="flex flex-1 gap-4 overflow-hidden">
-        {/* Conversation list */}
-        <Card className="hidden w-80 shrink-0 flex-col overflow-hidden md:flex">
-          <div className="border-b p-3">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input placeholder="Search conversations..." className="h-9 pl-9" />
-            </div>
-          </div>
-          <ScrollArea className="flex-1">
-            <div className="divide-y">
-              {conversations.map((c) => {
-                const Icon = channelIcon[c.channel];
-                return (
-                  <button
-                    key={c.id}
-                    onClick={() => setActive(c)}
-                    className={cn(
-                      'flex w-full items-start gap-3 px-4 py-3 text-left transition-colors',
-                      active.id === c.id ? 'bg-primary/5' : 'hover:bg-accent/50'
-                    )}
+      {authLoading ? (
+        <p className="text-sm text-muted-foreground">Loading workspace...</p>
+      ) : !activeWorkspaceId ? (
+        <p className="text-sm text-muted-foreground">Select a workspace to view conversations.</p>
+      ) : (
+        <div className="grid flex-1 grid-cols-1 gap-4 overflow-hidden lg:grid-cols-12">
+          {/* Left: Ticket-backed conversation list */}
+          <Card className="flex flex-col overflow-hidden lg:col-span-4">
+            <form onSubmit={handleSearchSubmit} className="border-b p-3">
+              <div className="relative flex items-center gap-2">
+                <Search className="absolute left-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                <Input
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder="Search tickets..."
+                  className="h-8 pl-8 text-xs"
+                />
+                <Button type="submit" size="sm" variant="secondary" className="h-8 text-xs">
+                  Search
+                </Button>
+              </div>
+            </form>
+
+            <ScrollArea className="flex-1">
+              {ticketsLoading ? (
+                <p className="p-4 text-xs text-muted-foreground">Loading conversations...</p>
+              ) : ticketsError ? (
+                <div className="p-4 text-xs text-destructive space-y-2">
+                  <p>{ticketsError}</p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => loadTickets(activeWorkspaceId, appliedSearch)}
                   >
-                    <div className="relative">
-                      <Avatar className="h-9 w-9">
-                        <AvatarFallback className="bg-muted text-xs font-medium">
-                          {c.avatar}
-                        </AvatarFallback>
-                      </Avatar>
-                      {c.status === 'active' && (
-                        <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-success ring-2 ring-background" />
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between">
-                        <p className="truncate text-sm font-medium">{c.customer}</p>
-                        <span className="text-xs text-muted-foreground">{c.time}</span>
-                      </div>
-                      <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                        {c.preview}
-                      </p>
-                      <div className="mt-1.5 flex items-center gap-2">
-                        <Icon className="h-3 w-3 text-muted-foreground" />
-                        <StatusPill tone={sentimentTone(c.sentiment)} className="py-0">
-                          {c.sentiment}
-                        </StatusPill>
-                        {c.unread > 0 && (
-                          <span className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
-                            {c.unread}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </ScrollArea>
-        </Card>
-
-        {/* Thread */}
-        <Card className="flex flex-1 flex-col overflow-hidden">
-          {/* Thread header */}
-          <div className="flex items-center justify-between border-b px-5 py-3">
-            <div className="flex items-center gap-3">
-              <Avatar className="h-9 w-9">
-                <AvatarFallback className="bg-muted text-xs font-medium">
-                  {active.avatar}
-                </AvatarFallback>
-              </Avatar>
-              <div>
-                <p className="text-sm font-medium">{active.customer}</p>
-                <p className="text-xs text-muted-foreground">
-                  {active.id} · {active.channel}
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <StatusPill tone={statusTone(active.status)} dot>
-                {active.status}
-              </StatusPill>
-              <Button variant="ghost" size="icon" className="h-8 w-8">
-                <MoreVertical className="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
-
-          {/* Messages */}
-          <ScrollArea className="flex-1">
-            <div className="space-y-4 px-5 py-6">
-              {threadMessages.map((m) => (
-                <div
-                  key={m.id}
-                  className={cn('flex', m.from === 'agent' ? 'justify-end' : 'justify-start')}
-                >
-                  <div className={cn('max-w-[70%]', m.from === 'agent' ? 'items-end' : 'items-start')}>
-                    <div
-                      className={cn(
-                        'rounded-2xl px-4 py-2.5 text-sm',
-                        m.from === 'agent'
-                          ? 'bg-primary text-primary-foreground'
-                          : 'bg-muted text-foreground'
-                      )}
-                    >
-                      <p className="leading-relaxed">{m.text}</p>
-                    </div>
-                    <p
-                      className={cn(
-                        'mt-1 flex items-center gap-1 text-xs text-muted-foreground',
-                        m.from === 'agent' ? 'justify-end' : 'justify-start'
-                      )}
-                    >
-                      {m.time}
-                      {m.from === 'agent' && <CheckCheck className="h-3 w-3 text-success" />}
-                    </p>
-                  </div>
+                    Retry
+                  </Button>
                 </div>
-              ))}
-            </div>
-          </ScrollArea>
-
-          {/* AI suggestion bar */}
-          <div className="border-t bg-primary/5 px-5 py-2.5">
-            <div className="flex items-center gap-2 text-xs">
-              <Sparkles className="h-3.5 w-3.5 text-primary" />
-              <span className="text-muted-foreground">AI suggests:</span>
-              <button className="rounded-full border border-primary/30 bg-background px-2.5 py-0.5 font-medium text-primary transition-colors hover:bg-primary/10">
-                Use suggested reply
-              </button>
-            </div>
-          </div>
-
-          {/* Composer */}
-          <div className="border-t p-4">
-            <div className="flex items-end gap-2">
-              <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" aria-label="Attach">
-                <Paperclip className="h-4 w-4" />
-              </Button>
-              <Input
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && input.trim() && setInput('')}
-                placeholder="Type your reply..."
-                className="h-10"
-              />
-              <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" aria-label="Emoji">
-                <Smile className="h-4 w-4" />
-              </Button>
-              <Button size="icon" className="h-9 w-9 shrink-0" aria-label="Send" disabled={!input.trim()}>
-                <Send className="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
-        </Card>
-
-        {/* Details panel */}
-        <div className="hidden w-64 shrink-0 flex-col gap-4 xl:flex">
-          <Card className="p-4">
-            <p className="text-sm font-medium">Customer Details</p>
-            <Separator className="my-3" />
-            <div className="space-y-3 text-xs">
-              <div>
-                <p className="text-muted-foreground">Plan</p>
-                <p className="font-medium text-foreground">Enterprise</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Company</p>
-                <p className="font-medium text-foreground">Acme Corp</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Lifetime Value</p>
-                <p className="font-medium text-foreground">$48,200</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Tickets (30d)</p>
-                <p className="font-medium text-foreground">4</p>
-              </div>
-            </div>
+              ) : tickets.length === 0 ? (
+                <p className="p-4 text-xs text-muted-foreground">
+                  No conversations found.
+                </p>
+              ) : (
+                <ul className="divide-y">
+                  {tickets.map((t) => {
+                    const customer = getTicketCustomerDisplay(t);
+                    const isSelected = t.id === selectedTicketId;
+                    return (
+                      <li key={t.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTicketByWorkspace((prev) => ({
+                              ...prev,
+                              [activeWorkspaceId]: t.id,
+                            }));
+                            setSendError(null);
+                          }}
+                          className={`w-full p-3 text-left transition-colors hover:bg-muted/50 ${
+                            isSelected ? 'bg-muted' : ''
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-mono text-muted-foreground">{t.display_id}</span>
+                            <span className="flex items-center gap-1 text-muted-foreground">
+                              <ChannelIcon channel={t.channel} />
+                              {formatChannelLabel(t.channel)}
+                            </span>
+                          </div>
+                          <p className="mt-1 truncate text-sm font-medium">{t.subject}</p>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span className="truncate">{customer.name}</span>
+                            <Badge variant="outline" className="text-[10px] capitalize">
+                              {t.status}
+                            </Badge>
+                          </div>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </ScrollArea>
           </Card>
 
-          <Card className="p-4">
-            <div className="flex items-center gap-2">
-              <Bot className="h-4 w-4 text-primary" />
-              <p className="text-sm font-medium">AI Insights</p>
+          {/* Center: Thread & composer */}
+          <Card className="flex flex-col overflow-hidden lg:col-span-5">
+            {!selectedTicket ? (
+              <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
+                Select a conversation to view messages.
+              </div>
+            ) : (
+              <>
+                <div className="border-b p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="truncate text-sm font-semibold">
+                      {selectedTicket.display_id} · {selectedTicket.subject}
+                    </h2>
+                    <Badge variant="secondary" className="text-[10px] capitalize">
+                      {selectedTicket.priority}
+                    </Badge>
+                  </div>
+                </div>
+
+                <ScrollArea className="flex-1 p-4">
+                  {messagesLoading ? (
+                    <p className="text-xs text-muted-foreground">Loading messages...</p>
+                  ) : messagesError ? (
+                    <div className="text-xs text-destructive space-y-2">
+                      <p>{messagesError}</p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => loadMessages(activeWorkspaceId, selectedTicket.id)}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  ) : messages.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">No messages in this conversation yet.</p>
+                  ) : (
+                    <ul className="space-y-3">
+                      {messages.map((m) => (
+                        <li
+                          key={m.id}
+                          className={`rounded-lg border p-3 text-sm ${
+                            m.visibility === 'internal'
+                              ? 'border-amber-500/30 bg-amber-500/10'
+                              : 'bg-muted/30'
+                          }`}
+                        >
+                          <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span className="font-medium text-foreground">
+                              {m.author_name} ({formatMessageAuthorLabel(m.author_type, m.visibility)})
+                            </span>
+                            <span>{new Date(m.created_at).toLocaleString()}</span>
+                          </div>
+                          <p className="whitespace-pre-wrap text-xs leading-relaxed">{m.content}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </ScrollArea>
+
+                <form onSubmit={handleSendMessage} className="border-t p-3 space-y-2">
+                  {sendError && (
+                    <p className="flex items-center gap-1.5 text-xs text-destructive">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      {sendError}
+                    </p>
+                  )}
+                  {!canPost ? (
+                    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <Lock className="h-3.5 w-3.5" />
+                      Read-only: you do not have permission to post messages.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={visibility === 'public' ? 'default' : 'outline'}
+                            className="h-7 text-xs"
+                            onClick={() => setVisibility('public')}
+                          >
+                            Public reply
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={visibility === 'internal' ? 'default' : 'outline'}
+                            className="h-7 text-xs"
+                            onClick={() => setVisibility('internal')}
+                          >
+                            Internal note
+                          </Button>
+                        </div>
+                        <span className="text-[11px] text-muted-foreground">
+                          AI Smart Reply (Preview — Coming Soon)
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          value={replyContent}
+                          onChange={(e) => {
+                            setReplyContent(e.target.value);
+                            if (sendError) setSendError(null);
+                          }}
+                          placeholder={
+                            visibility === 'internal'
+                              ? 'Write an internal note...'
+                              : 'Write a public reply...'
+                          }
+                          disabled={isSending}
+                          className="text-xs"
+                        />
+                        <Button type="submit" size="sm" disabled={isSending || replyContent.trim().length === 0}>
+                          <Send className="mr-1.5 h-3.5 w-3.5" />
+                          {isSending ? 'Sending...' : 'Send'}
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </form>
+              </>
+            )}
+          </Card>
+
+          {/* Right: Customer details & preview panels */}
+          <Card className="flex flex-col gap-4 p-4 lg:col-span-3">
+            <div>
+              <h3 className="text-sm font-semibold">Customer Details</h3>
+              {!selectedTicket ? (
+                <p className="mt-1 text-xs text-muted-foreground">No conversation selected.</p>
+              ) : (
+                <div className="mt-2 space-y-1 text-xs">
+                  <p className="font-medium">{getTicketCustomerDisplay(selectedTicket).name}</p>
+                  <p className="text-muted-foreground">
+                    {getTicketCustomerDisplay(selectedTicket).email ?? 'Email not provided'}
+                  </p>
+                  <p className="text-muted-foreground">
+                    Channel: {formatChannelLabel(selectedTicket.channel)}
+                  </p>
+                </div>
+              )}
             </div>
-            <Separator className="my-3" />
-            <div className="space-y-2 text-xs text-muted-foreground">
-              <p>• Sentiment trending <span className="text-success font-medium">positive</span></p>
-              <p>• Likely intent: <span className="text-foreground font-medium">Billing</span></p>
-              <p>• Suggested KB: <span className="text-primary font-medium">KB-204</span></p>
-              <p>• Resolution confidence: <span className="text-foreground font-medium">87%</span></p>
+
+            <div className="rounded-lg border p-3 opacity-75">
+              <p className="text-xs font-medium">AI Insights & Sentiment (Preview — Coming Soon)</p>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Sentiment analysis, LTV, and external channel webhooks are not yet available.
+              </p>
             </div>
           </Card>
         </div>
-      </div>
+      )}
     </div>
   );
 }

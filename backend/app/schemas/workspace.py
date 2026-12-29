@@ -6,12 +6,19 @@ membership management, invitations, and role assignments.
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
-from typing import Any, Self
 import uuid
+from datetime import datetime
+from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.models.membership import MembershipStatus, WorkspaceRole
 
@@ -224,11 +231,11 @@ __all__ = [
     "MAX_NAME_LENGTH",
     "MAX_SLUG_LENGTH",
     "SLUG_REGEX",
-    "WorkspaceCreateRequest",
-    "WorkspaceUpdateRequest",
-    "WorkspaceResponse",
     "MemberInviteRequest",
     "MemberUpdateRoleRequest",
-    "WorkspaceMemberResponse",
+    "WorkspaceCreateRequest",
     "WorkspaceMemberListResponse",
+    "WorkspaceMemberResponse",
+    "WorkspaceResponse",
+    "WorkspaceUpdateRequest",
 ]

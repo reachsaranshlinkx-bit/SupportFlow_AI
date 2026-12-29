@@ -50,7 +50,7 @@ export function formatCurrency(
   const formattedMinor = minor < 10 ? `0${minor}` : `${minor}`;
 
   const formattedMajor = major.toLocaleString('en-US');
-  const symbol = currency === 'USD' ? '$' : `${currency} `;
+  const symbol = currency === 'USD' ? '$' : currency ? `${currency} ` : '';
   const sign = isNegative ? '-' : '';
 
   return `${sign}${symbol}${formattedMajor}.${formattedMinor}`;
@@ -216,9 +216,9 @@ export function toTicketSummary(ticket: SupportTicketDetail): TicketSummary {
       ? lastMessage.content.slice(0, 100)
       : 'No messages',
     unreadCount: ticket.status === 'open' ? 1 : 0,
-    hasProposedAction: !!ticket.aiInvestigation.proposedAction,
+    hasProposedAction: !!ticket.aiInvestigation?.proposedAction,
     requiresApproval:
-      ticket.aiInvestigation.proposedAction.requiresSupervisorApproval,
+      ticket.aiInvestigation?.proposedAction.requiresSupervisorApproval ?? false,
   };
 }
 
@@ -389,7 +389,7 @@ export function getDashboardMetrics(): DashboardMetrics {
   const urgentOrHighTickets = urgentTickets + highPriorityTickets;
 
   const approvalPendingTickets = tickets.filter(
-    (t) => t.aiInvestigation.proposedAction.requiresSupervisorApproval
+    (t) => t.aiInvestigation?.proposedAction.requiresSupervisorApproval ?? false
   );
   const requiresApprovalTickets = approvalPendingTickets.length;
 
@@ -554,9 +554,9 @@ export function getPolicyDocumentById(idOrSlug: string): PolicyDocument | undefi
 export function getTicketsCitingPolicy(policyId: string): SupportTicketDetail[] {
   const normalized = policyId.trim().toLowerCase();
   return DEMO_TICKETS.filter((ticket) =>
-    ticket.aiInvestigation.citations.some(
+    ticket.aiInvestigation?.citations.some(
       (cite) => cite.articleId.toLowerCase() === normalized
-    )
+    ) ?? false
   );
 }
 
@@ -628,9 +628,11 @@ export function getKnowledgeBaseMetrics(): KnowledgeBaseMetrics {
   const citedArticleIds = new Set<string>();
 
   for (const ticket of DEMO_TICKETS) {
-    for (const cite of ticket.aiInvestigation.citations) {
-      totalActiveCitations++;
-      citedArticleIds.add(cite.articleId.toLowerCase());
+    if (ticket.aiInvestigation) {
+      for (const cite of ticket.aiInvestigation.citations) {
+        totalActiveCitations++;
+        citedArticleIds.add(cite.articleId.toLowerCase());
+      }
     }
   }
 

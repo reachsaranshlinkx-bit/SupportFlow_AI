@@ -15,13 +15,13 @@ Implements REST endpoints adhering to Phase 3 Milestone 5 specifications:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
-from typing import Annotated, Any
 import uuid
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
 import redis.asyncio as aioredis
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,14 +42,14 @@ from app.core.audit import (
 )
 from app.core.permissions import WorkspacePermission, has_workspace_permission
 from app.core.rate_limit import (
+    RateLimiter,
     RateLimitExceededException,
     RateLimitPolicy,
-    RateLimiter,
     TrustedProxyResolver,
     hash_account_identifier,
 )
-from app.core.redis import get_redis_client
 from app.db.session import get_db_session
+from app.models.knowledge import KnowledgeBase
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
 from app.models.user import User
 from app.models.workspace import Workspace
@@ -150,7 +150,7 @@ async def create_workspace(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> WorkspaceResponse:
     """Create a new workspace tenant with the caller assigned as active owner."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     workspace = Workspace(
         name=payload.name,
         slug=payload.slug,
@@ -168,6 +168,18 @@ async def create_workspace(
             joined_at=now,
         )
         db.add(membership)
+
+        # Create the workspace's default Knowledge Base
+        default_knowledge_base = KnowledgeBase(
+            workspace_id=workspace.id,
+            name="Default Knowledge Base",
+            slug="default",
+            description="Primary workspace knowledge base.",
+            is_default=True,
+        )
+        db.add(default_knowledge_base)
+
+        # Commit workspace, owner membership and default KB atomically
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -246,7 +258,7 @@ async def delete_workspace(
 ) -> MessageResponse:
     """Soft-delete a workspace. Only the Owner possesses WORKSPACE_DELETE."""
     workspace = context.workspace
-    workspace.deleted_at = datetime.now(timezone.utc)
+    workspace.deleted_at = datetime.now(UTC)
     await db.commit()
     return MessageResponse(message="Workspace deleted successfully")
 
@@ -278,10 +290,7 @@ async def list_workspace_members(
     result = await db.execute(stmt)
     memberships = result.scalars().all()
 
-    members_response = [
-        WorkspaceMemberResponse.model_validate(m)
-        for m in memberships
-    ]
+    members_response = [WorkspaceMemberResponse.model_validate(m) for m in memberships]
     return WorkspaceMemberListResponse(
         members=members_response,
         total=len(members_response),
@@ -334,23 +343,25 @@ async def invite_workspace_member(
             detail="Cannot invite another user as workspace owner",
         )
 
-    if context.membership.role == WorkspaceRole.ADMIN:
-        if payload.role == WorkspaceRole.ADMIN:
-            log_audit_event(
-                AuditEventType.AUTHZ_PERMISSION_DENIED,
-                AuditOutcome.DENIED,
-                actor_id=context.user.id,
-                workspace_id=context.workspace.id,
-                reason_code="admin_hierarchy_restriction",
-                metadata={
-                    "client_ip_masked": masked_ip,
-                    "role": _get_role_str(context.membership.role),
-                },
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admins cannot invite users as administrator or owner",
-            )
+    if (
+        context.membership.role == WorkspaceRole.ADMIN
+        and payload.role == WorkspaceRole.ADMIN
+    ):
+        log_audit_event(
+            AuditEventType.AUTHZ_PERMISSION_DENIED,
+            AuditOutcome.DENIED,
+            actor_id=context.user.id,
+            workspace_id=context.workspace.id,
+            reason_code="admin_hierarchy_restriction",
+            metadata={
+                "client_ip_masked": masked_ip,
+                "role": _get_role_str(context.membership.role),
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admins cannot invite users as administrator or owner",
+        )
 
     # 3. Lookup existing registered, non-deleted user
     user_stmt = select(User).where(
@@ -392,9 +403,7 @@ async def invite_workspace_member(
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        if is_pg_unique_violation(
-            exc, "uq_workspace_memberships_workspace_id_user_id"
-        ):
+        if is_pg_unique_violation(exc, "uq_workspace_memberships_workspace_id_user_id"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="User is already a member or has a pending invitation",
@@ -442,15 +451,15 @@ async def update_member_role(
     masked_ip = mask_ip_address(client_ip)
 
     # 1. Prevent owner from directly demoting self without transferring ownership
-    if user_id == context.user.id:
-        if (
-            context.membership.role == WorkspaceRole.OWNER
-            and payload.role != WorkspaceRole.OWNER
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Workspace owner cannot demote themselves; ownership must be transferred to another member",
-            )
+    if (
+        user_id == context.user.id
+        and context.membership.role == WorkspaceRole.OWNER
+        and payload.role != WorkspaceRole.OWNER
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Workspace owner cannot demote themselves; ownership must be transferred to another member",
+        )
 
     # 2. Resolve and validate target membership within the current workspace (Anti-IDOR)
     target_stmt = (
@@ -676,24 +685,26 @@ async def update_member_role(
         )
 
     # Re-verify admin restrictions under lock if caller is Admin
-    if context.membership.role == WorkspaceRole.ADMIN:
-        if locked_target_mem.role in (WorkspaceRole.OWNER, WorkspaceRole.ADMIN):
-            log_audit_event(
-                AuditEventType.AUTHZ_PERMISSION_DENIED,
-                AuditOutcome.DENIED,
-                actor_id=context.user.id,
-                workspace_id=context.workspace.id,
-                reason_code="admin_hierarchy_restriction",
-                metadata={
-                    "client_ip_masked": masked_ip,
-                    "target_user_id": str(user_id),
-                    "role": _get_role_str(context.membership.role),
-                },
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admins cannot modify administrators or the workspace owner",
-            )
+    if context.membership.role == WorkspaceRole.ADMIN and locked_target_mem.role in (
+        WorkspaceRole.OWNER,
+        WorkspaceRole.ADMIN,
+    ):
+        log_audit_event(
+            AuditEventType.AUTHZ_PERMISSION_DENIED,
+            AuditOutcome.DENIED,
+            actor_id=context.user.id,
+            workspace_id=context.workspace.id,
+            reason_code="admin_hierarchy_restriction",
+            metadata={
+                "client_ip_masked": masked_ip,
+                "target_user_id": str(user_id),
+                "role": _get_role_str(context.membership.role),
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admins cannot modify administrators or the workspace owner",
+        )
 
     previous_role = locked_target_mem.role
     locked_target_mem.role = payload.role
@@ -801,24 +812,26 @@ async def remove_workspace_member(
             detail="Member not found",
         )
 
-    if context.membership.role == WorkspaceRole.ADMIN:
-        if target_mem.role in (WorkspaceRole.OWNER, WorkspaceRole.ADMIN):
-            log_audit_event(
-                AuditEventType.AUTHZ_PERMISSION_DENIED,
-                AuditOutcome.DENIED,
-                actor_id=context.user.id,
-                workspace_id=context.workspace.id,
-                reason_code="admin_hierarchy_restriction",
-                metadata={
-                    "client_ip_masked": masked_ip,
-                    "target_user_id": str(user_id),
-                    "role": _get_role_str(context.membership.role),
-                },
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admins cannot remove administrators or the workspace owner",
-            )
+    if context.membership.role == WorkspaceRole.ADMIN and target_mem.role in (
+        WorkspaceRole.OWNER,
+        WorkspaceRole.ADMIN,
+    ):
+        log_audit_event(
+            AuditEventType.AUTHZ_PERMISSION_DENIED,
+            AuditOutcome.DENIED,
+            actor_id=context.user.id,
+            workspace_id=context.workspace.id,
+            reason_code="admin_hierarchy_restriction",
+            metadata={
+                "client_ip_masked": masked_ip,
+                "target_user_id": str(user_id),
+                "role": _get_role_str(context.membership.role),
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admins cannot remove administrators or the workspace owner",
+        )
 
     target_role = target_mem.role
     await db.delete(target_mem)
@@ -873,7 +886,7 @@ async def accept_invitation(
             detail="Invitation not found",
         )
 
-    membership, workspace = row[0], row[1]
+    membership = row[0]
     if membership.status != MembershipStatus.INVITED:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -881,7 +894,7 @@ async def accept_invitation(
         )
 
     membership.status = MembershipStatus.ACTIVE
-    membership.joined_at = datetime.now(timezone.utc)
+    membership.joined_at = datetime.now(UTC)
     membership.user = current_user
 
     await db.commit()
@@ -924,8 +937,8 @@ async def reject_invitation(
 
 
 __all__ = [
-    "workspaces_router",
+    "PG_UNIQUE_VIOLATION_CODE",
     "invitations_router",
     "is_pg_unique_violation",
-    "PG_UNIQUE_VIOLATION_CODE",
+    "workspaces_router",
 ]

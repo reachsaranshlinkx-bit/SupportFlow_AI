@@ -1,6 +1,6 @@
 import { Metadata } from 'next';
 import { TicketResolutionWorkspace } from '@/components/tickets';
-import { DEMO_TICKETS } from '@/lib/demo/ecommerce-fixtures';
+import { getValidTicketQueryId } from '@/lib/tickets/route-resolution';
 
 export const metadata: Metadata = {
   title: 'Ticket Resolution Workspace — SupportFlow AI',
@@ -8,13 +8,22 @@ export const metadata: Metadata = {
     'AI-assisted customer support resolution workspace for e-commerce operations.',
 };
 
-export default function TicketsLandingPage() {
-  const defaultTicket = DEMO_TICKETS[0];
+interface TicketsLandingPageProps {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}
+
+export default async function TicketsLandingPage({
+  searchParams,
+}: TicketsLandingPageProps) {
+  const resolvedSearchParams = await searchParams;
+  const rawTicketParam = resolvedSearchParams?.ticket;
+
+  const validTicketUuid = getValidTicketQueryId(rawTicketParam);
 
   return (
     <TicketResolutionWorkspace
-      initialTicketId={defaultTicket.id}
-      initialTickets={DEMO_TICKETS}
+      mode="live"
+      initialTicketId={validTicketUuid}
     />
   );
 }

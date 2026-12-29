@@ -34,3 +34,13 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Local PostgreSQL container credentials
+/docker/postgres.env
+/docker/postgres-vector.env
+
+# Playwright-generated output
+/test-results/
+/playwright-report/
+
+/backend/.env.save

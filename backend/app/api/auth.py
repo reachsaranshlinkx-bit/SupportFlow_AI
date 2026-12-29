@@ -10,18 +10,18 @@ Implements native authentication endpoints adhering to Phase 3 Milestone 4 speci
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import hmac
 import logging
 import secrets
 import time
+import uuid
+from datetime import UTC, datetime
 from typing import Annotated, Final
 from urllib.parse import urlparse
-import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 import redis.asyncio as aioredis
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,15 +34,15 @@ from app.core.audit import (
     log_audit_event,
     mask_ip_address,
 )
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
+from app.core.config import settings as default_settings
 from app.core.rate_limit import (
+    RateLimiter,
     RateLimitExceededException,
     RateLimitPolicy,
-    RateLimiter,
     TrustedProxyResolver,
     hash_account_identifier,
 )
-from app.core.redis import get_redis_client
 from app.core.security import get_password_hash, verify_password_timing_safe
 from app.core.token import (
     TokenExpiredError,
@@ -63,6 +63,7 @@ from app.schemas.auth import (
     TokenRefreshResponse,
     UserLoginRequest,
     UserProfileResponse,
+    UserProfileUpdateRequest,
     UserRegisterRequest,
     UserResponse,
     UserWorkspaceMembershipSummary,
@@ -144,7 +145,7 @@ def create_csrf_token(
     ts = timestamp if timestamp is not None else int(time.time())
     ent = entropy if entropy is not None else secrets.token_urlsafe(32)
     fam_str = str(family_id)
-    payload = f"{ent}.{fam_str}.{ts}".encode("utf-8")
+    payload = f"{ent}.{fam_str}.{ts}".encode()
     signature = hmac.new(key, payload, hashlib.sha256).hexdigest()
     return f"{ent}.{fam_str}.{ts}.{signature}"
 
@@ -188,7 +189,7 @@ def verify_csrf_token(
     # Verify HMAC signature using constant-time comparison
     cfg = settings_obj or default_settings
     key = get_csrf_signing_key(cfg)
-    payload = f"{entropy}.{fam_str}.{ts}".encode("utf-8")
+    payload = f"{entropy}.{fam_str}.{ts}".encode()
     expected_sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
 
     return hmac.compare_digest(signature, expected_sig)
@@ -203,7 +204,7 @@ def extract_origin_from_url(url_str: str) -> str | None:
         parsed = urlparse(url_str)
         if parsed.scheme and parsed.netloc:
             return f"{parsed.scheme}://{parsed.netloc}".lower()
-    except Exception:
+    except ValueError:
         return None
     return None
 
@@ -553,7 +554,7 @@ async def login(
     )
 
     # 9. Update last_login_at timestamp and commit transaction
-    user.last_login_at = datetime.now(timezone.utc)
+    user.last_login_at = datetime.now(UTC)
     await db.commit()
 
     # 10. Audit successful login strictly after transaction commit
@@ -966,6 +967,25 @@ async def get_me(
         created_at=user_with_memberships.created_at,
         workspaces=workspaces_summary,
     )
+
+
+@router.patch(
+    "/me",
+    response_model=UserProfileResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update current user profile",
+    description="Updates the authenticated user's full_name and returns the updated profile.",
+)
+async def update_me(
+    payload: UserProfileUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> UserProfileResponse:
+    """Update the authenticated user's full_name."""
+    current_user.full_name = payload.full_name
+    await db.commit()
+    await db.refresh(current_user)
+    return await get_me(current_user=current_user, db=db)
 
 
 __all__ = [

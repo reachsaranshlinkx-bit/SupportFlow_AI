@@ -32,7 +32,8 @@ export function ApprovalQueueCard({
   className,
 }: ApprovalQueueCardProps) {
   const { ticket, decisionStatus } = item;
-  const action = ticket.aiInvestigation.proposedAction;
+  const action = ticket.aiInvestigation?.proposedAction;
+  if (!action) return null;
   const slaInfo = formatSlaRemaining(ticket.slaRemainingMinutes);
   const categoryLabel = getTicketCategoryLabel(ticket.category);
 

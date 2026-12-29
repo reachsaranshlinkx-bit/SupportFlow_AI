@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
-from typing import TYPE_CHECKING
 import uuid
+from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,

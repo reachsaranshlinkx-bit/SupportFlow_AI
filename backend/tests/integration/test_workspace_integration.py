@@ -1,7 +1,8 @@
 """Integration tests for Workspace persistence, constraints, and lifecycle in PostgreSQL."""
 
-from datetime import datetime, timezone
 import uuid
+from datetime import UTC, datetime
+
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -104,7 +105,7 @@ async def test_workspace_soft_deletion(db_session: AsyncSession):
     db_session.add(workspace)
     await db_session.commit()
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     workspace.deleted_at = now_utc
     await db_session.commit()
 

@@ -1,6 +1,7 @@
 """Integration tests for SQLAlchemy AsyncSession lifecycle, savepoints, and PostgreSQL transactions."""
 
 import uuid
+
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError

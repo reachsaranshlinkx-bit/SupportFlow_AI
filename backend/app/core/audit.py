@@ -10,18 +10,18 @@ secrets, and arbitrary exception text to satisfy OWASP, GDPR, and CCPA standards
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import StrEnum
 import ipaddress
 import json
 import logging
 import math
 import re
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
-import uuid
 
 from app.models.membership import WorkspaceRole
 
@@ -192,7 +192,7 @@ class AuditEvent:
 
     event_type: AuditEventType
     outcome: AuditOutcome
-    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
     actor_id: uuid.UUID | None = None
     workspace_id: uuid.UUID | None = None
     request_id: str | None = None
@@ -368,7 +368,7 @@ class AuditEvent:
     def to_dict(self) -> dict[str, Any]:
         """Convert event to serializable dictionary format."""
         # Formatted UTC timestamp with millisecond precision: YYYY-MM-DDTHH:MM:SS.sssZ
-        ts_utc = self.timestamp.astimezone(timezone.utc)
+        ts_utc = self.timestamp.astimezone(UTC)
         ts_formatted = ts_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
         data: dict[str, Any] = {
@@ -428,7 +428,7 @@ def log_audit_event(
         event = AuditEvent(
             event_type=event_type,
             outcome=outcome,
-            timestamp=timestamp or datetime.now(timezone.utc),
+            timestamp=timestamp or datetime.now(UTC),
             actor_id=actor_id,
             workspace_id=workspace_id,
             request_id=request_id,

@@ -37,9 +37,11 @@ import { TicketReplyComposer } from './ticket-reply-composer';
 
 interface ConversationTimelinePanelProps {
   ticket: SupportTicketDetail;
-  onSendReply?: (content: string, visibility: 'public' | 'internal') => void;
-  onStatusChange?: (newStatus: TicketStatus) => void;
-  onPriorityChange?: (newPriority: TicketPriority) => void;
+  onSendReply?: (content: string, visibility: 'public' | 'internal') => Promise<void> | void;
+  onStatusChange?: (newStatus: TicketStatus) => Promise<void> | void;
+  onPriorityChange?: (newPriority: TicketPriority) => Promise<void> | void;
+  isSendingMessage?: boolean;
+  isUpdating?: boolean;
   className?: string;
 }
 
@@ -66,8 +68,12 @@ export function ConversationTimelinePanel({
   onSendReply,
   onStatusChange,
   onPriorityChange,
+  isSendingMessage = false,
+  isUpdating = false,
   className,
 }: ConversationTimelinePanelProps) {
+  const [mutationError, setMutationError] = React.useState<string | null>(null);
+
   const statusInfo = getTicketStatusBadge(ticket.status);
   const priorityInfo = getTicketPriorityBadge(ticket.priority);
   const slaInfo = formatSlaRemaining(ticket.slaRemainingMinutes);
@@ -75,6 +81,34 @@ export function ConversationTimelinePanel({
   const channelLabel = getChannelLabel(ticket.channel);
 
   const messagesEndRef = React.useRef<HTMLDivElement>(null);
+
+  const handleStatusSelect = async (st: TicketStatus) => {
+    if (st === ticket.status || isUpdating) return;
+    setMutationError(null);
+    try {
+      if (onStatusChange) {
+        await onStatusChange(st);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update ticket status';
+      setMutationError(msg);
+      setTimeout(() => setMutationError(null), 5000);
+    }
+  };
+
+  const handlePrioritySelect = async (pr: TicketPriority) => {
+    if (pr === ticket.priority || isUpdating) return;
+    setMutationError(null);
+    try {
+      if (onPriorityChange) {
+        await onPriorityChange(pr);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update ticket priority';
+      setMutationError(msg);
+      setTimeout(() => setMutationError(null), 5000);
+    }
+  };
 
   return (
     <section
@@ -138,6 +172,7 @@ export function ConversationTimelinePanel({
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={isUpdating}
                   className="h-8 gap-1.5 text-xs font-medium border-border/80"
                   aria-label="Change ticket status"
                 >
@@ -161,7 +196,7 @@ export function ConversationTimelinePanel({
                 {statusOptions.map((st) => (
                   <DropdownMenuItem
                     key={st}
-                    onClick={() => onStatusChange?.(st)}
+                    onClick={() => void handleStatusSelect(st)}
                     className="flex items-center justify-between cursor-pointer capitalize"
                   >
                     <span>{st}</span>
@@ -177,6 +212,7 @@ export function ConversationTimelinePanel({
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={isUpdating}
                   className="h-8 gap-1.5 text-xs font-medium border-border/80"
                   aria-label="Change ticket priority"
                 >
@@ -200,7 +236,7 @@ export function ConversationTimelinePanel({
                 {priorityOptions.map((pr) => (
                   <DropdownMenuItem
                     key={pr}
-                    onClick={() => onPriorityChange?.(pr)}
+                    onClick={() => void handlePrioritySelect(pr)}
                     className="flex items-center justify-between cursor-pointer capitalize"
                   >
                     <span>{pr}</span>
@@ -233,6 +269,22 @@ export function ConversationTimelinePanel({
         </div>
       </div>
 
+      {/* Mutation Error Notification Banner */}
+      {mutationError && (
+        <div className="flex items-center justify-between px-5 py-2 bg-destructive/10 border-b border-destructive/20 text-xs text-destructive">
+          <div className="flex items-center gap-1.5">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{mutationError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMutationError(null)}
+            className="text-xs font-semibold hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Scrollable Message Timeline */}
       <ScrollArea className="flex-1 p-5">
@@ -263,6 +315,7 @@ export function ConversationTimelinePanel({
           <TicketReplyComposer
             ticket={ticket}
             onSendReply={onSendReply}
+            isSending={isSendingMessage}
           />
         </div>
       </div>

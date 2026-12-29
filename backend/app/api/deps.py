@@ -7,15 +7,16 @@ and email verification enforcement.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 import logging
-from typing import Annotated
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
+import redis.asyncio as aioredis
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-import redis.asyncio as aioredis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,8 +28,18 @@ from app.core.token import (
 )
 from app.db.session import get_db_session
 from app.models.membership import MembershipStatus, WorkspaceMembership
+from app.models.platform_operator import (
+    PlatformOperatorGrant,
+    PlatformOperatorIdentity,
+    PlatformOperatorPermission,
+)
 from app.models.user import User
 from app.models.workspace import Workspace
+from app.security.oidc import (
+    OIDCConfigurationError,
+    OIDCDiscoveryError,
+)
+from app.security.oidc_tokens import OIDCTokenError
 
 logger = logging.getLogger("supportflow.deps")
 
@@ -41,7 +52,9 @@ http_bearer = HTTPBearer(
 
 
 async def get_current_user(
-    auth_credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(http_bearer)],
+    auth_credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(http_bearer)
+    ],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> User:
     """Extract and validate the JWT Bearer token, resolving the authenticated User.
@@ -162,6 +175,15 @@ async def get_current_verified_user(
             detail="Email verification required",
         )
     return current_user
+
+
+@dataclass(frozen=True)
+class PlatformOperatorContext:
+    """Authenticated SupportFlow platform operator."""
+
+    identity: PlatformOperatorIdentity
+    user: User
+    claims: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -313,12 +335,177 @@ def get_redis(request: Request) -> aioredis.Redis:
 
 
 __all__ = [
-    "http_bearer",
-    "get_current_user",
-    "get_current_active_user",
-    "get_current_verified_user",
+    "PlatformOperatorContext",
     "WorkspaceContext",
+    "get_current_active_user",
+    "get_current_platform_operator",
+    "get_current_user",
+    "get_current_verified_user",
     "get_current_workspace_context",
-    "require_workspace_permission",
     "get_redis",
+    "http_bearer",
+    "require_platform_permission",
+    "require_workspace_permission",
 ]
+
+
+async def get_current_platform_operator(
+    request: Request,
+    auth_credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(http_bearer),
+    ],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> PlatformOperatorContext:
+    """Authenticate an Auth0 access token and resolve its platform operator."""
+
+    if (
+        auth_credentials is None
+        or not auth_credentials.credentials
+        or not auth_credentials.credentials.strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    verifier = getattr(
+        request.app.state,
+        "platform_oidc_verifier",
+        None,
+    )
+
+    if verifier is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Platform authentication is unavailable",
+        )
+
+    token = auth_credentials.credentials.strip()
+
+    try:
+        claims = await verifier.verify_access_token_profile(token)
+
+    except OIDCTokenError as exc:
+        logger.warning(
+            "Platform token validation failed: %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate platform credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    except (OIDCConfigurationError, OIDCDiscoveryError) as exc:
+        logger.error(
+            "Platform OIDC verification unavailable: %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Platform authentication is temporarily unavailable",
+        ) from exc
+
+    issuer = claims.get("iss")
+    subject = claims.get("sub")
+
+    if (
+        not isinstance(issuer, str)
+        or not issuer
+        or issuer != issuer.strip()
+        or len(issuer) > 512
+        or not isinstance(subject, str)
+        or not subject
+        or subject != subject.strip()
+        or len(subject) > 255
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid platform identity claims",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    stmt = (
+        select(PlatformOperatorIdentity, User)
+        .join(
+            User,
+            User.id == PlatformOperatorIdentity.user_id,
+        )
+        .where(
+            PlatformOperatorIdentity.issuer == issuer,
+            PlatformOperatorIdentity.subject == subject,
+        )
+    )
+
+    result = await db.execute(stmt)
+    row = result.one_or_none()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform operator access is not provisioned",
+        )
+
+    identity, user = row
+
+    if identity.disabled_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform operator identity is disabled",
+        )
+
+    if user.deleted_at is not None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform operator account is unavailable",
+        )
+
+    return PlatformOperatorContext(
+        identity=identity,
+        user=user,
+        claims=claims,
+    )
+
+
+def require_platform_permission(
+    permission: PlatformOperatorPermission,
+) -> Callable[..., Awaitable[PlatformOperatorContext]]:
+    """Require an active database grant for a platform permission."""
+
+    async def permission_checker(
+        context: Annotated[
+            PlatformOperatorContext,
+            Depends(get_current_platform_operator),
+        ],
+        db: Annotated[AsyncSession, Depends(get_db_session)],
+    ) -> PlatformOperatorContext:
+        now = datetime.now(UTC)
+
+        stmt = select(PlatformOperatorGrant).where(
+            PlatformOperatorGrant.user_id == context.user.id,
+            PlatformOperatorGrant.permission == permission.value,
+            PlatformOperatorGrant.granted_at <= now,
+            PlatformOperatorGrant.expires_at > now,
+            PlatformOperatorGrant.revoked_at.is_(None),
+        )
+
+        result = await db.execute(stmt)
+        grant = result.scalar_one_or_none()
+
+        # Defensive validation in addition to the SQL filters.
+        if (
+            grant is None
+            or grant.revoked_at is not None
+            or grant.granted_at > now
+            or grant.expires_at <= now
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient platform permissions",
+            )
+
+        return context
+
+    return permission_checker

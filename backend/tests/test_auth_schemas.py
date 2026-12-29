@@ -12,8 +12,8 @@ Validates:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
@@ -307,7 +307,7 @@ class TestResponseSchemasSecurity:
     def test_user_response_fields_and_no_hash_exposure(self) -> None:
         """UserResponse must include user metadata and never expose hashed_password."""
         uid = uuid.uuid4()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         user_res = UserResponse(
             id=uid,
             email="safe@example.com",
@@ -338,7 +338,7 @@ class TestResponseSchemasSecurity:
             hashed_password = "$argon2id$v=19$m=65536,t=3,p=1$secret_hash"
             is_active = True
             is_verified = True
-            created_at = datetime.now(timezone.utc)
+            created_at = datetime.now(UTC)
 
         mock_user = MockUserORM()
         user_res = UserResponse.model_validate(mock_user)
@@ -357,7 +357,7 @@ class TestResponseSchemasSecurity:
             full_name="Browser User",
             is_active=True,
             is_verified=True,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
 
         auth_res = AuthTokenResponse(
@@ -387,7 +387,7 @@ class TestResponseSchemasSecurity:
             full_name="Mobile User",
             is_active=True,
             is_verified=True,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
 
         auth_res = AuthTokenResponse(
@@ -429,7 +429,7 @@ class TestResponseSchemasSecurity:
         """UserProfileResponse includes workspaces list and defaults to empty."""
         uid = uuid.uuid4()
         ws_id = uuid.uuid4()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         # Default empty workspaces
         empty_profile = UserProfileResponse(

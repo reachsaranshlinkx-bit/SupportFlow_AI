@@ -8,14 +8,15 @@ against the real Redis 7 service.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import logging
-import math
+import os
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 import redis.asyncio as aioredis
 from redis.asyncio.connection import ConnectionPool
+from redis.exceptions import RedisError
 
 from app.core.config import Settings
 from app.core.rate_limit import (
@@ -27,7 +28,7 @@ from app.core.rate_limit import (
 
 pytestmark = pytest.mark.integration
 
-REDIS_TEST_URL = "redis://127.0.0.1:6379/0"
+REDIS_TEST_URL = os.environ.get("REDIS_TEST_URL", "redis://127.0.0.1:6379/0")
 
 
 @pytest.fixture
@@ -70,7 +71,7 @@ async def redis_client() -> aioredis.Redis:
         try:
             if created_keys:
                 await client.delete(*created_keys)
-        except Exception as exc:
+        except RedisError as exc:
             logging.getLogger("supportflow.test").warning(
                 "Redis test key cleanup failed: %s", type(exc).__name__
             )
@@ -105,7 +106,7 @@ async def test_real_sliding_window_decisions_and_remaining(
         assert res.limit == 5
         assert res.remaining == 4 - i
         assert res.retry_after == 0
-        assert res.reset > int(datetime.now(timezone.utc).timestamp())
+        assert res.reset > int(datetime.now(UTC).timestamp())
 
     # Request 6 must be blocked (HTTP 429 semantics)
     blocked_res = await limiter.check_ip(test_ip, redis_client=redis_client)
@@ -197,7 +198,9 @@ async def test_atomic_concurrency_across_independent_redis_clients(
         blocked_count = sum(1 for r in results if not r.allowed)
 
         # STRICT ATOMIC INVARIANCE: Exactly 'limit' requests succeed, remainder blocked
-        assert allowed_count == limit, f"Expected exactly {limit} allowed requests, got {allowed_count}"
+        assert allowed_count == limit, (
+            f"Expected exactly {limit} allowed requests, got {allowed_count}"
+        )
         assert blocked_count == total_requests - limit
 
         # Verify sorted set cardinality in Redis matches limit
@@ -211,7 +214,7 @@ async def test_atomic_concurrency_across_independent_redis_clients(
             if clients:
                 shared_key = limiters[0].get_ip_key(test_ip)
                 await clients[0].delete(shared_key)
-        except Exception as exc:
+        except RedisError as exc:
             logging.getLogger("supportflow.test").warning(
                 "Redis test key cleanup failed: %s", type(exc).__name__
             )
@@ -241,8 +244,12 @@ async def test_two_workers_sharing_same_redis_rate_limit_namespace(
     client_a = aioredis.Redis(connection_pool=pool_a)
     client_b = aioredis.Redis(connection_pool=pool_b)
 
-    worker_a = RateLimiter(policy=policy, namespace=test_namespace, settings_obj=test_settings)
-    worker_b = RateLimiter(policy=policy, namespace=test_namespace, settings_obj=test_settings)
+    worker_a = RateLimiter(
+        policy=policy, namespace=test_namespace, settings_obj=test_settings
+    )
+    worker_b = RateLimiter(
+        policy=policy, namespace=test_namespace, settings_obj=test_settings
+    )
     client_ip = "192.0.2.55"
 
     try:
@@ -279,7 +286,7 @@ async def test_two_workers_sharing_same_redis_rate_limit_namespace(
         try:
             key = worker_a.get_ip_key(client_ip)
             await client_a.delete(key)
-        except Exception as exc:
+        except RedisError as exc:
             logging.getLogger("supportflow.test").warning(
                 "Redis test key cleanup failed: %s", type(exc).__name__
             )
@@ -295,7 +302,9 @@ async def test_two_workers_sharing_same_redis_rate_limit_namespace(
 # ---------------------------------------------------------------------------
 
 
-def test_account_identifier_hmac_consistency_and_isolation(test_settings: Settings) -> None:
+def test_account_identifier_hmac_consistency_and_isolation(
+    test_settings: Settings,
+) -> None:
     """Verify HMAC hashing is deterministic, non-reversible, and case-normalized."""
     secret = test_settings.JWT_SECRET_KEY
 
@@ -372,7 +381,7 @@ async def test_namespace_isolation_between_distinct_policies(
         try:
             await redis_client.delete(limiter_ip.get_key(test_ident))
             await redis_client.delete(limiter_account.get_key(test_ident))
-        except Exception as exc:
+        except RedisError as exc:
             logging.getLogger("supportflow.test").warning(
                 "Redis test key cleanup failed: %s", type(exc).__name__
             )
@@ -400,7 +409,9 @@ async def test_account_failure_accumulation_and_clear_on_success(
 
     try:
         # 1. Non-consuming check initially permits attempts
-        pre_check = await limiter.check_account(email, consume=False, redis_client=redis_client)
+        pre_check = await limiter.check_account(
+            email, consume=False, redis_client=redis_client
+        )
         assert pre_check.allowed is True
         assert pre_check.remaining == 3
 
@@ -419,7 +430,9 @@ async def test_account_failure_accumulation_and_clear_on_success(
         assert f3.remaining == 0
 
         # 4. Subsequent check or 4th attempt triggers lockout
-        locked_check = await limiter.check_account(email, consume=False, redis_client=redis_client)
+        locked_check = await limiter.check_account(
+            email, consume=False, redis_client=redis_client
+        )
         assert locked_check.allowed is False
         assert locked_check.remaining == 0
         assert locked_check.retry_after >= 1
@@ -432,7 +445,9 @@ async def test_account_failure_accumulation_and_clear_on_success(
         await limiter.clear_account(email, redis_client=redis_client)
 
         # 6. Budget is immediately fully restored
-        restored = await limiter.check_account(email, consume=False, redis_client=redis_client)
+        restored = await limiter.check_account(
+            email, consume=False, redis_client=redis_client
+        )
         assert restored.allowed is True
         assert restored.remaining == 3
 
@@ -440,7 +455,7 @@ async def test_account_failure_accumulation_and_clear_on_success(
         try:
             key = limiter.get_account_key(email)
             await redis_client.delete(key)
-        except Exception as exc:
+        except RedisError as exc:
             logging.getLogger("supportflow.test").warning(
                 "Redis test key cleanup failed: %s", type(exc).__name__
             )

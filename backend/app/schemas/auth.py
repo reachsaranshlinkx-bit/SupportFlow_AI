@@ -6,10 +6,10 @@ token refresh, session termination, and user profile management.
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
-from typing import Any, Literal
 import uuid
+from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
@@ -77,7 +77,7 @@ class UserRegisterRequest(BaseModel):
     @classmethod
     def validate_full_name(cls, v: Any) -> str:
         if not isinstance(v, str):
-            raise ValueError("Full name must be a string.")
+            raise ValueError("Full name must be a string.")  # noqa: TRY004 - Pydantic validator requires ValueError for 422
         trimmed = v.strip()
         if not trimmed:
             raise ValueError("Full name cannot be empty or whitespace.")
@@ -239,3 +239,19 @@ class MessageResponse(BaseModel):
     """Generic status or informational message response."""
 
     message: str = Field(..., description="Informational message text")
+
+
+class UserProfileUpdateRequest(BaseModel):
+    """Request schema for updating the authenticated user's profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_full_name(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Full name cannot be blank.")
+        return trimmed

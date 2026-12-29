@@ -7,3 +7,10 @@ __pycache__/
 .coverage
 htmlcov/
 .env
+
+# Private customer document uploads - never commit stored files
+var/private-documents/
+.env.archive-worker
+
+# Local knowledge ingestion worker environment (may contain API keys)
+.env.ingestion-worker

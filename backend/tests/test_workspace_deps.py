@@ -22,27 +22,24 @@ Covers:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
 import uuid
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
 
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.testclient import TestClient
 import jwt
 import pytest
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     WorkspaceContext,
-    get_current_active_user,
-    get_current_user,
     get_current_verified_user,
     get_current_workspace_context,
     require_workspace_permission,
 )
 from app.api.workspaces import (
-    PG_UNIQUE_VIOLATION_CODE,
     is_pg_unique_violation,
     update_member_role,
 )
@@ -132,7 +129,7 @@ def soft_deleted_workspace() -> Workspace:
         id=uuid.uuid4(),
         name="Deleted Workspace",
         slug="deleted-workspace",
-        deleted_at=datetime.now(timezone.utc),
+        deleted_at=datetime.now(UTC),
     )
 
 
@@ -149,7 +146,7 @@ def _create_membership(
         user_id=user_id,
         role=role,
         status=status,
-        joined_at=datetime.now(timezone.utc) if status == MembershipStatus.ACTIVE else None,
+        joined_at=datetime.now(UTC) if status == MembershipStatus.ACTIVE else None,
     )
 
 
@@ -477,7 +474,7 @@ class TestFastAPIWorkspacePipelineIntegration:
     def test_pipeline_expired_token(self, workspace_app: FastAPI) -> None:
         """Expired JWT returns 401 with WWW-Authenticate: Bearer."""
         client = TestClient(workspace_app)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         payload = {
             "sub": str(uuid.uuid4()),
             "jti": str(uuid.uuid4()),

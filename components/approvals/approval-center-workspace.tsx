@@ -74,7 +74,7 @@ export function ApprovalCenterWorkspace() {
   // Total financial value under review across all 3 fixture actions
   const totalReviewValueMinor = React.useMemo(() => {
     return itemsList.reduce((acc, item) => {
-      return acc + (item.ticket.aiInvestigation.proposedAction.amountMinor || 0);
+      return acc + (item.ticket.aiInvestigation?.proposedAction.amountMinor || 0);
     }, 0);
   }, [itemsList]);
 
@@ -126,7 +126,8 @@ export function ApprovalCenterWorkspace() {
     const current = items[ticketId];
     if (!current) return;
 
-    const action = current.ticket.aiInvestigation.proposedAction;
+    const action = current.ticket.aiInvestigation?.proposedAction;
+    if (!action) return;
     const timestamp = new Date().toISOString();
     const actor = 'Alex Rivera';
     const actorRole = 'Customer Operations Supervisor';
