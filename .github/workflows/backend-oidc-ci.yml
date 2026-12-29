@@ -4,11 +4,13 @@ name: Backend OIDC CI
 on:
   pull_request:
     branches:
+      - main
       - feature/phase-6-knowledge-base-rag
       - feature/d3b-8-oidc-operator-authorization
 
   push:
     branches:
+      - integration/phase-6-to-main
       - feature/d3b-8-oidc-operator-authorization
       - feat/platform-operator-bootstrap-dry-run
 

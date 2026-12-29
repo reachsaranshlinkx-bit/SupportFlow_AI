@@ -3,9 +3,11 @@ name: Backend CI
 on:
   pull_request:
     branches:
+      - main
       - feature/phase-6-knowledge-base-rag
   push:
     branches:
+      - integration/phase-6-to-main
       - feat/phase-6-fresh-clone-provisioning
       - feature/phase-6-knowledge-base-rag
 
