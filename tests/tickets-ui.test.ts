@@ -40,6 +40,7 @@ import {
   TicketReplyComposer,
   AiInvestigationPanel,
 } from '../components/tickets';
+import { DemoAiInvestigationPanel } from '../components/tickets/demo-ai-investigation-panel';
 import { AuthContext, type AuthContextValue } from '../lib/auth/auth-context';
 import { DEMO_TICKETS } from '../lib/demo/ecommerce-fixtures';
 import type { SupportTicketDetail } from '../lib/demo/types';
@@ -321,6 +322,10 @@ describe('SupportFlow_AI — Milestone 3 Step 4 & 4.1: Live Tickets UI Integrati
 
   beforeEach(() => {
     container = mockDoc.createElement('div');
+    const proto = Object.getPrototypeOf(container) as Record<string, unknown>;
+    if (typeof proto.compareDocumentPosition !== 'function') {
+      proto.compareDocumentPosition = () => 0;
+    }
     originalFetch = globalThis.fetch;
   });
 
@@ -992,30 +997,66 @@ describe('SupportFlow_AI — Milestone 3 Step 4 & 4.1: Live Tickets UI Integrati
     );
   });
 
-  // 13. Live ticket AI unavailable state remains visible (renderToStaticMarkup)
-  test('13. Live ticket AI unavailable state remains visible', () => {
+  const createMockAuthValue = (): AuthContextValue => ({
+    user: {
+      id: 'user-1',
+      email: 'agent@supportflow.ai',
+      full_name: 'Support Staff',
+      is_active: true,
+      is_verified: true,
+      created_at: '2026-01-01T00:00:00Z',
+      workspaces: [
+        {
+          workspace_id: '00000000-0000-4000-8000-000000000001',
+          workspace_name: 'SupportFlow Demo',
+          workspace_slug: 'supportflow-demo',
+          role: 'agent',
+          status: 'active',
+        },
+      ],
+    },
+    status: 'authenticated',
+    isAuthenticated: true,
+    isLoading: false,
+    error: null,
+    activeWorkspace: {
+      workspace_id: '00000000-0000-4000-8000-000000000001',
+      workspace_name: 'SupportFlow Demo',
+      workspace_slug: 'supportflow-demo',
+      role: 'agent',
+      status: 'active',
+    },
+    selectWorkspace: () => true,
+    login: async () => {},
+    logout: async () => {},
+    refresh: async () => {},
+    refreshProfile: async () => {},
+  });
+
+  // 13. Live ticket AI investigation panel renders Knowledge Base RAG lookup (renderToStaticMarkup)
+  test('13. Live ticket AI investigation panel renders Knowledge Base RAG lookup', () => {
     const html = renderToStaticMarkup(
-      React.createElement(AiInvestigationPanel, {
-        ticket: mockLiveTicket1,
-      })
+      React.createElement(
+        AuthContext.Provider,
+        { value: createMockAuthValue() },
+        React.createElement(AiInvestigationPanel, {
+          ticket: mockLiveTicket1,
+        })
+      )
     );
 
-    // Assert AI unavailable state is present
+    assert.ok(html.includes('AI Investigation'), 'Expected AI Investigation heading');
     assert.ok(
-      html.includes('AI Investigation Unavailable'),
-      'Expected AI Investigation Unavailable headline'
+      html.includes('Knowledge Base Policy Lookup'),
+      'Expected Knowledge Base Policy Lookup section'
     );
     assert.ok(
-      html.includes('AI investigation is not yet available for this ticket.'),
-      'Expected unavailable description'
+      html.includes('No knowledge bases found in this workspace.'),
+      'Expected empty knowledge base state during static render'
     );
     assert.ok(
-      html.includes('Live Ticket:'),
-      'Expected Live Ticket label'
-    );
-    assert.ok(
-      html.includes('Autonomous AI investigation offline.'),
-      'Expected autonomous investigation offline note'
+      html.includes('Automated Actions (Preview — Coming Soon)'),
+      'Expected Automated Actions Coming Soon section'
     );
 
     // Assert absence of fabricated recommendations, proposals, or approvals
@@ -1023,16 +1064,20 @@ describe('SupportFlow_AI — Milestone 3 Step 4 & 4.1: Live Tickets UI Integrati
     assert.ok(!html.includes('Supervisor approval required'), 'Must not display supervisor approval requirement');
     assert.ok(!html.includes('Replacement Required'), 'Must not display simulated replacement recommendation');
     assert.ok(!html.includes('Grounded In Store Policy'), 'Must not display simulated policy grounding');
-    assert.ok(!html.includes('% Confidence'), 'Must not display confidence percentage for unavailable AI');
+    assert.ok(!html.includes('% Confidence'), 'Must not display confidence percentage');
   });
 
   // 14. Demo preview mode remains functional with static scenarios (renderToStaticMarkup)
   test('14. Demo preview mode remains functional with static scenarios', () => {
     const html = renderToStaticMarkup(
-      React.createElement(TicketResolutionWorkspace, {
-        mode: 'demo',
-        initialTickets: DEMO_TICKETS,
-      })
+      React.createElement(
+        AuthContext.Provider,
+        { value: createMockAuthValue() },
+        React.createElement(TicketResolutionWorkspace, {
+          mode: 'demo',
+          initialTickets: DEMO_TICKETS,
+        })
+      )
     );
 
     // Assert demo environment labels and scenarios
@@ -1052,5 +1097,48 @@ describe('SupportFlow_AI — Milestone 3 Step 4 & 4.1: Live Tickets UI Integrati
     // Confirm live and demo tickets are not mixed
     assert.ok(!html.includes(MOCK_TICKET_1_UUID), 'Demo workspace must not contain live ticket UUID');
     assert.ok(!html.includes('TKT-1001'), 'Demo workspace must not contain live ticket display ID');
+  });
+
+  test('15. DemoAiInvestigationPanel renders approval feedback and hides button once approved', () => {
+    const baseTicket = DEMO_TICKETS[0];
+    const pendingHtml = renderToStaticMarkup(
+      React.createElement(DemoAiInvestigationPanel, {
+        ticket: baseTicket,
+        onActionApprove: () => {},
+      })
+    );
+    assert.ok(
+      pendingHtml.includes('Simulate Action Approval (Demo)'),
+      'Expected approval button when not yet approved'
+    );
+    assert.ok(
+      !pendingHtml.includes('Action Approved (Demo)'),
+      'Must not show approved badge before approval'
+    );
+
+    const approvedTicket = {
+      ...baseTicket,
+      aiInvestigation: {
+        ...baseTicket.aiInvestigation!,
+        proposedAction: {
+          ...baseTicket.aiInvestigation!.proposedAction!,
+          status: 'approved' as const,
+        },
+      },
+    };
+    const approvedHtml = renderToStaticMarkup(
+      React.createElement(DemoAiInvestigationPanel, {
+        ticket: approvedTicket,
+        onActionApprove: () => {},
+      })
+    );
+    assert.ok(
+      approvedHtml.includes('Action Approved (Demo)'),
+      'Expected Action Approved (Demo) after approval'
+    );
+    assert.ok(
+      !approvedHtml.includes('Simulate Action Approval (Demo)'),
+      'Must not render approval button after approval'
+    );
   });
 });

@@ -19,6 +19,7 @@ import { useTickets } from '@/hooks/use-tickets';
 import { TicketQueuePanel } from './ticket-queue-panel';
 import { ConversationTimelinePanel } from './conversation-timeline-panel';
 import { AiInvestigationPanel } from './ai-investigation-panel';
+import { DemoAiInvestigationPanel } from './demo-ai-investigation-panel';
 
 export interface TicketResolutionWorkspaceProps {
   initialTicketId?: string;
@@ -783,7 +784,7 @@ function TicketResolutionWorkspaceDemo({
           )}
         >
           {activeTicket && (
-            <AiInvestigationPanel
+            <DemoAiInvestigationPanel
               ticket={activeTicket}
               isCollapsed={rightCollapsed}
               onToggleCollapse={() => setRightCollapsed((prev) => !prev)}
