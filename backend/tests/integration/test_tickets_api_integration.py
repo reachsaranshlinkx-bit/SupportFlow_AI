@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -25,8 +27,13 @@ from app.main import app
 from app.models.customer import Customer, CustomerTier
 from app.models.membership import MembershipStatus, WorkspaceMembership, WorkspaceRole
 from app.models.order import Order, OrderFulfillmentStatus
+from app.models.ticket import Ticket, TicketAttachment, TicketMessage
 from app.models.user import User
 from app.models.workspace import Workspace
+
+_active_tracker: ContextVar[tuple[set[uuid.UUID], set[uuid.UUID]] | None] = ContextVar(
+    "_active_tracker", default=None
+)
 
 pytestmark = pytest.mark.integration
 
@@ -34,6 +41,59 @@ pytestmark = pytest.mark.integration
 # ---------------------------------------------------------------------------
 # Test Fixtures & Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def cleanup_ticket_test_records(
+    test_engine: AsyncEngine,
+) -> AsyncGenerator[None, None]:
+    """Delete only records created by the current test in supportflow_test."""
+    workspace_ids: set[uuid.UUID] = set()
+    user_ids: set[uuid.UUID] = set()
+    token = _active_tracker.set((workspace_ids, user_ids))
+    try:
+        yield
+    finally:
+        _active_tracker.reset(token)
+        if workspace_ids or user_ids:
+            async with test_engine.begin() as conn:
+                db_name = await conn.scalar(text("SELECT current_database()"))
+                if db_name != "supportflow_test":
+                    raise RuntimeError(
+                        f"CRITICAL SAFETY VIOLATION: Refusing cleanup on '{db_name}' "
+                        "instead of 'supportflow_test'."
+                    )
+                if workspace_ids:
+                    ws_list = list(workspace_ids)
+                    await conn.execute(
+                        delete(TicketAttachment).where(
+                            TicketAttachment.workspace_id.in_(ws_list)
+                        )
+                    )
+                    await conn.execute(
+                        delete(TicketMessage).where(
+                            TicketMessage.workspace_id.in_(ws_list)
+                        )
+                    )
+                    await conn.execute(
+                        delete(Ticket).where(Ticket.workspace_id.in_(ws_list))
+                    )
+                    await conn.execute(
+                        delete(Order).where(Order.workspace_id.in_(ws_list))
+                    )
+                    await conn.execute(
+                        delete(Customer).where(Customer.workspace_id.in_(ws_list))
+                    )
+                    await conn.execute(
+                        delete(WorkspaceMembership).where(
+                            WorkspaceMembership.workspace_id.in_(ws_list)
+                        )
+                    )
+                    await conn.execute(
+                        delete(Workspace).where(Workspace.id.in_(ws_list))
+                    )
+                if user_ids:
+                    await conn.execute(delete(User).where(User.id.in_(list(user_ids))))
 
 
 @pytest_asyncio.fixture
@@ -93,6 +153,9 @@ async def _create_user(
         )
         db.add(user)
         await db.commit()
+        tracker = _active_tracker.get()
+        if tracker is not None:
+            tracker[1].add(user.id)
         await db.refresh(user)
         return user
 
@@ -110,6 +173,9 @@ async def _create_workspace(
         )
         db.add(ws)
         await db.commit()
+        tracker = _active_tracker.get()
+        if tracker is not None:
+            tracker[0].add(ws.id)
         await db.refresh(ws)
         return ws
 
