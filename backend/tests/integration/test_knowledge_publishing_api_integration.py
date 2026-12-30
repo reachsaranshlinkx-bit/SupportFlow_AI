@@ -63,6 +63,13 @@ async def pg_session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]
             yield factory
         finally:
             async with factory() as s:
+                cleanup_db_name = await s.scalar(text("SELECT current_database()"))
+                if cleanup_db_name != "supportflow_migration_test":
+                    raise RuntimeError(
+                        f"CRITICAL SAFETY VIOLATION: Refusing cleanup on '{cleanup_db_name}' "
+                        "instead of 'supportflow_migration_test'."
+                    )
+
                 for ws_id in cleanup_ws_ids:
                     await s.execute(
                         text(
