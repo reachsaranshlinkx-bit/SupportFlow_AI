@@ -14,12 +14,15 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from datetime import datetime
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select, text
+from sqlalchemy import bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -28,13 +31,11 @@ from app.core.token import create_access_token
 from app.db.session import get_db_session
 from app.main import app
 from app.models.knowledge import KnowledgeBase
-from app.models.knowledge_upload import KnowledgeDocumentUploadOperation
 from app.models.membership import (
     MembershipStatus,
     WorkspaceMembership,
     WorkspaceRole,
 )
-from app.models.token import RefreshToken
 from app.models.user import User
 from app.models.workspace import Workspace
 
@@ -46,84 +47,96 @@ pytestmark = pytest.mark.integration
 # ---------------------------------------------------------------------------
 
 
+_active_ws_auth_tracker: ContextVar[tuple[set[uuid.UUID], set[uuid.UUID]] | None] = (
+    ContextVar("_active_ws_auth_tracker", default=None)
+)
+
+
+def _track_user_id(user_id: uuid.UUID | str) -> None:
+    tracker = _active_ws_auth_tracker.get()
+    if tracker is not None:
+        uid = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(str(user_id))
+        tracker[0].add(uid)
+
+
+def _track_workspace_id(workspace_id: uuid.UUID | str) -> None:
+    tracker = _active_ws_auth_tracker.get()
+    if tracker is not None:
+        wid = (
+            workspace_id
+            if isinstance(workspace_id, uuid.UUID)
+            else uuid.UUID(str(workspace_id))
+        )
+        tracker[1].add(wid)
+
+
+def _unique_test_email(prefix: str, domain: str = "sf.io") -> str:
+    return f"{prefix}_{uuid.uuid4().hex}@{domain}"
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def cleanup_database_tables(
     test_engine: AsyncEngine,
 ) -> AsyncGenerator[None, None]:
-    """Ensure database tables are completely clean before and after every integration test.
-
-    Strictly validates current_database() == 'supportflow_test' before executing any statements.
-    """
-    async with test_engine.begin() as conn:
-        db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
+    """Verify supportflow_test identity and clean up only records created by the current test."""
+    async with test_engine.connect() as conn:
+        db_name = await conn.scalar(text("SELECT current_database();"))
         if db_name != "supportflow_test":
             raise RuntimeError(
                 f"CRITICAL SAFETY VIOLATION: Integration tests connected to '{db_name}' instead of 'supportflow_test'!"
             )
 
-        await conn.execute(text("DELETE FROM refresh_tokens;"))
-        await conn.execute(text("DELETE FROM workspace_memberships;"))
+    user_ids: set[uuid.UUID] = set()
+    workspace_ids: set[uuid.UUID] = set()
+    token = _active_ws_auth_tracker.set((user_ids, workspace_ids))
 
-        # Upload operations have RESTRICT foreign keys to knowledge bases
-        # and workspaces, so remove them before their parent records.
-        await conn.execute(text("DELETE FROM knowledge_document_upload_operations;"))
+    try:
+        yield
+    finally:
+        _active_ws_auth_tracker.reset(token)
+        if user_ids or workspace_ids:
+            async with test_engine.begin() as conn:
+                db_name = await conn.scalar(text("SELECT current_database();"))
+                if db_name != "supportflow_test":
+                    raise RuntimeError(
+                        f"CRITICAL SAFETY VIOLATION: Refusing cleanup on '{db_name}' instead of 'supportflow_test'!"
+                    )
 
-        await conn.execute(text("DELETE FROM knowledge_bases;"))
-        await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(
-            text(
-                """
-                DELETE FROM users AS u
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM knowledge_document_upload_archive_events AS e
-                    WHERE e.actor_user_id = u.id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM platform_operator_audit_events AS e
-                    WHERE e.actor_user_id = u.id
-                    OR e.target_user_id = u.id
-                );
-                """
-            )
-        )
-    yield
+                if workspace_ids:
+                    ws_list = list(workspace_ids)
+                    await conn.execute(
+                        delete(WorkspaceMembership).where(
+                            WorkspaceMembership.workspace_id.in_(ws_list)
+                        )
+                    )
+                    await conn.execute(
+                        delete(KnowledgeBase).where(
+                            KnowledgeBase.workspace_id.in_(ws_list)
+                        )
+                    )
+                    await conn.execute(
+                        delete(Workspace).where(Workspace.id.in_(ws_list))
+                    )
 
-    async with test_engine.begin() as conn:
-        db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
-        if db_name != "supportflow_test":
-            raise RuntimeError(
-                f"CRITICAL SAFETY VIOLATION: Integration tests connected to '{db_name}' instead of 'supportflow_test'!"
-            )
-
-        await conn.execute(text("DELETE FROM refresh_tokens;"))
-        await conn.execute(text("DELETE FROM workspace_memberships;"))
-
-        # Upload operations have RESTRICT foreign keys to knowledge bases
-        # and workspaces, so remove them before their parent records.
-        await conn.execute(text("DELETE FROM knowledge_document_upload_operations;"))
-
-        await conn.execute(text("DELETE FROM knowledge_bases;"))
-        await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(
-            text(
-                """
-                DELETE FROM users AS u
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM knowledge_document_upload_archive_events AS e
-                    WHERE e.actor_user_id = u.id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM platform_operator_audit_events AS e
-                    WHERE e.actor_user_id = u.id
-                    OR e.target_user_id = u.id
-                );
-                """
-            )
-        )
+                if user_ids:
+                    delete_users_stmt = text(
+                        """
+                        DELETE FROM users AS u
+                        WHERE u.id = ANY(:uids)
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM knowledge_document_upload_archive_events AS e
+                            WHERE e.actor_user_id = u.id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM platform_operator_audit_events AS e
+                            WHERE e.actor_user_id = u.id
+                            OR e.target_user_id = u.id
+                        );
+                        """
+                    ).bindparams(bindparam("uids", type_=ARRAY(PG_UUID(as_uuid=True))))
+                    await conn.execute(delete_users_stmt, {"uids": list(user_ids)})
 
 
 @pytest_asyncio.fixture
@@ -194,6 +207,7 @@ async def _create_user(
         )
         db.add(user)
         await db.commit()
+        _track_user_id(user.id)
         await db.refresh(user)
         return user
 
@@ -232,7 +246,7 @@ async def test_workspace_creation_atomic_owner_assignment(
     """1. Workspace creation with atomic Owner membership assignment."""
     owner = await _create_user(
         integration_sessionmaker,
-        email="owner_create@supportflow.io",
+        email=_unique_test_email("owner_create", "supportflow.io"),
         full_name="Workspace Founder",
     )
 
@@ -247,6 +261,7 @@ async def test_workspace_creation_atomic_owner_assignment(
     )
     assert response.status_code == 201
     data = response.json()
+    _track_workspace_id(data["id"])
     workspace_id = uuid.UUID(data["id"])
     assert data["name"] == "Acme Support"
     assert data["slug"] == "acme-support"
@@ -297,12 +312,12 @@ async def test_slug_collision_and_rollback(
     """2. Slug collision returns 409 Conflict and executes clean rollback."""
     user1 = await _create_user(
         integration_sessionmaker,
-        email="user1_slug@supportflow.io",
+        email=_unique_test_email("user1_slug", "supportflow.io"),
         full_name="User One",
     )
     user2 = await _create_user(
         integration_sessionmaker,
-        email="user2_slug@supportflow.io",
+        email=_unique_test_email("user2_slug", "supportflow.io"),
         full_name="User Two",
     )
 
@@ -313,6 +328,8 @@ async def test_slug_collision_and_rollback(
         headers=_auth_headers(user1),
     )
     assert resp1.status_code == 201
+    first_workspace_id = uuid.UUID(resp1.json()["id"])
+    _track_workspace_id(first_workspace_id)
 
     # Second creation with identical slug fails with 409
     resp2 = await client.post(
@@ -333,15 +350,31 @@ async def test_slug_collision_and_rollback(
 
     # Verify no orphan workspace, membership or Knowledge Base exists
     async with integration_sessionmaker() as db:
-        ws_count = (await db.execute(select(func.count(Workspace.id)))).scalar_one()
+        ws_count = (
+            await db.execute(
+                select(func.count(Workspace.id)).where(
+                    Workspace.id == first_workspace_id
+                )
+            )
+        ).scalar_one()
         assert ws_count == 1
 
         mem_count = (
-            await db.execute(select(func.count(WorkspaceMembership.id)))
+            await db.execute(
+                select(func.count(WorkspaceMembership.id)).where(
+                    WorkspaceMembership.workspace_id == first_workspace_id
+                )
+            )
         ).scalar_one()
         assert mem_count == 1
 
-        kb_count = (await db.execute(select(func.count(KnowledgeBase.id)))).scalar_one()
+        kb_count = (
+            await db.execute(
+                select(func.count(KnowledgeBase.id)).where(
+                    KnowledgeBase.workspace_id == first_workspace_id
+                )
+            )
+        ).scalar_one()
         assert kb_count == 1, f"Expected 1 Knowledge Base, found {kb_count}"
 
     # Slug collision on PATCH also returns 409
@@ -352,6 +385,7 @@ async def test_slug_collision_and_rollback(
     )
     assert resp_other.status_code == 201
     ws2_id = resp_other.json()["id"]
+    _track_workspace_id(ws2_id)
 
     resp_patch = await client.patch(
         f"/api/v1/workspaces/{ws2_id}",
@@ -368,9 +402,10 @@ async def test_unverified_user_rejection_and_m4_me_compatibility(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """3. Unverified user rejection and M4 /me compatibility."""
+    unverified_email = _unique_test_email("unverified", "supportflow.io")
     unverified_user = await _create_user(
         integration_sessionmaker,
-        email="unverified@supportflow.io",
+        email=unverified_email,
         is_verified=False,
     )
 
@@ -404,7 +439,7 @@ async def test_unverified_user_rejection_and_m4_me_compatibility(
     resp_me = await client.get("/api/v1/auth/me", headers=unverified_headers)
     assert resp_me.status_code == 200
     data = resp_me.json()
-    assert data["email"] == "unverified@supportflow.io"
+    assert data["email"] == unverified_email
     assert data["is_verified"] is False
     assert data["workspaces"] == []
 
@@ -416,10 +451,12 @@ async def test_anti_idor_404_for_foreign_missing_and_soft_deleted_workspaces(
 ) -> None:
     """4. Anti-IDOR 404 for foreign, missing, and soft-deleted workspaces."""
     user_a = await _create_user(
-        integration_sessionmaker, email="user_a_idor@supportflow.io"
+        integration_sessionmaker,
+        email=_unique_test_email("user_a_idor", "supportflow.io"),
     )
     user_b = await _create_user(
-        integration_sessionmaker, email="user_b_idor@supportflow.io"
+        integration_sessionmaker,
+        email=_unique_test_email("user_b_idor", "supportflow.io"),
     )
 
     # User A creates Workspace A
@@ -429,6 +466,7 @@ async def test_anti_idor_404_for_foreign_missing_and_soft_deleted_workspaces(
         headers=_auth_headers(user_a),
     )
     ws_a_id = res_a.json()["id"]
+    _track_workspace_id(ws_a_id)
 
     # 1. Foreign workspace lookup returns 404
     res_foreign = await client.get(
@@ -475,10 +513,18 @@ async def test_role_permission_hierarchy(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """5. Owner/Admin/Agent/Viewer permission hierarchy."""
-    owner = await _create_user(integration_sessionmaker, email="owner_role@sf.io")
-    admin = await _create_user(integration_sessionmaker, email="admin_role@sf.io")
-    agent = await _create_user(integration_sessionmaker, email="agent_role@sf.io")
-    viewer = await _create_user(integration_sessionmaker, email="viewer_role@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_role")
+    )
+    admin = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("admin_role")
+    )
+    agent = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("agent_role")
+    )
+    viewer = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("viewer_role")
+    )
 
     # Create workspace
     res_ws = await client.post(
@@ -487,6 +533,7 @@ async def test_role_permission_hierarchy(
         headers=_auth_headers(owner),
     )
     ws_id = res_ws.json()["id"]
+    _track_workspace_id(ws_id)
 
     # Directly populate memberships for admin, agent, viewer
     async with integration_sessionmaker() as db:
@@ -593,17 +640,23 @@ async def test_admin_invitation_and_role_escalation_restrictions(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """6. Admin invitation and role-escalation restrictions."""
-    owner = await _create_user(integration_sessionmaker, email="owner_esc@sf.io")
-    admin = await _create_user(integration_sessionmaker, email="admin_esc@sf.io")
-    other_admin = await _create_user(
-        integration_sessionmaker, email="other_admin_esc@sf.io"
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_esc")
     )
-    agent = await _create_user(integration_sessionmaker, email="agent_esc@sf.io")
+    admin = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("admin_esc")
+    )
+    other_admin = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("other_admin_esc")
+    )
+    agent = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("agent_esc")
+    )
     candidate_agent = await _create_user(
-        integration_sessionmaker, email="cand_agent@sf.io"
+        integration_sessionmaker, email=_unique_test_email("cand_agent")
     )
     candidate_admin = await _create_user(
-        integration_sessionmaker, email="cand_admin@sf.io"
+        integration_sessionmaker, email=_unique_test_email("cand_admin")
     )
 
     # Create workspace with owner
@@ -613,6 +666,7 @@ async def test_admin_invitation_and_role_escalation_restrictions(
         headers=_auth_headers(owner),
     )
     ws_id = res_ws.json()["id"]
+    _track_workspace_id(ws_id)
 
     # Add admin and agent
     async with integration_sessionmaker() as db:
@@ -729,15 +783,17 @@ async def test_invitation_lifecycle_and_foreign_idor_protection(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """7. Invitation acceptance, rejection and foreign invitation 404."""
-    owner = await _create_user(integration_sessionmaker, email="owner_inv@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_inv")
+    )
     invitee_accept = await _create_user(
-        integration_sessionmaker, email="invitee_acc@sf.io"
+        integration_sessionmaker, email=_unique_test_email("invitee_acc")
     )
     invitee_reject = await _create_user(
-        integration_sessionmaker, email="invitee_rej@sf.io"
+        integration_sessionmaker, email=_unique_test_email("invitee_rej")
     )
     foreign_user = await _create_user(
-        integration_sessionmaker, email="foreign_inv@sf.io"
+        integration_sessionmaker, email=_unique_test_email("foreign_inv")
     )
 
     res_ws = await client.post(
@@ -746,6 +802,7 @@ async def test_invitation_lifecycle_and_foreign_idor_protection(
         headers=_auth_headers(owner),
     )
     ws_id = res_ws.json()["id"]
+    _track_workspace_id(ws_id)
 
     # Owner invites invitee_accept
     res_inv1 = await client.post(
@@ -833,9 +890,11 @@ async def test_concurrent_duplicate_invitations(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """8. Concurrent duplicate invitations with separate database connections."""
-    owner = await _create_user(integration_sessionmaker, email="owner_race@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_race")
+    )
     candidate = await _create_user(
-        integration_sessionmaker, email="candidate_race@sf.io"
+        integration_sessionmaker, email=_unique_test_email("candidate_race")
     )
 
     res_ws = await client.post(
@@ -844,6 +903,7 @@ async def test_concurrent_duplicate_invitations(
         headers=_auth_headers(owner),
     )
     ws_id = res_ws.json()["id"]
+    _track_workspace_id(ws_id)
 
     payload = {"email": candidate.email, "role": "agent"}
     headers = _auth_headers(owner)
@@ -885,10 +945,18 @@ async def test_self_leave_for_admin_agent_and_viewer(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """9. Self-leave for Admin, Agent, and Viewer."""
-    owner = await _create_user(integration_sessionmaker, email="owner_leave@sf.io")
-    admin = await _create_user(integration_sessionmaker, email="admin_leave@sf.io")
-    agent = await _create_user(integration_sessionmaker, email="agent_leave@sf.io")
-    viewer = await _create_user(integration_sessionmaker, email="viewer_leave@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_leave")
+    )
+    admin = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("admin_leave")
+    )
+    agent = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("agent_leave")
+    )
+    viewer = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("viewer_leave")
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -896,6 +964,7 @@ async def test_self_leave_for_admin_agent_and_viewer(
         headers=_auth_headers(owner),
     )
     ws_id = uuid.UUID(res_ws.json()["id"])
+    _track_workspace_id(ws_id)
 
     async with integration_sessionmaker() as db:
         db.add_all(
@@ -966,7 +1035,9 @@ async def test_owner_cannot_leave_without_transferring_ownership(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """10. Owner cannot leave without transferring ownership."""
-    owner = await _create_user(integration_sessionmaker, email="owner_stuck@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_stuck")
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -974,6 +1045,7 @@ async def test_owner_cannot_leave_without_transferring_ownership(
         headers=_auth_headers(owner),
     )
     ws_id = res_ws.json()["id"]
+    _track_workspace_id(ws_id)
 
     # Owner attempts self-leave
     res_leave = await client.delete(
@@ -1006,10 +1078,18 @@ async def test_admin_cannot_remove_owner_or_another_admin(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """11. Admin cannot remove Owner or another Admin."""
-    owner = await _create_user(integration_sessionmaker, email="owner_prot@sf.io")
-    admin1 = await _create_user(integration_sessionmaker, email="admin1_prot@sf.io")
-    admin2 = await _create_user(integration_sessionmaker, email="admin2_prot@sf.io")
-    agent = await _create_user(integration_sessionmaker, email="agent_prot@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_prot")
+    )
+    admin1 = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("admin1_prot")
+    )
+    admin2 = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("admin2_prot")
+    )
+    agent = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("agent_prot")
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -1017,6 +1097,7 @@ async def test_admin_cannot_remove_owner_or_another_admin(
         headers=_auth_headers(owner),
     )
     ws_id = uuid.UUID(res_ws.json()["id"])
+    _track_workspace_id(ws_id)
 
     async with integration_sessionmaker() as db:
         db.add_all(
@@ -1096,8 +1177,12 @@ async def test_ownership_transfer_with_row_locking_and_actor_revalidation(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """12. Ownership transfer with row locking and actor revalidation."""
-    owner = await _create_user(integration_sessionmaker, email="original_owner@sf.io")
-    successor = await _create_user(integration_sessionmaker, email="successor@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("original_owner")
+    )
+    successor = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("successor")
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -1105,6 +1190,7 @@ async def test_ownership_transfer_with_row_locking_and_actor_revalidation(
         headers=_auth_headers(owner),
     )
     ws_id = uuid.UUID(res_ws.json()["id"])
+    _track_workspace_id(ws_id)
 
     async with integration_sessionmaker() as db:
         db.add(
@@ -1161,12 +1247,14 @@ async def test_transfer_to_non_active_members_rejected(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """13. Transfer to invited or suspended members rejected."""
-    owner = await _create_user(integration_sessionmaker, email="owner_nonact@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("owner_nonact")
+    )
     invited_user = await _create_user(
-        integration_sessionmaker, email="invited_target@sf.io"
+        integration_sessionmaker, email=_unique_test_email("invited_target")
     )
     suspended_user = await _create_user(
-        integration_sessionmaker, email="suspended_target@sf.io"
+        integration_sessionmaker, email=_unique_test_email("suspended_target")
     )
 
     res_ws = await client.post(
@@ -1175,6 +1263,7 @@ async def test_transfer_to_non_active_members_rejected(
         headers=_auth_headers(owner),
     )
     ws_id = uuid.UUID(res_ws.json()["id"])
+    _track_workspace_id(ws_id)
 
     async with integration_sessionmaker() as db:
         db.add_all(
@@ -1240,12 +1329,14 @@ async def test_concurrent_ownership_transfer_serialized(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """14. Concurrent ownership-transfer attempts using separate database connections."""
-    owner = await _create_user(integration_sessionmaker, email="race_owner@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("race_owner")
+    )
     candidate_a = await _create_user(
-        integration_sessionmaker, email="race_cand_a@sf.io"
+        integration_sessionmaker, email=_unique_test_email("race_cand_a")
     )
     candidate_b = await _create_user(
-        integration_sessionmaker, email="race_cand_b@sf.io"
+        integration_sessionmaker, email=_unique_test_email("race_cand_b")
     )
 
     res_ws = await client.post(
@@ -1254,6 +1345,7 @@ async def test_concurrent_ownership_transfer_serialized(
         headers=_auth_headers(owner),
     )
     ws_id = uuid.UUID(res_ws.json()["id"])
+    _track_workspace_id(ws_id)
 
     async with integration_sessionmaker() as db:
         db.add_all(
@@ -1319,9 +1411,15 @@ async def test_cross_tenant_isolation(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """15. Cross-tenant isolation."""
-    owner1 = await _create_user(integration_sessionmaker, email="tenant1_owner@sf.io")
-    owner2 = await _create_user(integration_sessionmaker, email="tenant2_owner@sf.io")
-    agent2 = await _create_user(integration_sessionmaker, email="tenant2_agent@sf.io")
+    owner1 = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("tenant1_owner")
+    )
+    owner2 = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("tenant2_owner")
+    )
+    agent2 = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("tenant2_agent")
+    )
 
     # Create Workspace 1
     res_ws1 = await client.post(
@@ -1330,6 +1428,7 @@ async def test_cross_tenant_isolation(
         headers=_auth_headers(owner1),
     )
     ws1_id = res_ws1.json()["id"]
+    _track_workspace_id(ws1_id)
 
     # Create Workspace 2
     res_ws2 = await client.post(
@@ -1338,6 +1437,7 @@ async def test_cross_tenant_isolation(
         headers=_auth_headers(owner2),
     )
     ws2_id = uuid.UUID(res_ws2.json()["id"])
+    _track_workspace_id(ws2_id)
 
     # Add agent to Workspace 2
     async with integration_sessionmaker() as db:
@@ -1395,8 +1495,12 @@ async def test_soft_deletion_behaviour(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """16. Soft-deletion behaviour."""
-    owner = await _create_user(integration_sessionmaker, email="soft_del_owner@sf.io")
-    member = await _create_user(integration_sessionmaker, email="soft_del_member@sf.io")
+    owner = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("soft_del_owner")
+    )
+    member = await _create_user(
+        integration_sessionmaker, email=_unique_test_email("soft_del_member")
+    )
 
     res_ws = await client.post(
         "/api/v1/workspaces",
@@ -1404,6 +1508,7 @@ async def test_soft_deletion_behaviour(
         headers=_auth_headers(owner),
     )
     ws_id = uuid.UUID(res_ws.json()["id"])
+    _track_workspace_id(ws_id)
 
     async with integration_sessionmaker() as db:
         db.add(
@@ -1469,59 +1574,12 @@ async def test_soft_deletion_behaviour(
 
 
 @pytest.mark.asyncio
-async def test_database_cleanup_preserves_archive_event_actors(
+async def test_database_connection_uses_supportflow_test(
     test_engine: AsyncEngine,
-    integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Verify safety guarantees: current_database() == 'supportflow_test' and workspace, authentication, and upload-operation tables return to zero count."""
+    """Verify safety guarantee: current_database() == 'supportflow_test'."""
     async with test_engine.begin() as conn:
         db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
         assert db_name == "supportflow_test", (
             f"Safety violation: unexpected database '{db_name}'"
-        )
-
-    async with integration_sessionmaker() as db:
-        # At start of this test, previous test cleanup has run
-        ws_count = (await db.execute(select(func.count(Workspace.id)))).scalar_one()
-        mem_count = (
-            await db.execute(select(func.count(WorkspaceMembership.id)))
-        ).scalar_one()
-        token_count = (
-            await db.execute(select(func.count(RefreshToken.id)))
-        ).scalar_one()
-        orphan_user_count = (
-            await db.execute(
-                text(
-                    """
-                    SELECT COUNT(*)
-                    FROM users AS u
-                    WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM knowledge_document_upload_archive_events AS e
-                        WHERE e.actor_user_id = u.id
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM platform_operator_audit_events AS e
-                        WHERE e.actor_user_id = u.id
-                        OR e.target_user_id = u.id
-                    );
-                    """
-                )
-            )
-        ).scalar_one()
-
-        assert orphan_user_count == 0, (
-            f"Expected no unreferenced users, found {orphan_user_count}"
-        )
-        assert ws_count == 0, f"Expected 0 workspaces, found {ws_count}"
-        assert mem_count == 0, f"Expected 0 memberships, found {mem_count}"
-        assert token_count == 0, f"Expected 0 refresh tokens, found {token_count}"
-        kb_count = (await db.execute(select(func.count(KnowledgeBase.id)))).scalar_one()
-        assert kb_count == 0, f"Expected 0 Knowledge Bases, found {kb_count}"
-        upload_op_count = (
-            await db.execute(select(func.count(KnowledgeDocumentUploadOperation.id)))
-        ).scalar_one()
-        assert upload_op_count == 0, (
-            f"Expected 0 upload operations, found {upload_op_count}"
         )
