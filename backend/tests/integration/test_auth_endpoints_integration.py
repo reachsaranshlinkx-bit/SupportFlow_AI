@@ -21,12 +21,15 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.auth import (
@@ -56,65 +59,92 @@ UNTRUSTED_ORIGIN = "http://evil.com"
 # ---------------------------------------------------------------------------
 
 
+_active_auth_tracker: ContextVar[
+    tuple[set[uuid.UUID], set[uuid.UUID], set[str]] | None
+] = ContextVar("_active_auth_tracker", default=None)
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def cleanup_database_tables(
     test_engine: AsyncEngine,
 ) -> AsyncGenerator[None, None]:
-    """Ensure database tables are completely clean before and after every integration test."""
-    async with test_engine.begin() as conn:
-        # Verify connection safety
-        db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
+    """Verify supportflow_test identity and clean up only records created by the current test."""
+    async with test_engine.connect() as conn:
+        db_name = await conn.scalar(text("SELECT current_database();"))
         if db_name != "supportflow_test":
             raise RuntimeError(
                 f"Safety violation: integration tests connected to '{db_name}'!"
             )
 
-        await conn.execute(text("DELETE FROM refresh_tokens;"))
-        await conn.execute(text("DELETE FROM workspace_memberships;"))
-        await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(
-            text(
-                """
-                DELETE FROM users AS u
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM knowledge_document_upload_archive_events AS e
-                    WHERE e.actor_user_id = u.id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM platform_operator_audit_events AS e
-                    WHERE e.actor_user_id = u.id
-                    OR e.target_user_id = u.id
-                );
-                """
-            )
-        )
+    user_ids: set[uuid.UUID] = set()
+    workspace_ids: set[uuid.UUID] = set()
+    registered_emails: set[str] = set()
+    token = _active_auth_tracker.set((user_ids, workspace_ids, registered_emails))
 
-    yield
+    try:
+        yield
+    finally:
+        _active_auth_tracker.reset(token)
+        if user_ids or workspace_ids or registered_emails:
+            async with test_engine.begin() as conn:
+                db_name = await conn.scalar(text("SELECT current_database();"))
+                if db_name != "supportflow_test":
+                    raise RuntimeError(
+                        f"Safety violation: refusing cleanup on '{db_name}'!"
+                    )
 
-    async with test_engine.begin() as conn:
-        await conn.execute(text("DELETE FROM refresh_tokens;"))
-        await conn.execute(text("DELETE FROM workspace_memberships;"))
-        await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(
-            text(
-                """
-                DELETE FROM users AS u
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM knowledge_document_upload_archive_events AS e
-                    WHERE e.actor_user_id = u.id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM platform_operator_audit_events AS e
-                    WHERE e.actor_user_id = u.id
-                    OR e.target_user_id = u.id
-                );
-                """
-            )
-        )
+                if registered_emails:
+                    norm_emails = [e.strip().lower() for e in registered_emails]
+                    rows = (
+                        await conn.execute(
+                            select(User.id).where(
+                                func.lower(User.email).in_(norm_emails)
+                            )
+                        )
+                    ).all()
+                    user_ids.update(row[0] for row in rows)
+
+                if user_ids:
+                    uid_list = list(user_ids)
+                    await conn.execute(
+                        delete(RefreshToken).where(RefreshToken.user_id.in_(uid_list))
+                    )
+                    await conn.execute(
+                        delete(WorkspaceMembership).where(
+                            WorkspaceMembership.user_id.in_(uid_list)
+                        )
+                    )
+
+                if workspace_ids:
+                    ws_list = list(workspace_ids)
+                    await conn.execute(
+                        delete(WorkspaceMembership).where(
+                            WorkspaceMembership.workspace_id.in_(ws_list)
+                        )
+                    )
+                    await conn.execute(
+                        delete(Workspace).where(Workspace.id.in_(ws_list))
+                    )
+
+                if user_ids:
+                    delete_users_stmt = text(
+                        """
+                        DELETE FROM users AS u
+                        WHERE u.id = ANY(:uids)
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM knowledge_document_upload_archive_events AS e
+                            WHERE e.actor_user_id = u.id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM platform_operator_audit_events AS e
+                            WHERE e.actor_user_id = u.id
+                            OR e.target_user_id = u.id
+                        );
+                        """
+                    ).bindparams(bindparam("uids", type_=ARRAY(PG_UUID(as_uuid=True))))
+                    await conn.execute(delete_users_stmt, {"uids": list(user_ids)})
 
 
 @pytest_asyncio.fixture
@@ -180,6 +210,9 @@ async def _create_user_in_db(
         )
         db.add(user)
         await db.commit()
+        tracker = _active_auth_tracker.get()
+        if tracker is not None:
+            tracker[0].add(user.id)
         await db.refresh(user)
         return user
 
@@ -195,11 +228,17 @@ async def test_registration_success(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Successful registration creates a user with is_active=True, is_verified=False, and Argon2 hash."""
+    unique_suffix = uuid.uuid4().hex
+    raw_email = f"NewUser-{unique_suffix}@SupportFlow.IO "
+    expected_email = f"newuser-{unique_suffix}@supportflow.io"
     payload = {
-        "email": "NewUser@SupportFlow.IO ",
+        "email": raw_email,
         "password": "SecureP@ssw0rd123!",
         "full_name": " Jane Doe ",
     }
+    tracker = _active_auth_tracker.get()
+    if tracker is not None:
+        tracker[2].add(payload["email"])
     response = await client.post("/api/v1/auth/register", json=payload)
     assert response.status_code == 200
     data = response.json()
@@ -207,7 +246,7 @@ async def test_registration_success(
 
     # Verify database persistence
     async with integration_sessionmaker() as db:
-        stmt = select(User).where(User.email == "newuser@supportflow.io")
+        stmt = select(User).where(User.email == expected_email)
         user = (await db.execute(stmt)).scalar_one_or_none()
         assert user is not None
         assert user.full_name == "Jane Doe"
@@ -252,7 +291,7 @@ async def test_registration_concurrent_duplicate_submissions(
     integration_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Concurrent duplicate registrations with separate connections result in exactly one account created."""
-    shared_email = "concurrent_race@supportflow.io"
+    shared_email = f"concurrent_race_{uuid.uuid4().hex}@supportflow.io"
     payload = {
         "email": shared_email,
         "password": "RaceConditionP@ss1!",
@@ -260,6 +299,9 @@ async def test_registration_concurrent_duplicate_submissions(
     }
 
     # Issue 5 concurrent registration requests
+    tracker = _active_auth_tracker.get()
+    if tracker is not None:
+        tracker[2].add(payload["email"])
     tasks = [client.post("/api/v1/auth/register", json=payload) for _ in range(5)]
     responses = await asyncio.gather(*tasks)
 
@@ -1138,6 +1180,10 @@ async def test_get_me_verified_user_with_active_workspaces(
         db.add_all([m_active, m_suspended, m_deleted])
         await db.commit()
         user_id = user.id
+        tracker = _active_auth_tracker.get()
+        if tracker is not None:
+            tracker[0].add(user_id)
+            tracker[1].update({ws_active.id, ws_suspended.id, ws_deleted.id})
 
     token = create_access_token(user_id=user_id, settings_obj=settings)
 
@@ -1188,6 +1234,10 @@ async def test_get_me_unverified_active_user_returns_empty_workspaces(
         db.add(m)
         await db.commit()
         user_id = user.id
+        tracker = _active_auth_tracker.get()
+        if tracker is not None:
+            tracker[0].add(user_id)
+            tracker[1].add(ws.id)
 
     token = create_access_token(user_id=user_id, settings_obj=settings)
 
