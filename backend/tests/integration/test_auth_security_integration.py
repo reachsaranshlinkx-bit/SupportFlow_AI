@@ -10,12 +10,15 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from typing import Any
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.audit import AuditEventType, AuditOutcome
@@ -23,6 +26,7 @@ from app.core.rate_limit import hash_account_identifier
 from app.core.security import get_password_hash
 from app.db.session import get_db_session
 from app.main import app
+from app.models.token import RefreshToken
 from app.models.user import User
 
 pytestmark = pytest.mark.integration
@@ -65,64 +69,73 @@ def audit_capture() -> AsyncGenerator[InMemoryAuditLogHandler, None]:
         handler.close()
 
 
+_active_security_tracker: ContextVar[tuple[set[uuid.UUID], set[str]] | None] = (
+    ContextVar("_active_security_tracker", default=None)
+)
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def cleanup_database_tables(
     test_engine: AsyncEngine,
 ) -> AsyncGenerator[None, None]:
-    """Ensure database tables are completely clean before and after every integration test."""
-    async with test_engine.begin() as conn:
-        db_name = (await conn.execute(text("SELECT current_database();"))).scalar()
+    """Verify supportflow_test identity and clean up only records created by the current test."""
+    async with test_engine.connect() as conn:
+        db_name = await conn.scalar(text("SELECT current_database();"))
         if db_name != "supportflow_test":
             raise RuntimeError(
                 f"Safety violation: integration tests connected to '{db_name}'!"
             )
 
-        await conn.execute(text("DELETE FROM refresh_tokens;"))
-        await conn.execute(text("DELETE FROM workspace_memberships;"))
-        await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(
-            text(
-                """
-                DELETE FROM users AS u
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM knowledge_document_upload_archive_events AS e
-                    WHERE e.actor_user_id = u.id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM platform_operator_audit_events AS e
-                    WHERE e.actor_user_id = u.id
-                    OR e.target_user_id = u.id
-                );
-                """
-            )
-        )
+    user_ids: set[uuid.UUID] = set()
+    registered_emails: set[str] = set()
+    token = _active_security_tracker.set((user_ids, registered_emails))
 
-    yield
+    try:
+        yield
+    finally:
+        _active_security_tracker.reset(token)
+        if user_ids or registered_emails:
+            async with test_engine.begin() as conn:
+                db_name = await conn.scalar(text("SELECT current_database();"))
+                if db_name != "supportflow_test":
+                    raise RuntimeError(
+                        f"Safety violation: refusing cleanup on '{db_name}'!"
+                    )
 
-    async with test_engine.begin() as conn:
-        await conn.execute(text("DELETE FROM refresh_tokens;"))
-        await conn.execute(text("DELETE FROM workspace_memberships;"))
-        await conn.execute(text("DELETE FROM workspaces;"))
-        await conn.execute(
-            text(
-                """
-                DELETE FROM users AS u
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM knowledge_document_upload_archive_events AS e
-                    WHERE e.actor_user_id = u.id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM platform_operator_audit_events AS e
-                    WHERE e.actor_user_id = u.id
-                    OR e.target_user_id = u.id
-                );
-                """
-            )
-        )
+                if registered_emails:
+                    norm_emails = [e.strip().lower() for e in registered_emails]
+                    rows = (
+                        await conn.execute(
+                            select(User.id).where(
+                                func.lower(User.email).in_(norm_emails)
+                            )
+                        )
+                    ).all()
+                    user_ids.update(row[0] for row in rows)
+
+                if user_ids:
+                    uid_list = list(user_ids)
+                    await conn.execute(
+                        delete(RefreshToken).where(RefreshToken.user_id.in_(uid_list))
+                    )
+                    delete_users_stmt = text(
+                        """
+                        DELETE FROM users AS u
+                        WHERE u.id = ANY(:uids)
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM knowledge_document_upload_archive_events AS e
+                            WHERE e.actor_user_id = u.id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM platform_operator_audit_events AS e
+                            WHERE e.actor_user_id = u.id
+                            OR e.target_user_id = u.id
+                        );
+                        """
+                    ).bindparams(bindparam("uids", type_=ARRAY(PG_UUID(as_uuid=True))))
+                    await conn.execute(delete_users_stmt, {"uids": uid_list})
 
 
 @pytest_asyncio.fixture
@@ -167,15 +180,18 @@ async def client(
 
 async def _create_test_user(
     sessionmaker: async_sessionmaker[AsyncSession],
-    email: str = "operator@supportflow.io",
+    email: str | None = None,
     password: str = "TestPassword123!",
     is_active: bool = True,
     is_verified: bool = True,
 ) -> User:
     """Helper to insert an initial user into supportflow_test."""
+    resolved_email = (
+        email if email is not None else f"operator_{uuid.uuid4().hex}@supportflow.io"
+    )
     async with sessionmaker() as db:
         user = User(
-            email=email,
+            email=resolved_email,
             full_name="Test Operator",
             hashed_password=get_password_hash(password),
             is_active=is_active,
@@ -183,6 +199,9 @@ async def _create_test_user(
         )
         db.add(user)
         await db.commit()
+        tracker = _active_security_tracker.get()
+        if tracker is not None:
+            tracker[0].add(user.id)
         await db.refresh(user)
         return user
 
@@ -202,11 +221,15 @@ async def test_registration_rate_limiting_and_audit(
     headers = {"X-Forwarded-For": client_ip}
 
     # 1. Send 5 successful registrations (limit is 5)
+    tracker = _active_security_tracker.get()
     for i in range(5):
+        reg_email = f"user_{i}_{uuid.uuid4().hex}@example.com"
+        if tracker is not None:
+            tracker[1].add(reg_email)
         resp = await client.post(
             "/api/v1/auth/register",
             json={
-                "email": f"user_{i}_{uuid.uuid4().hex[:6]}@example.com",
+                "email": reg_email,
                 "full_name": f"User {i}",
                 "password": "SecurePassword123!",
             },
@@ -251,7 +274,7 @@ async def test_registration_duplicate_email_anti_enumeration_privacy(
     audit_capture: InMemoryAuditLogHandler,
 ) -> None:
     """Verify duplicate registration returns 200 without emitting a duplicate success audit event."""
-    existing_email = "existing_user@example.com"
+    existing_email = f"existing_user_{uuid.uuid4().hex}@example.com"
     await _create_test_user(integration_sessionmaker, email=existing_email)
 
     # Attempt to re-register the existing email
@@ -289,7 +312,7 @@ async def test_login_account_lockout_on_failed_attempts_and_reset(
     audit_capture: InMemoryAuditLogHandler,
 ) -> None:
     """Verify account-based lockout triggers after repeated bad credentials and resets on success."""
-    email = "lockout_target@example.com"
+    email = f"lockout_target_{uuid.uuid4().hex}@example.com"
     valid_password = "CorrectPassword123!"
     await _create_test_user(
         integration_sessionmaker, email=email, password=valid_password
@@ -343,7 +366,7 @@ async def test_login_successful_login_clears_failure_counter(
     audit_capture: InMemoryAuditLogHandler,
 ) -> None:
     """Verify successful login clears accumulated failure counter."""
-    email = "clear_counter@example.com"
+    email = f"clear_counter_{uuid.uuid4().hex}@example.com"
     valid_password = "ValidPassword123!"
     await _create_test_user(
         integration_sessionmaker, email=email, password=valid_password
@@ -392,7 +415,7 @@ async def test_refresh_token_replay_revocation_family_and_audit(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify refresh token replay triggers family-wide revocation and emits AUTH_TOKEN_REPLAY_DETECTED."""
-    email = "replay_user@example.com"
+    email = f"replay_user_{uuid.uuid4().hex}@example.com"
     await _create_test_user(integration_sessionmaker, email=email)
 
     # 1. Log in via CLI to get initial tokens
